@@ -52,6 +52,7 @@ func main() {
 	defaultCache := envStr("AUTORIPPER_CACHE", filepath.Join(home, ".cache", "autoripper", "thediscdb"))
 
 	addr := flag.String("addr", envStr("AUTORIPPER_ADDR", ":8080"), "HTTP listen address")
+	allowedHosts := flag.String("allowed-hosts", envStr("AUTORIPPER_ALLOWED_HOSTS", ""), "Comma-separated extra trusted Host names (in addition to IPs, localhost, and OS hostname)")
 	outputDir := flag.String("output", defaultOut, "Plex output root directory")
 	stagingDir := flag.String("staging", envStr("AUTORIPPER_STAGING", ""), "Temporary staging directory for MakeMKV (defaults to output)")
 	drivePath := flag.String("drive", envStr("AUTORIPPER_DRIVE", ""), "Optional optical drive path (e.g. /dev/sr0); auto-detects if empty")
@@ -75,7 +76,7 @@ func main() {
 			log.Printf("Configured MakeMKV license key from MAKEMKV_KEY")
 		}
 		if strings.TrimSpace(mkvSDFStop) != "" {
-			log.Printf("Configured MakeMKV sdf_Stop=%q from MAKEMKV_SDF_STOP", strings.TrimSpace(mkvSDFStop))
+			log.Printf("Configured MakeMKV sdf_Stop from MAKEMKV_SDF_STOP")
 		}
 	}
 
@@ -84,6 +85,7 @@ func main() {
 
 	dm := drive.NewLinuxManager()
 	mk := makemkv.NewExecRunner()
+	mk.ConfigDir = mkvCfgDir
 	cat := catalog.NewTheDiscDBClient(*cacheDir)
 	ver := plex.FFProbeVerifier{}
 
@@ -99,20 +101,30 @@ func main() {
 	go svc.StartWatcher(ctx)
 
 	srv := &http.Server{
-		Addr:    *addr,
-		Handler: web.NewServer(svc),
+		Addr:              *addr,
+		Handler:           web.NewServer(svc, *allowedHosts),
+		ReadHeaderTimeout: 10 * time.Second,
 	}
 
+	shutdownDone := make(chan struct{})
 	go func() {
+		defer close(shutdownDone)
 		<-ctx.Done()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
+		svc.BeginShutdown()
 		_ = srv.Shutdown(shutCtx)
+		if err := svc.WaitWorkers(shutCtx); err != nil {
+			log.Printf("Warning: timed out waiting for background workers during shutdown: %v", err)
+		}
 	}()
 
 	log.Printf("AutoRipper listening on http://%s (output=%s, auto-scan=%v, auto-eject=%v)",
 		*addr, *outputDir, *autoScan, *autoEject)
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		stop()
+		<-shutdownDone
 		log.Fatalf("server error: %v", err)
 	}
+	<-shutdownDone
 }

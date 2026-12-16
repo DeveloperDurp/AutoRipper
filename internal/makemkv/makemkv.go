@@ -6,6 +6,7 @@ import (
 	"encoding/csv"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"regexp"
 	"sort"
@@ -39,10 +40,31 @@ type Runner interface {
 type ExecRunner struct {
 	InfoTimeout time.Duration
 	Command     []string // Optional override; auto-detected if empty.
+	ConfigDir   string   // Optional MakeMKV config dir (e.g. /config/.MakeMKV); adjusts HOME if needed.
 }
 
 func NewExecRunner() *ExecRunner {
 	return &ExecRunner{InfoTimeout: 5 * time.Minute}
+}
+
+func (r *ExecRunner) applyConfigEnv(cmd *exec.Cmd) error {
+	if strings.TrimSpace(r.ConfigDir) == "" {
+		return nil
+	}
+	_, parent, err := ResolveSettingsDir(r.ConfigDir)
+	if err != nil {
+		return err
+	}
+	env := os.Environ()
+	out := make([]string, 0, len(env)+1)
+	for _, kv := range env {
+		if !strings.HasPrefix(kv, "HOME=") {
+			out = append(out, kv)
+		}
+	}
+	out = append(out, "HOME="+parent)
+	cmd.Env = out
+	return nil
 }
 
 func (r *ExecRunner) baseCmd() []string {
@@ -64,6 +86,9 @@ func (r *ExecRunner) Info(ctx context.Context, dev string) (InfoResult, error) {
 	base := r.baseCmd()
 	args := append(base[1:], "-r", "--noscan", "--minlength=0", "info", "dev:"+dev)
 	cmd := exec.CommandContext(ctx, base[0], args...)
+	if err := r.applyConfigEnv(cmd); err != nil {
+		return InfoResult{}, err
+	}
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
@@ -81,6 +106,9 @@ func (r *ExecRunner) ExtractMKV(ctx context.Context, dev string, titleIndex int,
 		"mkv", "dev:"+dev, strconv.Itoa(titleIndex), stagingDir,
 	)
 	cmd := exec.CommandContext(ctx, base[0], args...)
+	if err := r.applyConfigEnv(cmd); err != nil {
+		return "", err
+	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return "", err
@@ -299,6 +327,9 @@ func ValidateExtractionOutput(output string) error {
 }
 
 // MapDVDSource resolves a physical DVD title number to its exact MakeMKV index in a scan.
+// If MakeMKV outputs multiple distinct physical alias titles with identical chapter timings,
+// prefer title.Number (or the lowest matching alias source). Duplicate matches sharing the
+// same physical source number (e.g. multi-angle ambiguity) still return an error.
 func MapDVDSource(title model.Title, aliases []int, scan []model.Title) (model.Title, error) {
 	allowed := make(map[int]bool)
 	if len(aliases) > 0 {
@@ -312,7 +343,7 @@ func MapDVDSource(title model.Title, aliases []int, scan []model.Title) (model.T
 	if tol < 4 {
 		tol = 4
 	}
-	var matches []model.Title
+	bySource := make(map[int][]model.Title)
 	for _, s := range scan {
 		srcNum, err := strconv.Atoi(s.Source)
 		if err != nil || !allowed[srcNum] {
@@ -323,13 +354,24 @@ func MapDVDSource(title model.Title, aliases []int, scan []model.Title) (model.T
 			diff = -diff
 		}
 		if diff <= tol {
-			matches = append(matches, s)
+			bySource[srcNum] = append(bySource[srcNum], s)
 		}
 	}
-	if len(matches) != 1 {
-		return model.Title{}, fmt.Errorf("DVD title %d has %d matching MakeMKV titles (check for read errors or duplicate angles)", title.Number, len(matches))
+	if len(bySource) == 0 {
+		return model.Title{}, fmt.Errorf("DVD title %d has 0 matching MakeMKV titles (check for read errors)", title.Number)
 	}
-	return matches[0], nil
+	var srcNums []int
+	for srcNum, matches := range bySource {
+		if len(matches) != 1 {
+			return model.Title{}, fmt.Errorf("DVD title %d (source %02d) has %d matching MakeMKV titles (check for duplicate angles)", title.Number, srcNum, len(matches))
+		}
+		srcNums = append(srcNums, srcNum)
+	}
+	if matches, ok := bySource[title.Number]; ok {
+		return matches[0], nil
+	}
+	sort.Ints(srcNums)
+	return bySource[srcNums[0]][0], nil
 }
 
 // ParseSeconds parses H:MM:SS (or H:MM:SS.fff) into whole seconds.

@@ -10,7 +10,7 @@ COPY cmd ./cmd
 COPY internal ./internal
 
 RUN go test ./... && \
-    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /out/autoripper ./cmd/autoripper
+    CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/autoripper ./cmd/autoripper
 
 # Stage 2: Build headless MakeMKV CLI (makemkvcon + shared libs, no Qt GUI)
 FROM ${DEBIAN_IMAGE} AS makemkv-builder

@@ -39,7 +39,7 @@
     text-transform: uppercase; letter-spacing: 0.04em;
   }
   .pill.idle { color: var(--muted); }
-  .pill.scanning, .pill.extracting { color: var(--accent); border-color: var(--accent); }
+  .pill.scanning, .pill.extracting, .pill.ejecting { color: var(--accent); border-color: var(--accent); }
   .pill.ready, .pill.done { color: var(--ok); border-color: var(--ok); }
   .pill.error { color: var(--err); border-color: var(--err); }
 
@@ -131,6 +131,7 @@
   </header>
 
   <div id="alertBox" style="display:none"></div>
+  <div id="warnBox" style="display:none"></div>
 
   <div class="card">
     <div class="row between">
@@ -165,7 +166,7 @@
     <div class="row between" style="margin-bottom:12px">
       <div class="row">
         <strong>Detected Titles</strong>
-        <label class="inline"><input type="checkbox" id="showHidden" onchange="renderTable()"> Show short / hidden titles</label>
+        <label class="inline"><input type="checkbox" id="showHidden" onchange="renderTable(true)"> Show short / hidden titles</label>
         <label class="inline"><input type="checkbox" id="autoEject" checked> Auto-eject when done</label>
       </div>
       <div class="row">
@@ -185,6 +186,11 @@
 let appState = null;
 let edits = {}; // keyed by title.number -> {selected, kind, media, season, episode, episodeTitle}
 let lastScanSig = "";
+let lastTableRenderKey = "";
+let lastPhaseAlertKey = "";
+let lastInstanceId = "";
+let lastStateRev = 0;
+let autoEjectInitialized = false;
 
 function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -237,15 +243,35 @@ function showAlert(msg, cls) {
   el.style.display = "block";
 }
 
+function showWarnings(warnings) {
+  const el = document.getElementById("warnBox");
+  if (!warnings || !warnings.length) { el.style.display = "none"; return; }
+  el.className = "banner warn";
+  el.textContent = "Disc warnings: " + warnings.join(" | ");
+  el.style.display = "block";
+}
+
 function syncEditsFromScan(scan) {
   if (!scan) { edits = {}; lastScanSig = ""; return; }
-  const sig = `${scan.device}|${scan.fsUuid}|${scan.queryTitle}|${scan.season}|${(scan.suggestions||[]).length}|${scan.catalogSource}`;
+  const sig = `${scan.scanId || ""}|${scan.device}|${scan.fsUuid}|${scan.queryTitle}|${scan.season}|${(scan.suggestions||[]).length}|${scan.catalogSource}`;
   if (sig === lastScanSig) {
-    // Only update exists/selected status after extraction completes a file.
+    // Only apply server confirmed naming/exists when a title actually transitions on the server
+    // (newly published or confirmed path changed), preserving user edits on repeated SSE frames.
     for (const s of (scan.suggestions || [])) {
-      if (edits[s.title.number] && s.exists) {
-        edits[s.title.number].exists = true;
-        edits[s.title.number].selected = false;
+      const row = edits[s.title.number];
+      if (!row) continue;
+      const srvPath = s.plexPath || "";
+      const changedOnServer = !!s.exists && (!row.serverExists || row.serverPlexPath !== srvPath);
+      if (changedOnServer) {
+        row.exists = true;
+        row.serverExists = true;
+        row.serverPlexPath = srvPath;
+        row.selected = false;
+        if (s.kind === "MainMovie" || s.kind === "Episode") row.kind = s.kind;
+        if (s.media) row.media = s.media;
+        if (s.season) row.season = s.season;
+        if (s.episode) row.episode = s.episode;
+        if (s.episodeTitle) row.episodeTitle = s.episodeTitle;
       }
     }
     return;
@@ -262,6 +288,8 @@ function syncEditsFromScan(scan) {
       episode: s.episode || "",
       episodeTitle: s.episodeTitle || "",
       exists: !!s.exists,
+      serverExists: !!s.exists,
+      serverPlexPath: s.plexPath || "",
     };
   }
   document.getElementById("lookupTitle").value = scan.queryTitle || "";
@@ -269,17 +297,34 @@ function syncEditsFromScan(scan) {
 }
 
 function updateState(st) {
+  if (st && st.instanceId) {
+    if (st.instanceId === lastInstanceId) {
+      if (typeof st.revision === "number" && lastStateRev > 0 && st.revision <= lastStateRev) {
+        return; // Drop stale or duplicate snapshot (e.g. delayed SSE frame behind HTTP response).
+      }
+    } else {
+      lastInstanceId = st.instanceId;
+      lastStateRev = 0;
+    }
+    if (typeof st.revision === "number") {
+      lastStateRev = st.revision;
+    }
+  }
   appState = st;
+  if (!autoEjectInitialized && typeof st.autoEject === "boolean") {
+    document.getElementById("autoEject").checked = st.autoEject;
+    autoEjectInitialized = true;
+  }
   const pill = document.getElementById("phasePill");
   pill.textContent = st.phase;
   pill.className = "pill " + st.phase;
   document.getElementById("statusMsg").textContent = st.message || "";
   document.getElementById("outputDir").textContent = st.outputDir || "";
 
-  const busy = st.phase === "scanning" || st.phase === "extracting";
+  const busy = st.phase === "scanning" || st.phase === "extracting" || st.phase === "ejecting";
   document.getElementById("btnScan").disabled = busy;
-  document.getElementById("btnEject").disabled = st.phase === "extracting";
-  document.getElementById("btnCancel").style.display = busy ? "inline-block" : "none";
+  document.getElementById("btnEject").disabled = busy;
+  document.getElementById("btnCancel").style.display = (st.phase === "scanning" || st.phase === "extracting") ? "inline-block" : "none";
 
   const metaEl = document.getElementById("discMeta");
   const lookupBar = document.getElementById("lookupBar");
@@ -301,18 +346,16 @@ function updateState(st) {
       : (sc.catalogSource === "cache" ? "Matched from local cache" : (sc.catalogSource === "live" ? "Matched via TheDiscDB" : "No catalog match"));
     document.getElementById("catalogInfo").textContent = catTxt;
 
-    if (sc.warnings && sc.warnings.length > 0) {
-      showAlert("Disc warnings: " + sc.warnings.join(" | "), "warn");
-    } else if (st.phase === "error") {
-      showAlert(st.message, "err");
-    } else if (st.phase === "done") {
-      showAlert(st.message, "ok");
-    } else {
-      showAlert("");
-    }
+    showWarnings(sc.warnings);
   } else {
     metaEl.innerHTML = st.drivePath ? `<span>Drive: <strong class="mono">${esc(st.drivePath)}</strong></span>` : "";
     lookupBar.style.display = "none";
+    showWarnings(null);
+  }
+
+  const phaseAlertKey = `${st.phase}|${st.phase === "error" || st.phase === "done" ? (st.message || "") : ""}`;
+  if (phaseAlertKey !== lastPhaseAlertKey) {
+    lastPhaseAlertKey = phaseAlertKey;
     if (st.phase === "error") showAlert(st.message, "err");
     else if (st.phase === "done") showAlert(st.message, "ok");
     else showAlert("");
@@ -341,11 +384,11 @@ function updateState(st) {
   logBox.scrollTop = logBox.scrollHeight;
 
   syncEditsFromScan(st.scan);
-  renderTable();
+  renderTable(false);
 }
 
 function updateExtractButton() {
-  const busy = appState && (appState.phase === "scanning" || appState.phase === "extracting");
+  const busy = appState && (appState.phase === "scanning" || appState.phase === "extracting" || appState.phase === "ejecting");
   const selected = Object.values(edits).filter(e => e.selected);
   const btn = document.getElementById("btnExtract");
   btn.textContent = `Extract Selected (${selected.length})`;
@@ -374,9 +417,21 @@ function onEdit(num, field, value) {
   updateExtractButton();
 }
 
-function renderTable() {
+function renderTable(force) {
   const wrap = document.getElementById("tableWrap");
   const sc = appState && appState.scan;
+  const busy = !!(appState && (appState.phase === "scanning" || appState.phase === "extracting" || appState.phase === "ejecting"));
+  const showHidden = document.getElementById("showHidden").checked;
+  const existsSig = sc && sc.suggestions ? sc.suggestions.map(s => `${s.exists ? 1 : 0}:${s.plexPath || ""}`).join("|") : "";
+  const renderKey = sc
+    ? `scan:${lastScanSig}|busy:${busy}|hidden:${showHidden}|exists:${existsSig}`
+    : `empty:${appState ? appState.phase : ""}`;
+  if (!force && renderKey === lastTableRenderKey) {
+    updateExtractButton();
+    return;
+  }
+  lastTableRenderKey = renderKey;
+
   if (!sc || !sc.suggestions || sc.suggestions.length === 0) {
     wrap.className = "empty";
     wrap.innerHTML = appState && appState.phase === "scanning"
@@ -386,8 +441,6 @@ function renderTable() {
     return;
   }
 
-  const showHidden = document.getElementById("showHidden").checked;
-  const busy = appState.phase === "scanning" || appState.phase === "extracting";
   const rows = sc.suggestions.filter(s => showHidden || !s.hidden || (edits[s.title.number] && edits[s.title.number].selected));
   const hiddenCount = sc.suggestions.length - rows.length;
 
@@ -444,9 +497,19 @@ function renderTable() {
   updateExtractButton();
 }
 
+const API_HEADERS = { "Content-Type": "application/json", "X-AutoRipper-Request": "1" };
+
 async function triggerScan() {
   showAlert("");
-  await fetch("/api/scan", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({}) });
+  const res = await fetch("/api/scan", { method: "POST", headers: API_HEADERS, body: JSON.stringify({}) });
+  if (!res.ok) {
+    try {
+      const data = await res.json();
+      showAlert(data.error || "Scan could not start", "err");
+    } catch (e) {
+      showAlert("Scan could not start", "err");
+    }
+  }
 }
 
 async function triggerLookup() {
@@ -455,12 +518,12 @@ async function triggerLookup() {
   const season = parseInt(document.getElementById("lookupSeason").value, 10) || 0;
   const res = await fetch("/api/lookup", {
     method: "POST",
-    headers: {"Content-Type":"application/json"},
+    headers: API_HEADERS,
     body: JSON.stringify({ title, season })
   });
   const data = await res.json();
   if (!res.ok) showAlert(data.error || "Lookup failed", "err");
-  else { lastScanSig = ""; updateState(data); }
+  else updateState(data);
 }
 
 async function triggerExtract() {
@@ -484,21 +547,22 @@ async function triggerExtract() {
   }
   if (!items.length) return;
   const autoEject = document.getElementById("autoEject").checked;
+  const scanId = appState && appState.scan ? (appState.scan.scanId || "") : "";
   const res = await fetch("/api/extract", {
     method: "POST",
-    headers: {"Content-Type":"application/json"},
-    body: JSON.stringify({ items, autoEject })
+    headers: API_HEADERS,
+    body: JSON.stringify({ scanId, items, autoEject })
   });
   const data = await res.json();
   if (!res.ok) showAlert(data.error || "Extraction could not start", "err");
 }
 
 async function triggerCancel() {
-  await fetch("/api/cancel", { method: "POST" });
+  await fetch("/api/cancel", { method: "POST", headers: { "X-AutoRipper-Request": "1" } });
 }
 
 async function triggerEject() {
-  const res = await fetch("/api/eject", { method: "POST" });
+  const res = await fetch("/api/eject", { method: "POST", headers: { "X-AutoRipper-Request": "1" } });
   if (!res.ok) {
     const data = await res.json();
     showAlert(data.error || "Eject failed", "err");

@@ -8,7 +8,10 @@ import (
 )
 
 func TestConfigureSettingsInjectsAndPreserves(t *testing.T) {
-	dir := t.TempDir()
+	dir := filepath.Join(t.TempDir(), ".MakeMKV")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	confPath := filepath.Join(dir, "settings.conf")
 	initial := "io_ErrorRetryCount = \"5\"\napp_Key = \"T-old-key\"\n"
 	if err := os.WriteFile(confPath, []byte(initial), 0o600); err != nil {
@@ -48,12 +51,25 @@ func TestConfigureSettingsInjectsAndPreserves(t *testing.T) {
 }
 
 func TestConfigureSettingsNoOpWhenEmpty(t *testing.T) {
-	dir := t.TempDir()
+	dir := filepath.Join(t.TempDir(), ".MakeMKV")
 	changed, err := ConfigureSettings(SettingsOptions{ConfigDir: dir})
 	if err != nil || changed {
 		t.Fatalf("expected no-op, got (%v, %v)", changed, err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "settings.conf")); !os.IsNotExist(err) {
 		t.Fatal("settings.conf should not be created when no options are set")
+	}
+}
+
+func TestConfigureSettingsRejectsUnsupportedConfigDir(t *testing.T) {
+	badDir := filepath.Join(t.TempDir(), "custom-mkv-dir")
+	if _, _, err := ResolveSettingsDir(badDir); err == nil {
+		t.Fatal("expected ResolveSettingsDir to reject directory not named .MakeMKV")
+	}
+	if _, err := ConfigureSettings(SettingsOptions{ConfigDir: badDir, Key: "T-key"}); err == nil {
+		t.Fatal("expected ConfigureSettings to reject directory not named .MakeMKV")
+	}
+	if _, err := ConfigureSettings(SettingsOptions{ConfigDir: badDir}); err == nil {
+		t.Fatal("expected ConfigureSettings to reject invalid ConfigDir even without key/sdfStop")
 	}
 }

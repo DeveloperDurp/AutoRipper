@@ -9,14 +9,47 @@ import (
 
 // SettingsOptions controls MakeMKV settings.conf values injected at startup.
 type SettingsOptions struct {
-	ConfigDir string // Directory containing settings.conf (defaults to $HOME/.MakeMKV).
+	ConfigDir string // Directory containing settings.conf (defaults to $HOME/.MakeMKV; custom paths must end with /.MakeMKV).
 	Key       string // Optional MakeMKV license key -> app_Key = "<key>".
 	SDFStop   string // Optional LibreDrive stop list/wildcard -> sdf_Stop = "<val>".
 }
 
-// ConfigureSettings updates <ConfigDir>/settings.conf with any non-empty values from opts,
-// preserving existing unrelated settings. Returns true if settings.conf was updated.
+// ResolveSettingsDir validates and resolves the MakeMKV settings directory and the HOME
+// directory makemkvcon needs in order to read it. Because makemkvcon always reads
+// $HOME/.MakeMKV/settings.conf, any explicit ConfigDir must end with ".MakeMKV".
+func ResolveSettingsDir(configDir string) (dir, homeDir string, err error) {
+	raw := strings.TrimSpace(configDir)
+	if raw == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", "", fmt.Errorf("resolve home dir for MakeMKV settings: %w", err)
+		}
+		home = filepath.Clean(home)
+		return filepath.Join(home, ".MakeMKV"), home, nil
+	}
+	abs, err := filepath.Abs(filepath.Clean(raw))
+	if err != nil {
+		return "", "", fmt.Errorf("resolve MakeMKV config dir %q: %w", configDir, err)
+	}
+	if filepath.Base(abs) != ".MakeMKV" {
+		return "", "", fmt.Errorf("unsupported MAKEMKV_CONFIG_DIR %q: makemkvcon only reads $HOME/.MakeMKV/settings.conf, so the path must end with /.MakeMKV", configDir)
+	}
+	return abs, filepath.Dir(abs), nil
+}
+
+// ConfigureSettings validates ConfigDir (if set) and updates <ConfigDir>/settings.conf with
+// any non-empty values from opts, preserving existing unrelated settings. Returns true if
+// settings.conf was updated.
 func ConfigureSettings(opts SettingsOptions) (bool, error) {
+	var resolvedDir string
+	if strings.TrimSpace(opts.ConfigDir) != "" {
+		var err error
+		resolvedDir, _, err = ResolveSettingsDir(opts.ConfigDir)
+		if err != nil {
+			return false, err
+		}
+	}
+
 	updates := make(map[string]string)
 	if k := sanitizeConfValue(opts.Key); k != "" {
 		updates["app_Key"] = k
@@ -28,13 +61,13 @@ func ConfigureSettings(opts SettingsOptions) (bool, error) {
 		return false, nil
 	}
 
-	dir := strings.TrimSpace(opts.ConfigDir)
+	dir := resolvedDir
 	if dir == "" {
-		home, err := os.UserHomeDir()
+		var err error
+		dir, _, err = ResolveSettingsDir("")
 		if err != nil {
-			return false, fmt.Errorf("resolve home dir for MakeMKV settings: %w", err)
+			return false, err
 		}
-		dir = filepath.Join(home, ".MakeMKV")
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return false, fmt.Errorf("create MakeMKV config dir: %w", err)

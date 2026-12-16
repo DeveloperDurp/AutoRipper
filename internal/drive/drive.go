@@ -68,12 +68,34 @@ func (m *LinuxManager) DriveStatus(dev string) (int, error) {
 }
 
 func (m *LinuxManager) DiskSeq(dev string) (string, error) {
-	name := filepath.Base(dev)
-	b, err := os.ReadFile(filepath.Join("/sys/block", name, "diskseq"))
+	b, err := os.ReadFile(filepath.Join(sysBlockDir(dev), "diskseq"))
 	if err != nil {
 		return "", err
 	}
 	return strings.TrimSpace(string(b)), nil
+}
+
+// sysBlockDir resolves the sysfs block directory for dev using its major:minor device number
+// (/sys/dev/block/<major>:<minor>), falling back to /sys/block/<basename>. Using major:minor
+// ensures sysfs lookups work even when a container remaps host /dev/sr1 to /dev/sr0.
+func sysBlockDir(dev string) string {
+	if info, err := os.Stat(dev); err == nil && info.Mode()&os.ModeDevice != 0 {
+		if st, ok := info.Sys().(*syscall.Stat_t); ok {
+			maj, min := linuxDevMajorMinor(uint64(st.Rdev))
+			p := filepath.Join("/sys/dev/block", fmt.Sprintf("%d:%d", maj, min))
+			if _, err := os.Stat(p); err == nil {
+				return p
+			}
+		}
+	}
+	return filepath.Join("/sys/block", filepath.Base(dev))
+}
+
+// linuxDevMajorMinor decodes Linux dev_t into (major, minor) per <sys/sysmacros.h>.
+func linuxDevMajorMinor(rdev uint64) (uint32, uint32) {
+	major := uint32(((rdev >> 8) & 0x00000fff) | ((rdev >> 32) & 0xfffff000))
+	minor := uint32((rdev & 0x000000ff) | ((rdev >> 12) & 0xffffff00))
+	return major, minor
 }
 
 func (m *LinuxManager) CheckBusy(dev string) error {
@@ -95,7 +117,7 @@ func (m *LinuxManager) CheckBusy(dev string) error {
 			}
 		}
 	}
-	statPath := filepath.Join("/sys/block", filepath.Base(dev), "stat")
+	statPath := filepath.Join(sysBlockDir(dev), "stat")
 	b, err := os.ReadFile(statPath)
 	if err != nil {
 		return err
@@ -315,10 +337,19 @@ func (m *LinuxManager) Eject(ctx context.Context, dev string) error {
 	if dev == "" {
 		return nil
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if bin, err := exec.LookPath("eject"); err == nil {
 		if err := exec.CommandContext(ctx, bin, dev).Run(); err == nil {
 			return nil
 		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	f, err := os.OpenFile(dev, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {

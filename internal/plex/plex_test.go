@@ -1,8 +1,11 @@
 package plex
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 
 	"gitlab.durp.info/durfy/apps/autoripper/internal/model"
@@ -64,6 +67,236 @@ func TestPublishDoesNotOverwrite(t *testing.T) {
 	}
 	if err := Publish(src, dst); err == nil {
 		t.Fatal("expected second Publish to refuse overwriting existing file")
+	}
+}
+
+func TestPublishFallbackWhenHardLinkUnsupported(t *testing.T) {
+	// 1. Hard link unsupported -> atomic RENAME_NOREPLACE publishes and refuses overwrite.
+	for _, simErr := range []error{syscall.EOPNOTSUPP, syscall.EPERM} {
+		root := t.TempDir()
+		src := filepath.Join(root, "src.mkv")
+		rel := filepath.Join("Show", "Season 01", "ep.mkv")
+		if err := os.WriteFile(src, []byte("payload"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		noLink := func(_ int, _ string, _ int, _ string) error { return simErr }
+		if err := publishWithHooks(context.Background(), root, src, rel, noLink, renameAtNoReplace); err != nil {
+			t.Fatalf("publishWithHooks(%v) failed: %v", simErr, err)
+		}
+		dst := filepath.Join(root, rel)
+		b, err := os.ReadFile(dst)
+		if err != nil || string(b) != "payload" {
+			t.Fatalf("unexpected destination content: %q err=%v", string(b), err)
+		}
+		// Must still refuse to overwrite existing destination.
+		src2 := filepath.Join(root, "src2.mkv")
+		_ = os.WriteFile(src2, []byte("overwrite"), 0o644)
+		if err := publishWithHooks(context.Background(), root, src2, rel, noLink, renameAtNoReplace); err == nil {
+			t.Fatalf("expected overwrite refusal for %v", simErr)
+		}
+	}
+
+	// 2. Concurrent destination creation between initial Lstat and RENAME_NOREPLACE preserves existing file.
+	{
+		root := t.TempDir()
+		src := filepath.Join(root, "src.mkv")
+		rel := filepath.Join("Race", "movie.mkv")
+		dst := filepath.Join(root, rel)
+		if err := os.WriteFile(src, []byte("new-data"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		racyLink := func(_ int, _ string, _ int, _ string) error {
+			// Simulate another writer creating the destination after Lstat passed.
+			_ = os.WriteFile(dst, []byte("existing-writer"), 0o644)
+			return syscall.EOPNOTSUPP
+		}
+		if err := publishWithHooks(context.Background(), root, src, rel, racyLink, renameAtNoReplace); err == nil {
+			t.Fatal("expected error when destination created concurrently")
+		}
+		b, err := os.ReadFile(dst)
+		if err != nil || string(b) != "existing-writer" {
+			t.Fatalf("concurrent file was clobbered: %q err=%v", string(b), err)
+		}
+	}
+
+	// 3. Simulated EXDEV followed by hard-link-unsupported commits atomically via RENAME_NOREPLACE.
+	{
+		root := t.TempDir()
+		src := filepath.Join(root, "src.mkv")
+		rel := filepath.Join("Movie", "Movie.mkv")
+		if err := os.WriteFile(src, []byte("cross-fs"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		calls := 0
+		crossFSNoLink := func(_ int, _ string, _ int, _ string) error {
+			calls++
+			if calls == 1 {
+				return syscall.EXDEV
+			}
+			return syscall.EOPNOTSUPP
+		}
+		if err := publishWithHooks(context.Background(), root, src, rel, crossFSNoLink, renameAtNoReplace); err != nil {
+			t.Fatalf("cross-FS RENAME_NOREPLACE fallback failed: %v", err)
+		}
+		b, err := os.ReadFile(filepath.Join(root, rel))
+		if err != nil || string(b) != "cross-fs" {
+			t.Fatalf("unexpected cross-FS content: %q err=%v", string(b), err)
+		}
+	}
+}
+
+func TestPublishFailsClosedWhenNoAtomicPrimitiveSupported(t *testing.T) {
+	noRename := func(_ int, _ string, _ int, _ string) error { return syscall.ENOSYS }
+
+	// Same-FS: neither hard-link nor RENAME_NOREPLACE supported -> fail closed, never create final file.
+	{
+		root := t.TempDir()
+		src := filepath.Join(root, "src.mkv")
+		rel := filepath.Join("Movie", "Movie.mkv")
+		if err := os.WriteFile(src, []byte("payload"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		noLink := func(_ int, _ string, _ int, _ string) error { return syscall.EOPNOTSUPP }
+		if err := publishWithHooks(context.Background(), root, src, rel, noLink, noRename); err == nil {
+			t.Fatal("expected fail-closed error when neither hard-link nor RENAME_NOREPLACE is supported")
+		}
+		if _, err := os.Stat(filepath.Join(root, rel)); !os.IsNotExist(err) {
+			t.Fatalf("final file must not exist after fail-closed publish, err=%v", err)
+		}
+	}
+
+	// Cross-FS (EXDEV): staging copy cleaned up and final file never created.
+	{
+		root := t.TempDir()
+		src := filepath.Join(root, "src.mkv")
+		rel := filepath.Join("Movie", "Movie.mkv")
+		if err := os.WriteFile(src, []byte("payload"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		calls := 0
+		crossFSNoLink := func(_ int, _ string, _ int, _ string) error {
+			calls++
+			if calls == 1 {
+				return syscall.EXDEV
+			}
+			return syscall.EOPNOTSUPP
+		}
+		if err := publishWithHooks(context.Background(), root, src, rel, crossFSNoLink, noRename); err == nil {
+			t.Fatal("expected fail-closed error on cross-FS when neither link nor RENAME_NOREPLACE is supported")
+		}
+		entries, err := os.ReadDir(filepath.Join(root, "Movie"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("expected no final or staging files left behind, found %d entries", len(entries))
+		}
+	}
+}
+
+func TestPublishRejectsSymlinkParentEscape(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(root, "Movie")); err != nil {
+		t.Fatal(err)
+	}
+	src := filepath.Join(t.TempDir(), "rip.mkv")
+	if err := os.WriteFile(src, []byte("data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := PublishContext(context.Background(), root, src, filepath.Join("Movie", "Movie.mkv")); err == nil {
+		t.Fatal("expected PublishContext to reject symlinked parent directory")
+	}
+	if _, err := os.Stat(filepath.Join(outside, "Movie.mkv")); err == nil {
+		t.Fatal("file escaped output root through parent symlink")
+	}
+}
+
+func TestPublishAnchoredAgainstConcurrentParentSymlinkSwap(t *testing.T) {
+	for _, mode := range []string{"renameat2", "exdev_staging"} {
+		root := t.TempDir()
+		outside := t.TempDir()
+		src := filepath.Join(root, "rip.mkv")
+		if err := os.WriteFile(src, []byte("anchored-"+mode), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		swapped := false
+		swapHook := func(_ int, _ string, _ int, _ string) error {
+			if !swapped {
+				swapped = true
+				// Swap verified parent dir for a symlink pointing outside root mid-publication.
+				if err := os.Rename(filepath.Join(root, "Movie"), filepath.Join(root, "Movie.orig")); err != nil {
+					t.Errorf("rename Movie failed: %v", err)
+				}
+				if err := os.Symlink(outside, filepath.Join(root, "Movie")); err != nil {
+					t.Errorf("symlink Movie failed: %v", err)
+				}
+			}
+			if mode == "exdev_staging" {
+				return syscall.EXDEV
+			}
+			return syscall.EOPNOTSUPP
+		}
+		if mode == "exdev_staging" {
+			calls := 0
+			origSwap := swapHook
+			swapHook = func(oldDirFD int, oldPath string, newDirFD int, newName string) error {
+				calls++
+				if calls == 1 {
+					return origSwap(oldDirFD, oldPath, newDirFD, newName)
+				}
+				return linkAt(oldDirFD, oldPath, newDirFD, newName)
+			}
+		}
+		if err := publishWithHooks(context.Background(), root, src, filepath.Join("Movie", "Movie.mkv"), swapHook, renameAtNoReplace); err != nil {
+			t.Fatalf("mode=%s: publishWithHooks failed: %v", mode, err)
+		}
+		if _, err := os.Stat(filepath.Join(outside, "Movie.mkv")); err == nil {
+			t.Fatalf("mode=%s: file escaped into symlink target outside root!", mode)
+		}
+		b, err := os.ReadFile(filepath.Join(root, "Movie.orig", "Movie.mkv"))
+		if err != nil || string(b) != "anchored-"+mode {
+			t.Fatalf("mode=%s: expected file anchored in original dirfd (Movie.orig), got %q err=%v", mode, string(b), err)
+		}
+	}
+}
+
+func TestPublishContextCancellation(t *testing.T) {
+	// 1. Pre-canceled context aborts immediately.
+	root := t.TempDir()
+	src := filepath.Join(t.TempDir(), "rip.mkv")
+	if err := os.WriteFile(src, []byte("data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	rel := filepath.Join("Movie", "Movie.mkv")
+	if err := PublishContext(ctx, root, src, rel); err == nil {
+		t.Fatal("expected canceled PublishContext to fail")
+	}
+	if _, err := os.Stat(filepath.Join(root, rel)); err == nil {
+		t.Fatal("canceled PublishContext should not create destination")
+	}
+
+	// 2. Cancellation during failed hard-link must NOT invoke rename fallback.
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	renameCalled := false
+	cancelOnLink := func(_ int, _ string, _ int, _ string) error {
+		cancel2()
+		return syscall.EOPNOTSUPP
+	}
+	trackRename := func(oldDirFD int, oldPath string, newDirFD int, newName string) error {
+		renameCalled = true
+		return renameAtNoReplace(oldDirFD, oldPath, newDirFD, newName)
+	}
+	if err := publishWithHooks(ctx2, root, src, rel, cancelOnLink, trackRename); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if renameCalled {
+		t.Fatal("rename fallback was called after context cancellation")
+	}
+	if _, err := os.Stat(filepath.Join(root, rel)); err == nil {
+		t.Fatal("destination should not exist after mid-publish cancellation")
 	}
 }
 

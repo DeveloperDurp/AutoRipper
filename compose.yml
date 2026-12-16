@@ -12,6 +12,7 @@ services:
       # Optional: set to "*" to disable LibreDrive on 1080p/DVD-only Pioneer drives.
       MAKEMKV_SDF_STOP: "${MAKEMKV_SDF_STOP:-}"
       AUTORIPPER_ADDR: ":8080"
+      AUTORIPPER_ALLOWED_HOSTS: "${AUTORIPPER_ALLOWED_HOSTS:-}"
       AUTORIPPER_OUTPUT: "/output"
       AUTORIPPER_CACHE: "/state/cache"
       AUTORIPPER_DRIVE: "${AUTORIPPER_DRIVE:-}"

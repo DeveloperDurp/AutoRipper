@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"os"
@@ -40,14 +41,24 @@ type Service struct {
 	verifier plex.Verifier
 	readDVD  DVDReader
 
-	mu             sync.RWMutex
-	state          model.AppState
-	lastSeenKey    string // device + "|" + fsuid + "|" + diskseq for auto-scan deduplication
-	activeCancel   context.CancelFunc
-	subscribers    map[chan model.AppState]struct{}
-	dvdAliases     map[string][]int
-	cachedNodes    []catalog.MediaNode
-	cachedNodesKey string
+	mu           sync.RWMutex
+	baseCtx      context.Context
+	baseCancel   context.CancelFunc
+	shuttingDown bool
+	workers      sync.WaitGroup
+	instanceID   string
+	state        model.AppState
+	lastSeenKey  string // device + "|" + fsuuid + "|" + fslabel (with diskseq fallback when fsuuid is empty)
+	scanSeq      uint64
+	activeOpID   uint64
+	activeCancel context.CancelFunc
+	subscribers  map[chan model.AppState]struct{}
+	dvdAliases   map[string][]int
+}
+
+func (s *Service) nextScanIDLocked() string {
+	s.scanSeq++
+	return fmt.Sprintf("%s-%d", s.instanceID, s.scanSeq)
 }
 
 func New(cfg Config, dm drive.Manager, mk makemkv.Runner, cat catalog.Client, ver plex.Verifier) *Service {
@@ -61,6 +72,8 @@ func New(cfg Config, dm drive.Manager, mk makemkv.Runner, cat catalog.Client, ve
 	if cfg.StagingDir == "" {
 		cfg.StagingDir = cfg.OutputDir
 	}
+	baseCtx, baseCancel := context.WithCancel(context.Background())
+	instID := rand.Text()
 	s := &Service{
 		cfg:         cfg,
 		drives:      dm,
@@ -68,18 +81,67 @@ func New(cfg Config, dm drive.Manager, mk makemkv.Runner, cat catalog.Client, ve
 		catalog:     cat,
 		verifier:    ver,
 		readDVD:     dvd.ReadTitlesFromDevice,
+		baseCtx:     baseCtx,
+		baseCancel:  baseCancel,
+		instanceID:  instID,
 		subscribers: make(map[chan model.AppState]struct{}),
 		state: model.AppState{
-			Phase:     "idle",
-			Message:   "Waiting for a disc...",
-			OutputDir: cfg.OutputDir,
-			AutoScan:  cfg.AutoScan,
-			AutoEject: cfg.AutoEject,
-			DrivePath: cfg.RequestedDev,
-			UpdatedAt: time.Now().Format(time.RFC3339),
+			InstanceID: instID,
+			Revision:   1,
+			Phase:      "idle",
+			Message:    "Waiting for a disc...",
+			OutputDir:  cfg.OutputDir,
+			AutoScan:   cfg.AutoScan,
+			AutoEject:  cfg.AutoEject,
+			DrivePath:  cfg.RequestedDev,
+			UpdatedAt:  time.Now().Format(time.RFC3339),
 		},
 	}
 	return s
+}
+
+// Done returns a channel that is closed when Shutdown is called.
+func (s *Service) Done() <-chan struct{} {
+	return s.baseCtx.Done()
+}
+
+// BeginShutdown marks the service as shutting down and cancels the root context
+// and any active scan or extraction without blocking on worker completion.
+func (s *Service) BeginShutdown() {
+	s.mu.Lock()
+	s.shuttingDown = true
+	cancel := s.activeCancel
+	baseCancel := s.baseCancel
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if baseCancel != nil {
+		baseCancel()
+	}
+}
+
+// WaitWorkers waits for all tracked background workers to exit, or returns ctx.Err()
+// if ctx expires first.
+func (s *Service) WaitWorkers(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() {
+		s.workers.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Shutdown cancels the service's root context and any active scan or extraction,
+// then waits for background workers to complete cleanup (e.g. removing partial files).
+func (s *Service) Shutdown() {
+	s.BeginShutdown()
+	s.workers.Wait()
 }
 
 // SetDVDReader overrides the DVD IFO reader (used in unit tests).
@@ -102,17 +164,54 @@ func (s *Service) cloneStateLocked() model.AppState {
 	st.Progress.Completed = append([]string(nil), s.state.Progress.Completed...)
 	st.Progress.Skipped = append([]string(nil), s.state.Progress.Skipped...)
 	st.Progress.Failed = append([]string(nil), s.state.Progress.Failed...)
+	st.Scan = cloneScan(s.state.Scan)
 	return st
+}
+
+func cloneTitle(t model.Title) model.Title {
+	t.Parts = append([]uint64(nil), t.Parts...)
+	t.Aliases = append([]int(nil), t.Aliases...)
+	return t
+}
+
+func cloneScan(src *model.DiscScan) *model.DiscScan {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	cp.Warnings = append([]string(nil), src.Warnings...)
+	cp.OrderNumbers = append([]int(nil), src.OrderNumbers...)
+	if src.Titles != nil {
+		cp.Titles = make([]model.Title, len(src.Titles))
+		for i, t := range src.Titles {
+			cp.Titles[i] = cloneTitle(t)
+		}
+	}
+	if src.PhysicalTitles != nil {
+		cp.PhysicalTitles = make([]model.Title, len(src.PhysicalTitles))
+		for i, t := range src.PhysicalTitles {
+			cp.PhysicalTitles[i] = cloneTitle(t)
+		}
+	}
+	if src.Suggestions != nil {
+		cp.Suggestions = make([]model.Suggestion, len(src.Suggestions))
+		for i, sg := range src.Suggestions {
+			sg.Title = cloneTitle(sg.Title)
+			sg.Ambiguous = append([]model.Match(nil), sg.Ambiguous...)
+			cp.Suggestions[i] = sg
+		}
+	}
+	return &cp
 }
 
 // Subscribe returns a channel that receives AppState snapshots and an unsubscribe function.
 func (s *Service) Subscribe() (<-chan model.AppState, func()) {
 	ch := make(chan model.AppState, 16)
 	s.mu.Lock()
-	s.subscribers[ch] = struct{}{}
 	initial := s.cloneStateLocked()
-	s.mu.Unlock()
 	ch <- initial
+	s.subscribers[ch] = struct{}{}
+	s.mu.Unlock()
 	return ch, func() {
 		s.mu.Lock()
 		delete(s.subscribers, ch)
@@ -122,6 +221,7 @@ func (s *Service) Subscribe() (<-chan model.AppState, func()) {
 }
 
 func (s *Service) broadcastLocked() {
+	s.state.Revision++
 	s.state.UpdatedAt = time.Now().Format(time.RFC3339)
 	snap := s.cloneStateLocked()
 	for ch := range s.subscribers {
@@ -152,46 +252,80 @@ func (s *Service) addLog(format string, args ...any) {
 	s.mu.Unlock()
 }
 
+func isBusyPhase(phase string) bool {
+	return phase == "scanning" || phase == "extracting" || phase == "ejecting"
+}
+
+func discIdentityKey(props model.DriveProps) string {
+	if props.FSUUID != "" {
+		return fmt.Sprintf("%s|%s|%s", props.Device, props.FSUUID, props.FSLabel)
+	}
+	return fmt.Sprintf("%s||%s|%s", props.Device, props.FSLabel, props.DiskSeq)
+}
+
 // StartWatcher polls optical drives in the background and triggers auto-scan on new disc insert.
 func (s *Service) StartWatcher(ctx context.Context) {
 	ticker := time.NewTicker(s.cfg.PollInterval)
 	defer ticker.Stop()
 
 	checkOnce := func() {
+		if ctx.Err() != nil {
+			return
+		}
 		s.mu.RLock()
 		phase := s.state.Phase
 		autoScan := s.state.AutoScan
 		lastKey := s.lastSeenKey
+		startSeq := s.scanSeq
+		startOpID := s.activeOpID
 		s.mu.RUnlock()
 
-		if phase == "scanning" || phase == "extracting" {
+		if isBusyPhase(phase) {
 			return
 		}
 		props, err := s.drives.Detect(ctx, s.cfg.RequestedDev)
 		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			if lastKey != "" {
 				s.mu.Lock()
-				s.lastSeenKey = ""
-				if s.state.Phase == "ready" || s.state.Phase == "done" || s.state.Phase == "error" {
-					s.state.Phase = "idle"
-					s.state.Message = "Disc removed. Waiting for next disc..."
-					s.state.Scan = nil
-					s.broadcastLocked()
+				if s.scanSeq == startSeq && s.activeOpID == startOpID && !isBusyPhase(s.state.Phase) {
+					s.lastSeenKey = ""
+					if s.state.Phase == "ready" || s.state.Phase == "done" || s.state.Phase == "error" || s.state.Scan != nil {
+						s.scanSeq++
+						s.dvdAliases = nil
+						s.state.Phase = "idle"
+						s.state.Message = "Disc removed. Waiting for next disc..."
+						s.state.Scan = nil
+						s.state.Progress = model.ProgressState{}
+						s.broadcastLocked()
+					}
 				}
 				s.mu.Unlock()
 			}
 			return
 		}
-		key := fmt.Sprintf("%s|%s|%s", props.Device, props.FSUUID, props.FSLabel)
+		key := discIdentityKey(props)
 		if key != lastKey {
-			s.mu.Lock()
-			s.lastSeenKey = key
-			s.state.DrivePath = props.Device
-			s.mu.Unlock()
 			if autoScan {
-				go func() {
-					_ = s.Scan(ctx, "")
-				}()
+				s.startAutoScanIfUnchanged(startSeq, startOpID, key, props.Device)
+			} else {
+				s.mu.Lock()
+				if s.scanSeq != startSeq || s.activeOpID != startOpID || isBusyPhase(s.state.Phase) {
+					s.mu.Unlock()
+					return
+				}
+				s.lastSeenKey = key
+				s.state.DrivePath = props.Device
+				s.scanSeq++
+				s.dvdAliases = nil
+				s.state.Scan = nil
+				s.state.Progress = model.ProgressState{}
+				s.state.Phase = "idle"
+				s.state.Message = "New disc detected. Click Rescan Disc to scan."
+				s.broadcastLocked()
+				s.mu.Unlock()
 			}
 		}
 	}
@@ -207,24 +341,91 @@ func (s *Service) StartWatcher(ctx context.Context) {
 	}
 }
 
+// startAutoScanIfUnchanged atomically verifies that neither scanSeq nor activeOpID changed
+// since the watcher probe began, reserves the scan, updates watcher metadata, and launches
+// the background worker — all within a single write-locked transaction.
+func (s *Service) startAutoScanIfUnchanged(startSeq, startOpID uint64, key, dev string) bool {
+	s.mu.Lock()
+	if s.shuttingDown || isBusyPhase(s.state.Phase) || s.scanSeq != startSeq || s.activeOpID != startOpID {
+		s.mu.Unlock()
+		return false
+	}
+	scanCtx, cancel, opID := s.reserveScanLocked(s.baseCtx, true)
+	s.lastSeenKey = key
+	s.state.DrivePath = dev
+	s.broadcastLocked()
+	s.mu.Unlock()
+	go func() {
+		defer s.workers.Done()
+		_ = s.runScan(scanCtx, cancel, opID, "")
+	}()
+	return true
+}
+
+// StartScan validates that no operation is in progress and launches a disc scan in the
+// background tied to the service lifecycle context (not an HTTP request context).
+func (s *Service) StartScan(overrideTitle string) error {
+	scanCtx, cancel, opID, err := s.beginScan(s.baseCtx, true)
+	if err != nil {
+		return err
+	}
+	go func() {
+		defer s.workers.Done()
+		_ = s.runScan(scanCtx, cancel, opID, overrideTitle)
+	}()
+	return nil
+}
+
 // Scan inspects the currently inserted disc and queries TheDiscDB for suggestions.
 func (s *Service) Scan(ctx context.Context, overrideTitle string) error {
-	s.mu.Lock()
-	if s.state.Phase == "scanning" || s.state.Phase == "extracting" {
-		s.mu.Unlock()
-		return errors.New("an operation is already in progress")
+	scanCtx, cancel, opID, err := s.beginScan(ctx, false)
+	if err != nil {
+		return err
 	}
-	scanCtx, cancel := context.WithCancel(ctx)
+	return s.runScan(scanCtx, cancel, opID, overrideTitle)
+}
+
+func (s *Service) beginScan(parentCtx context.Context, trackWorker bool) (context.Context, context.CancelFunc, uint64, error) {
+	if parentCtx == nil {
+		parentCtx = s.baseCtx
+	}
+	s.mu.Lock()
+	if s.shuttingDown {
+		s.mu.Unlock()
+		return nil, nil, 0, errors.New("service is shutting down")
+	}
+	if isBusyPhase(s.state.Phase) {
+		s.mu.Unlock()
+		return nil, nil, 0, errors.New("an operation is already in progress")
+	}
+	scanCtx, cancel, opID := s.reserveScanLocked(parentCtx, trackWorker)
+	s.broadcastLocked()
+	s.mu.Unlock()
+	return scanCtx, cancel, opID, nil
+}
+
+func (s *Service) reserveScanLocked(parentCtx context.Context, trackWorker bool) (context.Context, context.CancelFunc, uint64) {
+	scanCtx, cancel := context.WithCancel(parentCtx)
+	s.activeOpID++
+	opID := s.activeOpID
 	s.activeCancel = cancel
+	// Invalidate any previous scan so a failed replacement scan never leaves obsolete titles actionable.
+	s.scanSeq++
+	s.dvdAliases = nil
+	s.state.Scan = nil
 	s.state.Phase = "scanning"
 	s.state.Message = "Scanning disc..."
 	s.state.Progress = model.ProgressState{}
-	s.broadcastLocked()
-	s.mu.Unlock()
+	if trackWorker {
+		s.workers.Add(1)
+	}
+	return scanCtx, cancel, opID
+}
 
+func (s *Service) runScan(scanCtx context.Context, cancel context.CancelFunc, opID uint64, overrideTitle string) error {
 	defer func() {
 		s.mu.Lock()
-		if s.activeCancel != nil {
+		if s.activeOpID == opID {
 			s.activeCancel = nil
 		}
 		s.mu.Unlock()
@@ -233,22 +434,30 @@ func (s *Service) Scan(ctx context.Context, overrideTitle string) error {
 
 	props, err := s.drives.Detect(scanCtx, s.cfg.RequestedDev)
 	if err != nil {
-		s.failState("No disc detected: %v", err)
+		s.failState(opID, "No disc detected: %v", err)
 		return err
 	}
 	s.addLog("Detected disc in %s (label=%q, uuid=%s)", props.Device, props.FSLabel, props.FSUUID)
 
 	scan, aliases, err := s.readDiscMetadata(scanCtx, props)
 	if err != nil {
-		s.failState("Scan failed: %v", err)
+		s.failState(opID, "Scan failed: %v", err)
 		return err
 	}
 
 	s.applyCatalog(scanCtx, scan, overrideTitle, 0)
+	if scanCtx.Err() != nil {
+		s.failState(opID, "Scan cancelled.")
+		return scanCtx.Err()
+	}
 
 	s.mu.Lock()
+	if s.activeOpID == opID {
+		s.activeCancel = nil
+	}
+	scan.ScanID = s.nextScanIDLocked()
 	s.dvdAliases = aliases
-	s.lastSeenKey = fmt.Sprintf("%s|%s|%s", props.Device, props.FSUUID, props.FSLabel)
+	s.lastSeenKey = discIdentityKey(props)
 	s.state.DrivePath = props.Device
 	s.state.Scan = scan
 	s.state.Phase = "ready"
@@ -282,7 +491,10 @@ func (s *Service) readDiscMetadata(ctx context.Context, props model.DriveProps) 
 		alt = props.VolumeSet
 		if props.IsDVD {
 			s.addLog("Reading DVD navigation IFOs from %s...", props.Device)
-			if dvdTitles, err := s.readDVD(props.Device); err == nil && len(dvdTitles) > 0 {
+			s.mu.RLock()
+			readDVD := s.readDVD
+			s.mu.RUnlock()
+			if dvdTitles, err := readDVD(props.Device); err == nil && len(dvdTitles) > 0 {
 				nativeDVD = true
 				medium = "DVD"
 				phys = dvdTitles
@@ -384,18 +596,25 @@ func (s *Service) Relookup(ctx context.Context, queryTitle string, seasonOverrid
 		s.mu.Unlock()
 		return errors.New("no scanned disc to re-match; scan a disc first")
 	}
-	if s.state.Phase == "scanning" || s.state.Phase == "extracting" {
+	if isBusyPhase(s.state.Phase) {
 		s.mu.Unlock()
-		return errors.New("cannot re-match while scanning or extracting")
+		return errors.New("cannot re-match while scanning, extracting, or ejecting")
 	}
-	scanCopy := *s.state.Scan
+	scanCopy := cloneScan(s.state.Scan)
+	origSeq := s.scanSeq
+	origOpID := s.activeOpID
 	s.mu.Unlock()
 
 	s.addLog("Re-matching catalog with title=%q season=%d...", queryTitle, seasonOverride)
-	s.applyCatalog(ctx, &scanCopy, queryTitle, seasonOverride)
+	s.applyCatalog(ctx, scanCopy, queryTitle, seasonOverride)
 
 	s.mu.Lock()
-	s.state.Scan = &scanCopy
+	if s.scanSeq != origSeq || s.activeOpID != origOpID || s.state.Scan == nil || isBusyPhase(s.state.Phase) {
+		s.mu.Unlock()
+		return errors.New("disc state changed during catalog lookup")
+	}
+	scanCopy.ScanID = s.nextScanIDLocked()
+	s.state.Scan = scanCopy
 	s.state.Message = fmt.Sprintf("Updated suggestions for %q", scanCopy.QueryTitle)
 	s.broadcastLocked()
 	s.mu.Unlock()
@@ -437,7 +656,7 @@ func (s *Service) applyCatalog(ctx context.Context, scan *model.DiscScan, overri
 			n, src, e := s.catalog.Lookup(ctx, hint, false)
 			if e != nil {
 				err = e
-			} else {
+			} else if len(n) > 0 {
 				nodes, scan.CatalogSource = n, src
 			}
 		}
@@ -488,7 +707,11 @@ func (s *Service) Extract(ctx context.Context, req model.ExtractRequest) error {
 	}
 
 	s.mu.Lock()
-	if s.state.Phase == "scanning" || s.state.Phase == "extracting" {
+	if s.shuttingDown {
+		s.mu.Unlock()
+		return errors.New("service is shutting down")
+	}
+	if isBusyPhase(s.state.Phase) {
 		s.mu.Unlock()
 		return errors.New("an operation is already in progress")
 	}
@@ -496,7 +719,11 @@ func (s *Service) Extract(ctx context.Context, req model.ExtractRequest) error {
 		s.mu.Unlock()
 		return errors.New("no scanned disc ready for extraction")
 	}
-	scan := *s.state.Scan
+	if req.ScanID == "" || req.ScanID != s.state.Scan.ScanID {
+		s.mu.Unlock()
+		return errors.New("scan is out of date; refresh the current disc before extracting")
+	}
+	scan := cloneScan(s.state.Scan)
 	aliases := s.dvdAliases
 	autoEject := s.state.AutoEject
 	if req.AutoEject != nil {
@@ -514,6 +741,7 @@ func (s *Service) Extract(ctx context.Context, req model.ExtractRequest) error {
 	}
 
 	type extractJob struct {
+		item  model.ExtractItem
 		title model.Title
 		rel   string
 		dest  string
@@ -550,6 +778,7 @@ func (s *Service) Extract(ctx context.Context, req model.ExtractRequest) error {
 		}
 		seenDest[dest] = true
 		jobs = append(jobs, extractJob{
+			item:  item,
 			title: t,
 			rel:   rel,
 			dest:  dest,
@@ -557,7 +786,9 @@ func (s *Service) Extract(ctx context.Context, req model.ExtractRequest) error {
 		})
 	}
 
-	extCtx, cancel := context.WithCancel(context.Background())
+	extCtx, cancel := context.WithCancel(s.baseCtx)
+	s.activeOpID++
+	opID := s.activeOpID
 	s.activeCancel = cancel
 	s.state.Phase = "extracting"
 	s.state.Message = fmt.Sprintf("Starting extraction of %d title(s)...", len(jobs))
@@ -565,13 +796,17 @@ func (s *Service) Extract(ctx context.Context, req model.ExtractRequest) error {
 		Active:     true,
 		TotalItems: len(jobs),
 	}
+	s.workers.Add(1)
 	s.broadcastLocked()
 	s.mu.Unlock()
 
 	go func() {
+		defer s.workers.Done()
 		defer func() {
 			s.mu.Lock()
-			s.activeCancel = nil
+			if s.activeOpID == opID {
+				s.activeCancel = nil
+			}
 			s.mu.Unlock()
 			cancel()
 		}()
@@ -582,7 +817,7 @@ func (s *Service) Extract(ctx context.Context, req model.ExtractRequest) error {
 
 		for idx, job := range jobs {
 			if extCtx.Err() != nil {
-				s.failState("Extraction cancelled by user.")
+				s.failState(opID, "Extraction cancelled by user.")
 				return
 			}
 			if _, err := os.Lstat(job.dest); err == nil {
@@ -606,7 +841,7 @@ func (s *Service) Extract(ctx context.Context, req model.ExtractRequest) error {
 
 			// Verify disc hasn't been swapped before starting this title.
 			if fresh, err := s.drives.RefreshAfterEvent(extCtx, scan.Device, curSeq, scan.FSUUID); err != nil {
-				s.failState("Stopped extraction: %v", err)
+				s.failState(opID, "Stopped extraction: %v", err)
 				return
 			} else if fresh != nil {
 				curSeq = fresh.DiskSeq
@@ -619,14 +854,14 @@ func (s *Service) Extract(ctx context.Context, req model.ExtractRequest) error {
 					s.addLog("Mapping DVD titles with MakeMKV...")
 					info, err := s.mkv.Info(extCtx, scan.Device)
 					if err != nil {
-						s.failState("MakeMKV DVD scan failed: %v", err)
+						s.failState(opID, "MakeMKV DVD scan failed: %v", err)
 						return
 					}
 					dvdScan = info.Titles
 				}
 				var aliasIDs []int
-				if len(job.title.Parts) >= 2 && aliases != nil {
-					aliasIDs = aliases[dvd.PartsKey(job.title.Parts)]
+				if key := dvd.AliasKey(job.title); key != "" && aliases != nil {
+					aliasIDs = aliases[key]
 				}
 				mapped, err := makemkv.MapDVDSource(job.title, aliasIDs, dvdScan)
 				if err != nil {
@@ -650,13 +885,13 @@ func (s *Service) Extract(ctx context.Context, req model.ExtractRequest) error {
 			}
 
 			s.addLog("Extracting MakeMKV title %d -> %s", mkvIndex, job.rel)
-			out, err := s.mkv.ExtractMKV(extCtx, scan.Device, mkvIndex, staging, func(curPct, _ float64, phaseMsg string) {
-				overall := (float64(idx)*100.0 + curPct) / float64(len(jobs))
+			out, err := s.mkv.ExtractMKV(extCtx, scan.Device, mkvIndex, staging, func(_, totPct float64, phaseMsg string) {
+				overall := (float64(idx)*100.0 + totPct) / float64(len(jobs))
 				s.mu.Lock()
-				s.state.Progress.TitlePercent = curPct
+				s.state.Progress.TitlePercent = totPct
 				s.state.Progress.TotalPercent = overall
 				if phaseMsg != "" {
-					s.state.Message = fmt.Sprintf("(%d/%d) %s — %.1f%%", idx+1, len(jobs), job.label, curPct)
+					s.state.Message = fmt.Sprintf("(%d/%d) %s — %.1f%%", idx+1, len(jobs), job.label, totPct)
 				}
 				s.broadcastLocked()
 				s.mu.Unlock()
@@ -665,7 +900,7 @@ func (s *Service) Extract(ctx context.Context, req model.ExtractRequest) error {
 			// Check disc swap after rip completes.
 			if fresh, refErr := s.drives.RefreshAfterEvent(extCtx, scan.Device, curSeq, scan.FSUUID); refErr != nil {
 				os.RemoveAll(staging)
-				s.failState("Discarded output: %v", refErr)
+				s.failState(opID, "Discarded output: %v", refErr)
 				return
 			} else if fresh != nil {
 				curSeq = fresh.DiskSeq
@@ -674,7 +909,7 @@ func (s *Service) Extract(ctx context.Context, req model.ExtractRequest) error {
 			if err != nil {
 				os.RemoveAll(staging)
 				if extCtx.Err() != nil {
-					s.failState("Extraction cancelled.")
+					s.failState(opID, "Extraction cancelled.")
 					return
 				}
 				failures++
@@ -698,13 +933,26 @@ func (s *Service) Extract(ctx context.Context, req model.ExtractRequest) error {
 			if s.verifier != nil {
 				if err := s.verifier.Verify(extCtx, mkvFile, job.title); err != nil {
 					os.RemoveAll(staging)
+					if extCtx.Err() != nil {
+						s.failState(opID, "Extraction cancelled.")
+						return
+					}
 					failures++
 					s.recordJobFailure(job.rel, fmt.Errorf("verification failed: %w", err))
 					continue
 				}
 			}
-			if err := plex.Publish(mkvFile, job.dest); err != nil {
+			if extCtx.Err() != nil {
 				os.RemoveAll(staging)
+				s.failState(opID, "Extraction cancelled.")
+				return
+			}
+			if err := plex.PublishContext(extCtx, s.cfg.OutputDir, mkvFile, job.rel); err != nil {
+				os.RemoveAll(staging)
+				if extCtx.Err() != nil {
+					s.failState(opID, "Extraction cancelled.")
+					return
+				}
 				failures++
 				s.recordJobFailure(job.rel, err)
 				continue
@@ -716,10 +964,19 @@ func (s *Service) Extract(ctx context.Context, req model.ExtractRequest) error {
 			s.state.Progress.Completed = append(s.state.Progress.Completed, job.rel)
 			s.state.Progress.TitlePercent = 100
 			s.state.Progress.TotalPercent = float64(idx+1) * 100.0 / float64(len(jobs))
-			// Mark suggestion as existing in UI state.
+			// Update suggestion with the actually confirmed naming and destination path.
 			if s.state.Scan != nil {
 				for si := range s.state.Scan.Suggestions {
 					if s.state.Scan.Suggestions[si].Title.Number == job.title.Number {
+						s.state.Scan.Suggestions[si].Kind = job.item.Kind
+						s.state.Scan.Suggestions[si].Media = job.item.Media
+						s.state.Scan.Suggestions[si].Season = job.item.Season
+						s.state.Scan.Suggestions[si].Episode = job.item.Episode
+						s.state.Scan.Suggestions[si].EpisodeTitle = job.item.EpisodeTitle
+						s.state.Scan.Suggestions[si].PlexPath = job.rel
+						s.state.Scan.Suggestions[si].Exists = true
+						s.state.Scan.Suggestions[si].Selected = false
+					} else if s.state.Scan.Suggestions[si].PlexPath == job.rel {
 						s.state.Scan.Suggestions[si].Exists = true
 						s.state.Scan.Suggestions[si].Selected = false
 					}
@@ -729,8 +986,16 @@ func (s *Service) Extract(ctx context.Context, req model.ExtractRequest) error {
 			s.mu.Unlock()
 		}
 
+		if extCtx.Err() != nil {
+			s.failState(opID, "Extraction cancelled.")
+			return
+		}
+
 		if failures > 0 {
 			s.mu.Lock()
+			if s.activeOpID == opID {
+				s.activeCancel = nil
+			}
 			s.state.Phase = "error"
 			s.state.Progress.Active = false
 			s.state.Message = fmt.Sprintf("Finished with %d failure(s). Completed files are safe.", failures)
@@ -740,15 +1005,29 @@ func (s *Service) Extract(ctx context.Context, req model.ExtractRequest) error {
 		}
 
 		msg := fmt.Sprintf("Done! Saved %d file(s).", len(s.State().Progress.Completed))
-		if autoEject && scan.Device != "" {
-			if err := s.drives.Eject(context.Background(), scan.Device); err != nil {
+		ejected := false
+		if autoEject && scan.Device != "" && extCtx.Err() == nil {
+			if err := s.drives.Eject(extCtx, scan.Device); err != nil {
+				if extCtx.Err() != nil {
+					s.failState(opID, "Extraction cancelled.")
+					return
+				}
 				s.addLog("Warning: auto-eject failed: %v", err)
 			} else {
 				s.addLog("Ejected %s", scan.Device)
 				msg += " Disc ejected."
+				ejected = true
 			}
 		}
 		s.mu.Lock()
+		if s.activeOpID == opID {
+			s.activeCancel = nil
+		}
+		if ejected {
+			s.lastSeenKey = ""
+			s.scanSeq++
+			s.state.Scan = nil
+		}
 		s.state.Phase = "done"
 		s.state.Progress.Active = false
 		s.state.Progress.TotalPercent = 100
@@ -768,10 +1047,13 @@ func (s *Service) recordJobFailure(rel string, err error) {
 	s.mu.Unlock()
 }
 
-func (s *Service) failState(format string, args ...any) {
+func (s *Service) failState(opID uint64, format string, args ...any) {
 	msg := fmt.Sprintf(format, args...)
 	s.addLog("ERROR: %s", msg)
 	s.mu.Lock()
+	if s.activeOpID == opID {
+		s.activeCancel = nil
+	}
 	s.state.Phase = "error"
 	s.state.Progress.Active = false
 	s.state.Message = msg
@@ -794,16 +1076,31 @@ func (s *Service) Cancel() bool {
 
 // Eject ejects the optical drive tray and clears current scan state.
 func (s *Service) Eject(ctx context.Context) error {
-	s.mu.RLock()
-	if s.state.Phase == "extracting" {
-		s.mu.RUnlock()
-		return errors.New("cannot eject while extraction is active; cancel first")
+	s.mu.Lock()
+	if isBusyPhase(s.state.Phase) {
+		s.mu.Unlock()
+		return errors.New("cannot eject while scanning, extracting, or ejecting; cancel first")
 	}
 	dev := s.state.DrivePath
 	if dev == "" && s.state.Scan != nil {
 		dev = s.state.Scan.Device
 	}
-	s.mu.RUnlock()
+	prevPhase := s.state.Phase
+	prevMsg := s.state.Message
+	s.state.Phase = "ejecting"
+	s.state.Message = "Ejecting disc..."
+	s.broadcastLocked()
+	s.mu.Unlock()
+
+	restore := func() {
+		s.mu.Lock()
+		if s.state.Phase == "ejecting" {
+			s.state.Phase = prevPhase
+			s.state.Message = prevMsg
+			s.broadcastLocked()
+		}
+		s.mu.Unlock()
+	}
 
 	if dev == "" {
 		if props, err := s.drives.Detect(ctx, s.cfg.RequestedDev); err == nil {
@@ -811,13 +1108,17 @@ func (s *Service) Eject(ctx context.Context) error {
 		}
 	}
 	if dev == "" {
+		restore()
 		return errors.New("no optical drive found to eject")
 	}
 	if err := s.drives.Eject(ctx, dev); err != nil {
+		restore()
 		return err
 	}
 	s.addLog("Ejected %s", dev)
 	s.mu.Lock()
+	s.scanSeq++
+	s.dvdAliases = nil
 	s.lastSeenKey = ""
 	s.state.Phase = "idle"
 	s.state.Scan = nil

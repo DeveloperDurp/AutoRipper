@@ -51,8 +51,9 @@ Compiled Go web service that automatically detects inserted DVDs and Blu-rays, i
 |---|---|---|
 | `MAKEMKV_KEY` | *(unset)* | MakeMKV license/beta key written to `settings.conf` (`app_Key`) at startup |
 | `MAKEMKV_SDF_STOP` | *(unset)* | Optional LibreDrive exclusion (`*` or drive ID) written to `settings.conf` (`sdf_Stop`) |
-| `MAKEMKV_CONFIG_DIR` | `$HOME/.MakeMKV` | Directory where MakeMKV `settings.conf` is stored (`/config/.MakeMKV` in container) |
+| `MAKEMKV_CONFIG_DIR` | `$HOME/.MakeMKV` | Directory where MakeMKV `settings.conf` is stored (`/config/.MakeMKV` in container; custom paths must end with `/.MakeMKV`) |
 | `AUTORIPPER_ADDR` | `:8080` | HTTP listen address |
+| `AUTORIPPER_ALLOWED_HOSTS` | *(empty)* | Extra trusted `Host` names (comma-separated, e.g. reverse-proxy FQDN); literal IPs, `localhost`, and OS hostname are always allowed |
 | `AUTORIPPER_OUTPUT` | `~/Videos` (`/output` in container) | Plex media library root |
 | `AUTORIPPER_STAGING` | *(same as output)* | Temporary MakeMKV staging directory |
 | `AUTORIPPER_DRIVE` | *(auto)* | Optional device path (e.g., `/dev/sr0`) |
@@ -85,7 +86,7 @@ go test -race -v ./...
       "defaultRegistryUrlTemplate": "https://forum.makemkv.com/forum/viewtopic.php?f=3&t=224",
       "format": "plain",
       "transformTemplates": [
-        "{\"releases\": [$distinct($match($, /{{packageName}}-([0-9]+\\.[0-9]+\\.[0-9]+)\\.tar\\.gz/).groups[0]).{\"version\": $}]}"
+        "{\"releases\": [$distinct($match($join([releases.version], \"\\n\"), /{{packageName}}-([0-9]+\\.[0-9]+\\.[0-9]+)\\.tar\\.gz/).groups[0]).{\"version\": $}]}"
       ]
     }
   }

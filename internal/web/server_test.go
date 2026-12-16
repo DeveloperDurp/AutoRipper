@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"gitlab.durp.info/durfy/apps/autoripper/internal/catalog"
 	"gitlab.durp.info/durfy/apps/autoripper/internal/makemkv"
@@ -74,21 +75,21 @@ func TestWebUIAndAPI(t *testing.T) {
 
 	// 0. Healthcheck endpoint returns 200 OK.
 	rec := httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/healthz", nil))
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"ok"`) {
 		t.Fatalf("unexpected GET /healthz: code=%d body=%s", rec.Code, rec.Body.String())
 	}
 
 	// 1. HTML index page serves embedded UI.
 	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/", nil))
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "AutoRipper") {
 		t.Fatalf("unexpected GET /: code=%d", rec.Code)
 	}
 
 	// 2. GET /api/state returns Interstellar suggestion.
 	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/state", nil))
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/state", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /api/state code=%d", rec.Code)
 	}
@@ -102,16 +103,149 @@ func TestWebUIAndAPI(t *testing.T) {
 
 	// 3. POST /api/preview-path validates Plex path formatting.
 	body := bytes.NewBufferString(`{"kind":"Episode","media":"The Office","season":"5","episode":"6","episodeTitle":"Customer Survey"}`)
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/preview-path", body)
+	req.Header.Set(RequestHeader, "1")
 	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/preview-path", body))
+	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "The Office - S05e06 - Customer Survey.mkv") {
 		t.Fatalf("unexpected preview-path response: %d %s", rec.Code, rec.Body.String())
 	}
 
 	// 4. POST /api/extract rejects empty selection cleanly.
+	req = httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/extract", bytes.NewBufferString(`{"items":[]}`))
+	req.Header.Set(RequestHeader, "1")
 	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/extract", bytes.NewBufferString(`{"items":[]}`)))
+	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 on empty extract, got %d", rec.Code)
 	}
+}
+
+func TestCSRFProtectionRejectsCrossOriginAndDNSRebinding(t *testing.T) {
+	svc := service.New(service.Config{OutputDir: t.TempDir()}, stubDrive{}, stubMKV{}, stubCat{}, stubVerifier{})
+	defer svc.Shutdown()
+	srv := NewServer(svc, "ripper.durp.info")
+
+	for _, path := range []string{"/api/scan", "/api/eject", "/api/cancel", "/api/extract", "/api/lookup"} {
+		// Missing custom header must be rejected with 403.
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080"+path, bytes.NewBufferString(`{}`)))
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("POST %s without %s: got %d, want 403", path, RequestHeader, rec.Code)
+		}
+
+		// Cross-site Sec-Fetch-Site must be rejected with 403 even with header.
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080"+path, bytes.NewBufferString(`{}`))
+		req.Header.Set(RequestHeader, "1")
+		req.Header.Set("Sec-Fetch-Site", "cross-site")
+		rec = httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("POST %s cross-site: got %d, want 403", path, rec.Code)
+		}
+
+		// Mismatched Origin must be rejected with 403.
+		req = httptest.NewRequest(http.MethodPost, "http://ripper.durp.info:8080"+path, bytes.NewBufferString(`{}`))
+		req.Header.Set(RequestHeader, "1")
+		req.Header.Set("Origin", "https://evil.example")
+		rec = httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("POST %s cross-origin: got %d, want 403", path, rec.Code)
+		}
+
+		// DNS rebinding: Origin matches untrusted Host + same-origin Sec-Fetch-Site + custom header -> still 403!
+		req = httptest.NewRequest(http.MethodPost, "http://evil.example:8080"+path, bytes.NewBufferString(`{}`))
+		req.Header.Set(RequestHeader, "1")
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		req.Header.Set("Origin", "http://evil.example:8080")
+		rec = httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("POST %s DNS rebinding: got %d, want 403", path, rec.Code)
+		}
+	}
+
+	// DNS rebinding against GET /api/state is also rejected with 403.
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://evil.example:8080/api/state", nil))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("GET /api/state with untrusted Host: got %d, want 403", rec.Code)
+	}
+
+	// Configured allowed Host with matching Origin succeeds.
+	req := httptest.NewRequest(http.MethodPost, "http://ripper.durp.info:8080/api/cancel", nil)
+	req.Header.Set(RequestHeader, "1")
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	req.Header.Set("Origin", "http://ripper.durp.info:8080")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/cancel with allowlisted Host: got %d, want 200", rec.Code)
+	}
+}
+
+type blockingMKV struct {
+	started chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingMKV) Info(ctx context.Context, _ string) (makemkv.InfoResult, error) {
+	close(b.started)
+	select {
+	case <-b.release:
+	case <-ctx.Done():
+		return makemkv.InfoResult{}, ctx.Err()
+	}
+	return makemkv.InfoResult{
+		Label:  "Interstellar",
+		Medium: "Blu-ray disc",
+		Titles: []model.Title{{Number: 3, Seconds: 10143, Source: "00100.mpls", Size: 40000000000}},
+	}, nil
+}
+
+func (b *blockingMKV) ExtractMKV(_ context.Context, _ string, _ int, _ string, _ makemkv.ProgressFunc) (string, error) {
+	return "", nil
+}
+
+func TestHandleScanSurvivesRequestCancelAndRejectsConcurrent(t *testing.T) {
+	mk := &blockingMKV{started: make(chan struct{}), release: make(chan struct{})}
+	svc := service.New(service.Config{OutputDir: t.TempDir()}, stubDrive{}, mk, stubCat{}, stubVerifier{})
+	defer svc.Shutdown()
+	srv := NewServer(svc)
+
+	reqCtx, cancelReq := context.WithCancel(context.Background())
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/scan", bytes.NewBufferString(`{}`)).WithContext(reqCtx)
+	req.Header.Set(RequestHeader, "1")
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 Accepted, got %d", rec.Code)
+	}
+	// Simulate net/http canceling the request context immediately after ServeHTTP returns.
+	cancelReq()
+
+	<-mk.started
+	// A second scan while scanning must be rejected with 409 Conflict.
+	req2 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/scan", bytes.NewBufferString(`{}`))
+	req2.Header.Set(RequestHeader, "1")
+	rec2 := httptest.NewRecorder()
+	srv.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict during active scan, got %d", rec2.Code)
+	}
+
+	close(mk.release)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		st := svc.State()
+		if st.Phase == "ready" {
+			return
+		}
+		if st.Phase == "error" {
+			t.Fatalf("scan failed after request context canceled: %s", st.Message)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for scan to reach ready, phase=%s", svc.State().Phase)
 }

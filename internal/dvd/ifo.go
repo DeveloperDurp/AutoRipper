@@ -19,7 +19,7 @@ const sectorSize = 2048
 // and Play All playback order if a Play All compilation title was found.
 type LayoutResult struct {
 	Unique  []model.Title
-	Aliases map[string][]int // key: PartsKey(t.Parts) -> physical DVD title numbers
+	Aliases map[string][]int // key: AliasKey(t) -> physical DVD title numbers sharing identical physical cells
 	Order   []model.Title
 	PlayAll *model.Title
 }
@@ -36,14 +36,22 @@ func PartsKey(parts []uint64) string {
 	return b.String()
 }
 
+// AliasKey returns a physical-identity key for a DVD title when both chapter timings
+// and physical playback cell sectors (CellSig) are available; returns "" otherwise.
+func AliasKey(t model.Title) string {
+	if t.CellSig == "" || len(t.Parts) < 2 {
+		return ""
+	}
+	return t.CellSig + "|" + PartsKey(t.Parts)
+}
+
 // Layout finds an exact chapter-by-chapter decomposition of a Play All title,
-// deduplicating titles with identical chapter timings (never by rounded runtime alone).
+// deduplicating only titles proven to play the exact same physical DVD cells and chapter timings.
 func Layout(titles []model.Title) LayoutResult {
 	aliases := make(map[string][]int)
 	var unique []model.Title
 	for _, t := range titles {
-		if len(t.Parts) >= 2 {
-			key := PartsKey(t.Parts)
+		if key := AliasKey(t); key != "" {
 			aliases[key] = append(aliases[key], t.Number)
 			if len(aliases[key]) > 1 {
 				continue
@@ -53,8 +61,8 @@ func Layout(titles []model.Title) LayoutResult {
 	}
 	// Attach aliases slice onto each unique title for convenient UI display.
 	for i := range unique {
-		if len(unique[i].Parts) >= 2 {
-			unique[i].Aliases = aliases[PartsKey(unique[i].Parts)]
+		if key := AliasKey(unique[i]); key != "" {
+			unique[i].Aliases = aliases[key]
 		} else {
 			unique[i].Aliases = []int{unique[i].Number}
 		}
@@ -268,7 +276,7 @@ func ParseTitles(vmg []byte, loadVTS func(vts int) ([]byte, error)) ([]model.Tit
 		if err != nil {
 			continue
 		}
-		parts, totalTicks, err := parseTitleChapters(vts, vtsTTN)
+		parts, totalTicks, cellSig, err := parseTitleChapters(vts, vtsNum, vtsTTN)
 		if err != nil || len(parts) == 0 || totalTicks == 0 {
 			continue
 		}
@@ -284,6 +292,7 @@ func ParseTitles(vmg []byte, loadVTS func(vts int) ([]byte, error)) ([]model.Tit
 			Chapters: numChapters,
 			Source:   fmt.Sprintf("%02d", t),
 			Parts:    parts,
+			CellSig:  cellSig,
 		})
 	}
 	if len(titles) == 0 {
@@ -292,30 +301,45 @@ func ParseTitles(vmg []byte, loadVTS func(vts int) ([]byte, error)) ([]model.Tit
 	return titles, nil
 }
 
-func parseTitleChapters(vts []byte, vtsTTN int) ([]uint64, uint64, error) {
+type cellPlayback struct {
+	ticks       uint64
+	firstSector uint32
+	lastSector  uint32
+	skipped     bool
+}
+
+func parseTitleChapters(vts []byte, vtsNum, vtsTTN int) ([]uint64, uint64, string, error) {
 	if len(vts) < 0xD0 || string(vts[:12]) != "DVDVIDEO-VTS" {
-		return nil, 0, errors.New("invalid VTS IFO header")
+		return nil, 0, "", errors.New("invalid VTS IFO header")
 	}
 	pttSec := binary.BigEndian.Uint32(vts[0xC8:0xCC])
 	pgcitSec := binary.BigEndian.Uint32(vts[0xCC:0xD0])
 	pttOff := int(pttSec) * sectorSize
 	pgcitOff := int(pgcitSec) * sectorSize
 	if pttSec == 0 || pgcitSec == 0 || pttOff+8 > len(vts) || pgcitOff+8 > len(vts) {
-		return nil, 0, errors.New("missing PTT or PGCIT table")
+		return nil, 0, "", errors.New("missing PTT or PGCIT table")
 	}
 	nrPTT := int(binary.BigEndian.Uint16(vts[pttOff : pttOff+2]))
 	if vtsTTN < 1 || vtsTTN > nrPTT {
-		return nil, 0, fmt.Errorf("VTS_TTN %d out of range", vtsTTN)
+		return nil, 0, "", fmt.Errorf("VTS_TTN %d out of range", vtsTTN)
 	}
-	tStartRel := int(binary.BigEndian.Uint32(vts[pttOff+8+(vtsTTN-1)*4 : pttOff+12+(vtsTTN-1)*4]))
+	startPtrOff := pttOff + 8 + (vtsTTN-1)*4
+	if startPtrOff+4 > len(vts) {
+		return nil, 0, "", errors.New("PTT offset table truncated")
+	}
+	tStartRel := int(binary.BigEndian.Uint32(vts[startPtrOff : startPtrOff+4]))
 	var tEndRel int
 	if vtsTTN < nrPTT {
-		tEndRel = int(binary.BigEndian.Uint32(vts[pttOff+8+vtsTTN*4 : pttOff+12+vtsTTN*4]))
+		endPtrOff := pttOff + 8 + vtsTTN*4
+		if endPtrOff+4 > len(vts) {
+			return nil, 0, "", errors.New("PTT end offset truncated")
+		}
+		tEndRel = int(binary.BigEndian.Uint32(vts[endPtrOff : endPtrOff+4]))
 	} else {
 		tEndRel = int(binary.BigEndian.Uint32(vts[pttOff+4:pttOff+8])) + 1
 	}
 	if pttOff+tStartRel >= len(vts) || tEndRel <= tStartRel {
-		return nil, 0, errors.New("empty PTT list")
+		return nil, 0, "", errors.New("empty PTT list")
 	}
 
 	type pttEntry struct {
@@ -331,42 +355,56 @@ func parseTitleChapters(vts []byte, vtsTTN int) ([]uint64, uint64, error) {
 		}
 	}
 	if len(ptts) == 0 {
-		return nil, 0, errors.New("no chapters in PTT")
+		return nil, 0, "", errors.New("no chapters in PTT")
 	}
 
-	// Build chapter durations by summing cell playback times for each program (chapter).
+	// Build chapter durations and physical cell signature from cell playback tables.
 	var parts []uint64
 	var total uint64
+	var sig strings.Builder
+	fmt.Fprintf(&sig, "vts%02d:", vtsNum)
+	cellCount := 0
 	for i, pt := range ptts {
-		cellTicks, pgMap, err := readPGC(vts, pgcitOff, pt.pgcn)
+		cells, pgMap, err := readPGC(vts, pgcitOff, pt.pgcn)
 		if err != nil || pt.pgn < 1 || pt.pgn > len(pgMap) {
-			return nil, 0, errors.New("invalid PGC/PG reference")
+			return nil, 0, "", errors.New("invalid PGC/PG reference")
 		}
 		startCell := pgMap[pt.pgn-1]
-		endCell := len(cellTicks)
-		if pt.pgn < len(pgMap) {
-			endCell = pgMap[pt.pgn] - 1
-		}
-		// If next PTT is in the same PGC and starts earlier, stop before it.
-		if i+1 < len(ptts) && ptts[i+1].pgcn == pt.pgcn && ptts[i+1].pgn <= len(pgMap) {
+		endCell := len(cells)
+		// A chapter (PTT) spans from its starting program until the next PTT's program
+		// in the same PGC (or the end of the PGC for the final chapter in that PGC).
+		if i+1 < len(ptts) && ptts[i+1].pgcn == pt.pgcn && ptts[i+1].pgn > pt.pgn && ptts[i+1].pgn <= len(pgMap) {
 			nextStart := pgMap[ptts[i+1].pgn-1]
 			if nextStart-1 < endCell {
 				endCell = nextStart - 1
 			}
 		}
 		var chapTicks uint64
-		for c := startCell; c <= endCell && c <= len(cellTicks); c++ {
+		for c := startCell; c <= endCell && c <= len(cells); c++ {
 			if c >= 1 {
-				chapTicks += cellTicks[c-1]
+				cell := cells[c-1]
+				if cell.skipped {
+					continue
+				}
+				chapTicks += cell.ticks
+				if cellCount > 0 {
+					sig.WriteByte(',')
+				}
+				fmt.Fprintf(&sig, "%x-%x", cell.firstSector, cell.lastSector)
+				cellCount++
 			}
 		}
 		parts = append(parts, chapTicks)
 		total += chapTicks
 	}
-	return parts, total, nil
+	cellSig := ""
+	if cellCount > 0 {
+		cellSig = sig.String()
+	}
+	return parts, total, cellSig, nil
 }
 
-func readPGC(vts []byte, pgcitOff, pgcn int) ([]uint64, []int, error) {
+func readPGC(vts []byte, pgcitOff, pgcn int) ([]cellPlayback, []int, error) {
 	nrPGC := int(binary.BigEndian.Uint16(vts[pgcitOff : pgcitOff+2]))
 	if pgcn < 1 || pgcn > nrPGC {
 		return nil, nil, errors.New("PGC out of range")
@@ -391,12 +429,24 @@ func readPGC(vts []byte, pgcitOff, pgcn int) ([]uint64, []int, error) {
 	for i := 0; i < nrPrograms; i++ {
 		pgMap[i] = int(vts[p+pgMapOff+i])
 	}
-	cellTicks := make([]uint64, nrCells)
+	cells := make([]cellPlayback, nrCells)
 	for i := 0; i < nrCells; i++ {
 		cp := p + cellPBOff + i*24
-		cellTicks[i] = DecodeDVDTimeTicks(vts[cp+4 : cp+8])
+		// Skip non-first angle cells in multi-angle blocks (block_type == 1 && block_mode != 1)
+		// so angle-1 playback time is not double-counted.
+		blockMode := (vts[cp] >> 6) & 0x03
+		blockType := (vts[cp] >> 4) & 0x03
+		if blockType == 1 && blockMode != 1 {
+			cells[i].skipped = true
+			continue
+		}
+		cells[i] = cellPlayback{
+			ticks:       DecodeDVDTimeTicks(vts[cp+4 : cp+8]),
+			firstSector: binary.BigEndian.Uint32(vts[cp+8 : cp+12]),
+			lastSector:  binary.BigEndian.Uint32(vts[cp+20 : cp+24]),
+		}
 	}
-	return cellTicks, pgMap, nil
+	return cells, pgMap, nil
 }
 
 // DecodeDVDTimeTicks decodes a 4-byte DVD BCD duration (HH, MM, SS, FF+rate) into 90 kHz ticks.

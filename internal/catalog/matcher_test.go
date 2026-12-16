@@ -192,3 +192,47 @@ func TestTheDiscDBCacheFallback(t *testing.T) {
 		t.Fatalf("cache fallback failed: nodes=%v src=%q err=%v", nodes, src, err)
 	}
 }
+
+func TestTitleZeroIncludedWhenNoPlayAll(t *testing.T) {
+	// MakeMKV titles are 0-based; Title #0 must never be treated as Play All when playAllNum == 0.
+	movieNodes := []MediaNode{{
+		Title: "Interstellar",
+		Year:  2014,
+		Releases: []ReleaseNode{{
+			Discs: []DiscNode{{
+				Titles: []EntryNode{{
+					Duration: "2:49:03",
+					Item:     &ItemNode{Type: "MainMovie", Title: "Interstellar"},
+				}},
+			}},
+		}},
+	}}
+	movieScan := []model.Title{{Number: 0, Seconds: 10143, Source: "00000.mpls"}}
+	ch := MatchCatalog(movieNodes, movieScan, nil, 0, "", 0)
+	sugs := BuildSuggestions(movieScan, nil, 0, ch, "INTERSTELLAR", "Interstellar", "")
+	if len(sugs) != 1 || sugs[0].Title.Number != 0 || !sugs[0].Selected || sugs[0].IsPlayAll {
+		t.Fatalf("expected Title #0 movie suggestion selected, got %+v", sugs)
+	}
+
+	// Also verify 2-episode cross-edition Blu-ray starting at Title #0.
+	epNodes := []MediaNode{{
+		Title: "Mini Series",
+		Releases: []ReleaseNode{{
+			Discs: []DiscNode{{
+				Titles: []EntryNode{
+					{Duration: "0:50:00", Item: &ItemNode{Type: "Episode", Title: "Part 1", Season: "1", Episode: "1"}},
+					{Duration: "0:55:00", Item: &ItemNode{Type: "Episode", Title: "Part 2", Season: "1", Episode: "2"}},
+				},
+			}},
+		}},
+	}}
+	epScan := []model.Title{
+		{Number: 0, Seconds: 3000, Source: "00000.mpls"},
+		{Number: 1, Seconds: 3300, Source: "00001.mpls"},
+	}
+	ch2 := MatchCatalog(epNodes, epScan, nil, 1, "", 0)
+	sugs2 := BuildSuggestions(epScan, nil, 0, ch2, "MINI_SERIES_S1_D1", "Mini Series", "")
+	if len(sugs2) != 2 || sugs2[0].Title.Number != 0 || !sugs2[0].Selected || sugs2[0].Episode != "1" {
+		t.Fatalf("expected Title #0 episode S01E01 selected, got %+v", sugs2)
+	}
+}

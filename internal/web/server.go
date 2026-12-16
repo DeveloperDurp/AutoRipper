@@ -3,27 +3,56 @@ package web
 import (
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
+	"net/url"
+	"os"
+	"strings"
 
 	"gitlab.durp.info/durfy/apps/autoripper/internal/model"
 	"gitlab.durp.info/durfy/apps/autoripper/internal/plex"
 	"gitlab.durp.info/durfy/apps/autoripper/internal/service"
 )
 
+// RequestHeader is a non-simple custom header required on mutating API routes to
+// prevent cross-origin browser requests (CSRF) against the LAN service.
+const RequestHeader = "X-AutoRipper-Request"
+
+const maxJSONBodyBytes = 1 << 20 // 1 MiB
+
 //go:embed templates/index.html
 var templateFS embed.FS
 
 // Server serves the embedded HTML UI and JSON/SSE API.
 type Server struct {
-	svc *service.Service
-	mux *http.ServeMux
+	svc          *service.Service
+	mux          *http.ServeMux
+	allowedHosts map[string]struct{}
 }
 
-func NewServer(svc *service.Service) *Server {
+// NewServer creates an HTTP server for svc. Optional allowedHosts adds extra trusted
+// hostnames (e.g. reverse-proxy FQDNs) in addition to literal IPs, localhost, and os.Hostname().
+func NewServer(svc *service.Service, allowedHosts ...string) *Server {
+	allowed := make(map[string]struct{})
+	if h, err := os.Hostname(); err == nil {
+		if norm := normalizeHost(h); norm != "" {
+			allowed[norm] = struct{}{}
+		}
+	}
+	for _, raw := range allowedHosts {
+		for _, part := range strings.Split(raw, ",") {
+			if norm := normalizeHost(part); norm != "" {
+				allowed[norm] = struct{}{}
+			}
+		}
+	}
 	s := &Server{
-		svc: svc,
-		mux: http.NewServeMux(),
+		svc:          svc,
+		mux:          http.NewServeMux(),
+		allowedHosts: allowed,
 	}
 	s.routes()
 	return s
@@ -34,16 +63,86 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) routes() {
-	s.mux.HandleFunc("GET /", s.handleIndex)
+	s.mux.HandleFunc("GET /", s.requireTrustedHost(s.handleIndex))
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
-	s.mux.HandleFunc("GET /api/state", s.handleState)
-	s.mux.HandleFunc("GET /api/events", s.handleEvents)
-	s.mux.HandleFunc("POST /api/scan", s.handleScan)
-	s.mux.HandleFunc("POST /api/lookup", s.handleLookup)
-	s.mux.HandleFunc("POST /api/preview-path", s.handlePreviewPath)
-	s.mux.HandleFunc("POST /api/extract", s.handleExtract)
-	s.mux.HandleFunc("POST /api/cancel", s.handleCancel)
-	s.mux.HandleFunc("POST /api/eject", s.handleEject)
+	s.mux.HandleFunc("GET /api/state", s.requireTrustedHost(s.handleState))
+	s.mux.HandleFunc("GET /api/events", s.requireTrustedHost(s.handleEvents))
+	s.mux.HandleFunc("POST /api/scan", s.requireSameOrigin(s.handleScan))
+	s.mux.HandleFunc("POST /api/lookup", s.requireSameOrigin(s.handleLookup))
+	s.mux.HandleFunc("POST /api/preview-path", s.requireSameOrigin(s.handlePreviewPath))
+	s.mux.HandleFunc("POST /api/extract", s.requireSameOrigin(s.handleExtract))
+	s.mux.HandleFunc("POST /api/cancel", s.requireSameOrigin(s.handleCancel))
+	s.mux.HandleFunc("POST /api/eject", s.requireSameOrigin(s.handleEject))
+}
+
+func normalizeHost(hostport string) string {
+	h := strings.TrimSpace(hostport)
+	if h == "" {
+		return ""
+	}
+	if host, _, err := net.SplitHostPort(h); err == nil {
+		h = host
+	} else if strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") {
+		h = h[1 : len(h)-1]
+	}
+	return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(h), "."))
+}
+
+func (s *Server) isTrustedHost(hostport string) bool {
+	h := normalizeHost(hostport)
+	if h == "" {
+		return false
+	}
+	// Literal IP addresses (IPv4/IPv6) and RFC 6761 localhost cannot be DNS-rebound.
+	if net.ParseIP(h) != nil || h == "localhost" || strings.HasSuffix(h, ".localhost") {
+		return true
+	}
+	_, ok := s.allowedHosts[h]
+	return ok
+}
+
+func (s *Server) requireTrustedHost(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.isTrustedHost(r.Host) {
+			writeError(w, http.StatusForbidden, "untrusted Host header")
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (s *Server) requireSameOrigin(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.isTrustedHost(r.Host) {
+			writeError(w, http.StatusForbidden, "untrusted Host header")
+			return
+		}
+		if strings.TrimSpace(r.Header.Get(RequestHeader)) != "1" {
+			writeError(w, http.StatusForbidden, "missing required "+RequestHeader+" header")
+			return
+		}
+		if site := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); site != "" && site != "same-origin" && site != "none" {
+			writeError(w, http.StatusForbidden, "cross-site request rejected")
+			return
+		}
+		if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+			u, err := url.Parse(origin)
+			if err != nil || u.Host == "" || !strings.EqualFold(u.Host, r.Host) {
+				writeError(w, http.StatusForbidden, "cross-origin request rejected")
+				return
+			}
+		}
+		next(w, r)
+	}
+}
+
+func decodeJSON(w http.ResponseWriter, r *http.Request, dst any, allowEmpty bool) error {
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
+	err := json.NewDecoder(r.Body).Decode(dst)
+	if allowEmpty && errors.Is(err, io.EOF) {
+		return nil
+	}
+	return err
 }
 
 func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
@@ -85,6 +184,8 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
 			return
+		case <-s.svc.Done():
+			return
 		case st, open := <-ch:
 			if !open {
 				return
@@ -103,10 +204,14 @@ func (s *Server) handleScan(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Title string `json:"title"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&body)
-	go func() {
-		_ = s.svc.Scan(r.Context(), body.Title)
-	}()
+	if err := decodeJSON(w, r, &body, true); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if err := s.svc.StartScan(body.Title); err != nil {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
 	writeJSON(w, http.StatusAccepted, map[string]string{"status": "scanning"})
 }
 
@@ -115,7 +220,7 @@ func (s *Server) handleLookup(w http.ResponseWriter, r *http.Request) {
 		Title  string `json:"title"`
 		Season int    `json:"season"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := decodeJSON(w, r, &body, false); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
@@ -128,7 +233,7 @@ func (s *Server) handleLookup(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handlePreviewPath(w http.ResponseWriter, r *http.Request) {
 	var item model.ExtractItem
-	if err := json.NewDecoder(r.Body).Decode(&item); err != nil {
+	if err := decodeJSON(w, r, &item, false); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
@@ -142,7 +247,7 @@ func (s *Server) handlePreviewPath(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleExtract(w http.ResponseWriter, r *http.Request) {
 	var req model.ExtractRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, &req, false); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}

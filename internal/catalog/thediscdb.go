@@ -177,11 +177,25 @@ func (c *TheDiscDBClient) writeCache(value string, byID bool, nodes []MediaNode)
 		return err
 	}
 	path := c.cachePath(value, byID)
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o644); err != nil {
+	f, err := os.CreateTemp(c.CacheDir, ".cache-*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	tmp := f.Name()
+	if _, err := f.Write(b); err != nil {
+		f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 func (c *TheDiscDBClient) readCache(value string, byID bool) ([]MediaNode, bool) {

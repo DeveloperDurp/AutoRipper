@@ -170,7 +170,7 @@ func MatchCatalog(nodes []MediaNode, titles []model.Title, order []model.Title, 
 								choices.add(t.Number, model.RankCatalog, m)
 							}
 						}
-						if m.Kind == "MainMovie" && t.Number != playAllNum {
+						if m.Kind == "MainMovie" && (playAllNum <= 0 || t.Number != playAllNum) {
 							choices.add(t.Number, model.RankMovieRuntime, m)
 						}
 					}
@@ -202,7 +202,7 @@ func matchDiscRuntimes(choices Choices, titles []model.Title, discEps, discExtra
 
 	var pool []model.Title
 	for _, t := range titles {
-		if t.Number != playAllNum {
+		if playAllNum <= 0 || t.Number != playAllNum {
 			pool = append(pool, t)
 		}
 	}
@@ -323,7 +323,7 @@ func BuildSuggestions(titles, order []model.Title, playAllNum int, choices Choic
 		ordered = append(ordered, t)
 	}
 	for _, t := range titles {
-		if !inOrder[t.Number] && t.Number != playAllNum {
+		if !inOrder[t.Number] && (playAllNum <= 0 || t.Number != playAllNum) {
 			ordered = append(ordered, t)
 		}
 	}
@@ -349,7 +349,7 @@ func BuildSuggestions(titles, order []model.Title, playAllNum int, choices Choic
 			Title: t,
 			Media: fallbackMedia,
 		}
-		if t.Number == playAllNum {
+		if playAllNum > 0 && t.Number == playAllNum {
 			s.IsPlayAll = true
 			s.Confidence = "play_all"
 			s.StatusLabel = "Play All compilation"

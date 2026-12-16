@@ -24,7 +24,8 @@ type Title struct {
 	Source   string   `json:"source,omitempty"`
 	Segments string   `json:"segments,omitempty"`
 	Size     int64    `json:"size,omitempty"`
-	Parts    []uint64 `json:"parts,omitempty"` // DVD chapter durations in 90 kHz ticks.
+	Parts    []uint64 `json:"parts,omitempty"`   // DVD chapter durations in 90 kHz ticks.
+	CellSig  string   `json:"-"`                 // Physical DVD VTS + played cell sector signature for alias proof.
 	Name     string   `json:"name,omitempty"`
 	Aliases  []int    `json:"aliases,omitempty"` // Physical DVD title IDs sharing identical chapter timings.
 }
@@ -130,6 +131,7 @@ type Suggestion struct {
 
 // DiscScan holds the full result of scanning a disc and matching against TheDiscDB.
 type DiscScan struct {
+	ScanID         string       `json:"scanId,omitempty"`
 	Device         string       `json:"device"`
 	Medium         string       `json:"medium"` // "DVD" or "Blu-ray disc"
 	Label          string       `json:"label"`
@@ -163,6 +165,7 @@ type ExtractItem struct {
 
 // ExtractRequest is sent by the UI when clicking Extract.
 type ExtractRequest struct {
+	ScanID    string        `json:"scanId"`
 	Items     []ExtractItem `json:"items"`
 	AutoEject *bool         `json:"autoEject,omitempty"`
 }
@@ -183,6 +186,8 @@ type ProgressState struct {
 
 // AppState is the full snapshot pushed over /api/state and SSE /api/events.
 type AppState struct {
+	InstanceID string        `json:"instanceId,omitempty"`
+	Revision   uint64        `json:"revision,omitempty"`
 	Phase      string        `json:"phase"` // "idle", "scanning", "ready", "extracting", "done", "error"
 	Message    string        `json:"message"`
 	OutputDir  string        `json:"outputDir"`

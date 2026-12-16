@@ -2,6 +2,8 @@ package plex
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -108,46 +111,284 @@ func SafeJoin(root, rel string) (string, error) {
 	return absDest, nil
 }
 
-// Publish atomically publishes source to destination without ever replacing an existing file.
-// Uses hard-link first and falls back to a staged copy across filesystems (EXDEV).
+// Publish publishes source to destination without ever replacing an existing file.
+// Uses atomic hard-link first, then Linux RENAME_NOREPLACE, failing closed if neither is supported.
 func Publish(source, destination string) error {
-	if err := os.MkdirAll(filepath.Dir(destination), 0o755); err != nil {
+	root := filepath.Dir(destination)
+	rel := filepath.Base(destination)
+	return PublishContext(context.Background(), root, source, rel)
+}
+
+// PublishContext publishes source to rootDir/rel without ever overwriting an existing file
+// and with all destination operations anchored to a verified, opened parent directory FD
+// beneath rootDir (immune to concurrent parent-directory symlink replacement).
+// Copies always remain under a staging filename until committed atomically via linkat or
+// renameat2(RENAME_NOREPLACE); if the destination filesystem supports neither primitive,
+// publication fails closed rather than exposing a partial file at the final path.
+// Context cancellation stops any copy in progress and cleans up temporary files.
+func PublishContext(ctx context.Context, rootDir, source, rel string) error {
+	return publishWithHooks(ctx, rootDir, source, rel, linkAt, renameAtNoReplace)
+}
+
+func publishWithHooks(
+	ctx context.Context,
+	rootDir, source, rel string,
+	linkFn func(oldDirFD int, oldPath string, newDirFD int, newName string) error,
+	renameNoReplaceFn func(oldDirFD int, oldPath string, newDirFD int, newName string) error,
+) error {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	err := os.Link(source, destination)
+	absRoot, err := filepath.Abs(rootDir)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(absRoot, 0o755); err != nil {
+		return err
+	}
+	realRoot, err := filepath.EvalSymlinks(absRoot)
+	if err != nil {
+		return err
+	}
+	if _, err := SafeJoin(realRoot, rel); err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(realRoot)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+
+	if err := ensureContainedParents(root, rel); err != nil {
+		return err
+	}
+	parentRel := filepath.Clean(filepath.Dir(rel))
+	if parentRel == "" {
+		parentRel = "."
+	}
+	// Open the verified destination parent directory strictly through os.Root (openat2/RESOLVE_BENEATH)
+	// and anchor every subsequent staging, hard-link, rename, and exclusive-create operation to its FD.
+	parentDir, err := root.Open(parentRel)
+	if err != nil {
+		return err
+	}
+	defer parentDir.Close()
+	parentInfo, err := parentDir.Stat()
+	if err != nil {
+		return err
+	}
+	if !parentInfo.IsDir() {
+		return fmt.Errorf("destination parent %q is not a directory", parentRel)
+	}
+	parentFD := int(parentDir.Fd())
+	defer runtime.KeepAlive(parentDir)
+
+	baseName := filepath.Base(rel)
+	if baseName == "" || baseName == "." || baseName == ".." || strings.ContainsRune(baseName, filepath.Separator) {
+		return fmt.Errorf("invalid destination filename %q", rel)
+	}
+
+	// Fast fail if destination already exists before doing any work or cross-FS copying.
+	if _, statErr := root.Lstat(rel); statErr == nil {
+		return &os.LinkError{Op: "linkat", Old: source, New: rel, Err: os.ErrExist}
+	} else if !os.IsNotExist(statErr) {
+		return statErr
+	}
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	err = linkFn(atFDCWD, source, parentFD, baseName)
 	if err == nil {
 		return nil
 	}
-	if !errors.Is(err, syscall.EXDEV) {
+	if errors.Is(err, os.ErrExist) || errors.Is(err, syscall.EEXIST) {
 		return err
 	}
-	stagingDir, err := os.MkdirTemp(filepath.Dir(destination), ".disc-copy-*")
+	if !errors.Is(err, syscall.EXDEV) && !isLinkUnsupported(err) {
+		return err
+	}
+
+	// Same filesystem without hard-link support: try kernel-atomic RENAME_NOREPLACE anchored to parentFD.
+	if isLinkUnsupported(err) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		renErr := renameNoReplaceFn(atFDCWD, source, parentFD, baseName)
+		if renErr == nil {
+			return nil
+		}
+		if errors.Is(renErr, os.ErrExist) || errors.Is(renErr, syscall.EEXIST) {
+			return renErr
+		}
+		if isRenameNoReplaceUnsupported(renErr) {
+			return fmt.Errorf("destination filesystem does not support atomic non-overwriting publish (neither hard-link nor RENAME_NOREPLACE): %w", renErr)
+		}
+		if !errors.Is(renErr, syscall.EXDEV) {
+			return renErr
+		}
+	}
+
+	// Cross-filesystem move: stage copy directly inside parentFD using an exclusive temp file,
+	// then commit atomically inside parentFD via linkat or renameat2(RENAME_NOREPLACE).
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	tmpName, tmpFile, err := createStagingFileAt(parentFD)
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(stagingDir)
-	local := filepath.Join(stagingDir, "output.part")
-	if err := copyFile(source, local); err != nil {
+	cleaned := false
+	cleanupTmp := func() {
+		if !cleaned {
+			cleaned = true
+			_ = unlinkAt(parentFD, tmpName)
+		}
+	}
+	defer cleanupTmp()
+
+	if err := copyFileToOpenFileContext(ctx, source, tmpFile); err != nil {
 		return err
 	}
-	return os.Link(local, destination)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	err = linkFn(parentFD, tmpName, parentFD, baseName)
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, os.ErrExist) || errors.Is(err, syscall.EEXIST) {
+		return err
+	}
+	if isLinkUnsupported(err) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		renErr := renameNoReplaceFn(parentFD, tmpName, parentFD, baseName)
+		if renErr == nil {
+			cleaned = true // tmpName moved to baseName
+			return nil
+		}
+		if errors.Is(renErr, os.ErrExist) || errors.Is(renErr, syscall.EEXIST) {
+			return renErr
+		}
+		if isRenameNoReplaceUnsupported(renErr) {
+			return fmt.Errorf("destination filesystem does not support atomic non-overwriting publish (neither hard-link nor RENAME_NOREPLACE): %w", renErr)
+		}
+		return renErr
+	}
+	return err
 }
 
-func copyFile(src, dst string) error {
+func createStagingFileAt(parentFD int) (string, *os.File, error) {
+	var rnd [8]byte
+	for attempt := 0; attempt < 16; attempt++ {
+		if _, err := rand.Read(rnd[:]); err != nil {
+			return "", nil, err
+		}
+		name := ".disc-copy-" + hex.EncodeToString(rnd[:]) + ".part"
+		f, err := openAtExclusive(parentFD, name)
+		if err == nil {
+			return name, f, nil
+		}
+		if !errors.Is(err, os.ErrExist) && !errors.Is(err, syscall.EEXIST) {
+			return "", nil, err
+		}
+	}
+	return "", nil, errors.New("could not create unique staging file")
+}
+
+func copyFileToOpenFileContext(ctx context.Context, src string, out *os.File) error {
 	in, err := os.Open(src)
 	if err != nil {
+		out.Close()
 		return err
 	}
 	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
-	if err != nil {
-		return err
-	}
-	if _, err := io.Copy(out, in); err != nil {
+	if err := copyStreamsContext(ctx, out, in); err != nil {
 		out.Close()
 		return err
 	}
 	return out.Close()
+}
+
+func ensureContainedParents(root *os.Root, rel string) error {
+	parent := filepath.Clean(filepath.Dir(rel))
+	if parent == "." || parent == "" {
+		return nil
+	}
+	parts := strings.Split(parent, string(filepath.Separator))
+	cur := ""
+	for _, p := range parts {
+		if p == "" || p == "." {
+			continue
+		}
+		if cur == "" {
+			cur = p
+		} else {
+			cur = filepath.Join(cur, p)
+		}
+		info, err := root.Lstat(cur)
+		if err == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("refusing to follow symlinked directory component %q", cur)
+			}
+			if !info.IsDir() {
+				return fmt.Errorf("destination parent %q is not a directory", cur)
+			}
+			continue
+		}
+		if !os.IsNotExist(err) {
+			return err
+		}
+		if mkErr := root.Mkdir(cur, 0o755); mkErr != nil && !os.IsExist(mkErr) {
+			return mkErr
+		}
+		info, err = root.Lstat(cur)
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return fmt.Errorf("destination parent %q is not a regular directory", cur)
+		}
+	}
+	return nil
+}
+
+func isLinkUnsupported(err error) bool {
+	return errors.Is(err, syscall.EPERM) ||
+		errors.Is(err, syscall.EOPNOTSUPP) ||
+		errors.Is(err, syscall.ENOTSUP) ||
+		errors.Is(err, syscall.ENOSYS)
+}
+
+func isRenameNoReplaceUnsupported(err error) bool {
+	return errors.Is(err, syscall.ENOSYS) ||
+		errors.Is(err, syscall.EINVAL) ||
+		errors.Is(err, syscall.EOPNOTSUPP) ||
+		errors.Is(err, syscall.ENOTSUP)
+}
+
+func copyStreamsContext(ctx context.Context, dst io.Writer, src io.Reader) error {
+	buf := make([]byte, 256*1024)
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		n, rerr := src.Read(buf)
+		if n > 0 {
+			if _, werr := dst.Write(buf[:n]); werr != nil {
+				return werr
+			}
+		}
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				return ctx.Err()
+			}
+			return rerr
+		}
+	}
 }
 
 // Verifier checks an extracted MKV against expected runtime and optional DVD chapters.
