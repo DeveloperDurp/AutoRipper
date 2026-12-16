@@ -1,0 +1,158 @@
+name: Container Build & Publish
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    concurrency:
+      group: ${{ github.event_name == 'pull_request' && format('container-pr-{0}', github.ref) || format('container-build-{0}', github.run_id) }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      promote_latest: ${{ steps.policy.outputs.promote_latest }}
+      image_name: ${{ steps.policy.outputs.image_name }}
+      sha_tag: ${{ steps.policy.outputs.sha_tag }}
+
+    steps:
+      - name: Determine publish policy
+        id: policy
+        run: |
+          set -euo pipefail
+          publish=false
+          promote_latest=false
+          if [ "$GITHUB_EVENT_NAME" != "pull_request" ]; then
+            if [ "$GITHUB_REF" = "refs/heads/main" ]; then
+              publish=true
+              promote_latest=true
+            else
+              case "$GITHUB_REF" in
+                refs/tags/v*/*) ;;
+                refs/tags/v*)
+                  publish=true
+                  ;;
+              esac
+            fi
+          fi
+          image_name="$(printf '%s' "ghcr.io/${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          short_sha="${GITHUB_SHA:0:8}"
+          {
+            echo "publish=$publish"
+            echo "promote_latest=$promote_latest"
+            echo "image_name=$image_name"
+            echo "sha_tag=${image_name}:${short_sha}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        env:
+          DOCKER_METADATA_SHORT_SHA_LENGTH: 8
+        with:
+          images: ghcr.io/${{ github.repository }}
+          flavor: |
+            latest=false
+          tags: |
+            type=ref,event=pr
+            type=ref,event=tag
+            type=sha,prefix=
+
+      - name: Build container image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: ${{ steps.policy.outputs.publish == 'true' && 'type=gha,mode=max' || '' }}
+
+      - name: Smoke-test container binaries
+        env:
+          IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          FIRST_TAG="$(printf '%s\n' "$IMAGE_TAGS" | head -n 1)"
+          test -n "$FIRST_TAG"
+          sh scripts/smoke-test-image.sh "$FIRST_TAG"
+
+      - name: Log in to GitHub Container Registry
+        if: steps.policy.outputs.publish == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push container image tags
+        if: steps.policy.outputs.publish == 'true'
+        env:
+          IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
+          SHA_TAG: ${{ steps.policy.outputs.sha_tag }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$IMAGE_TAGS" | grep -Fxq "$SHA_TAG"
+          printf '%s\n' "$IMAGE_TAGS" | while IFS= read -r tag; do
+            [ -n "$tag" ] || continue
+            docker push "$tag"
+          done
+
+  publish-latest:
+    needs: build
+    if: needs.build.outputs.promote_latest == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: container-latest
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Promote latest tag if still on main HEAD
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IMAGE_NAME: ${{ needs.build.outputs.image_name }}
+          SHA_TAG: ${{ needs.build.outputs.sha_tag }}
+        run: |
+          set -euo pipefail
+          test -n "$IMAGE_NAME"
+          test -n "$SHA_TAG"
+          HEAD_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq '.object.sha')"
+          if [ "$HEAD_SHA" != "$GITHUB_SHA" ]; then
+            echo "Skipping :latest promotion: refs/heads/main is at $HEAD_SHA, not $GITHUB_SHA"
+            exit 0
+          fi
+          docker buildx imagetools create -t "${IMAGE_NAME}:latest" "$SHA_TAG"

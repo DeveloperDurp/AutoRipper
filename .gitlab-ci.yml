@@ -83,16 +83,7 @@ container-build:
         --build-arg "DEBIAN_IMAGE=${DEBIAN_IMAGE}" \
         -t "${IMAGE_TAG}" \
         .
-    - |
-      # Smoke-test binaries inside the built image (without touching any physical drive).
-      docker run --rm --entrypoint sh "${CI_REGISTRY_IMAGE:-autoripper}:${CI_COMMIT_SHORT_SHA}" -c '
-        set -eu
-        makemkvcon -r info list 2>&1 | grep -q "MakeMKV"
-        ffprobe -version >/dev/null
-        for bin in blkid eject udevadm autoripper; do
-          command -v "$bin" >/dev/null
-        done
-      '
+    - sh scripts/smoke-test-image.sh "${CI_REGISTRY_IMAGE:-autoripper}:${CI_COMMIT_SHORT_SHA}"
     - |
       # Push tagged images to the GitLab Container Registry on protected default branch or git tags.
       if [ -n "${CI_REGISTRY:-}" ] && [ "${CI_COMMIT_REF_PROTECTED:-false}" = "true" ] && \
