@@ -1,0 +1,12 @@
+# Optional host udev rule to create stable symlinks (/dev/autoripper-sr and /dev/autoripper-sg)
+# for a Verbatim 43888 / Pioneer BDR-UD03 USB optical drive across reboots and USB replugs.
+#
+# Install on the server:
+#   sudo cp deploy/99-autoripper-optical.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload-rules && sudo udevadm trigger
+#
+# To match a different drive, check its vendor/product/serial with:
+#   udevadm info --attribute-walk --name=/dev/sr0 | grep -E 'idVendor|idProduct|serial'
+
+SUBSYSTEM=="block", KERNEL=="sr[0-9]*", ATTRS{idVendor}=="18a5", ATTRS{idProduct}=="0414", SYMLINK+="autoripper-sr", GROUP="cdrom", MODE="0660"
+SUBSYSTEM=="scsi_generic", ATTRS{idVendor}=="18a5", ATTRS{idProduct}=="0414", SYMLINK+="autoripper-sg", GROUP="cdrom", MODE="0660"

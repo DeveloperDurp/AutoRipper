@@ -1,0 +1,29 @@
+services:
+  autoripper:
+    build: .
+    image: autoripper:latest
+    container_name: autoripper
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      # Inject your MakeMKV license or beta key here (or via .env file).
+      MAKEMKV_KEY: "${MAKEMKV_KEY:-}"
+      # Optional: set to "*" to disable LibreDrive on 1080p/DVD-only Pioneer drives.
+      MAKEMKV_SDF_STOP: "${MAKEMKV_SDF_STOP:-}"
+      AUTORIPPER_ADDR: ":8080"
+      AUTORIPPER_OUTPUT: "/output"
+      AUTORIPPER_CACHE: "/state/cache"
+      AUTORIPPER_DRIVE: "${AUTORIPPER_DRIVE:-}"
+      AUTORIPPER_AUTO_SCAN: "${AUTORIPPER_AUTO_SCAN:-true}"
+      AUTORIPPER_AUTO_EJECT: "${AUTORIPPER_AUTO_EJECT:-true}"
+      TZ: "${TZ:-America/Chicago}"
+    devices:
+      # Pass both the optical block device (/dev/sr*) and its matching SCSI generic node (/dev/sg*).
+      # Tip: install deploy/99-autoripper-optical.rules on the host for stable /dev/autoripper-sr & -sg symlinks.
+      - "${OPTICAL_SR_DEVICE:-/dev/sr0}:/dev/sr0"
+      - "${OPTICAL_SG_DEVICE:-/dev/sg0}:/dev/sg0"
+    volumes:
+      - "${PLEX_OUTPUT_DIR:-./data/output}:/output"
+      - "${CONFIG_DIR:-./data/config}:/config"
+      - "${STATE_DIR:-./data/state}:/state"

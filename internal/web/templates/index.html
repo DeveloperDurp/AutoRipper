@@ -1,0 +1,523 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AutoRipper — Disc to Plex</title>
+<style>
+  :root {
+    --bg: #0f1218;
+    --card: #171c26;
+    --card-alt: #1d2432;
+    --border: #2a3345;
+    --text: #e6ecf5;
+    --muted: #8b98b0;
+    --accent: #4c9aff;
+    --accent-hover: #2f84f5;
+    --ok: #34d399;
+    --warn: #fbbf24;
+    --err: #f87171;
+    --radius: 10px;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.45;
+  }
+  .wrap { max-width: 1220px; margin: 0 auto; padding: 20px; }
+  header {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 12px; margin-bottom: 18px;
+  }
+  h1 { margin: 0; font-size: 1.4rem; letter-spacing: -0.02em; display: flex; align-items: center; gap: 10px; }
+  .pill {
+    font-size: 0.78rem; font-weight: 600; padding: 3px 10px; border-radius: 999px;
+    background: var(--card-alt); border: 1px solid var(--border); color: var(--muted);
+    text-transform: uppercase; letter-spacing: 0.04em;
+  }
+  .pill.idle { color: var(--muted); }
+  .pill.scanning, .pill.extracting { color: var(--accent); border-color: var(--accent); }
+  .pill.ready, .pill.done { color: var(--ok); border-color: var(--ok); }
+  .pill.error { color: var(--err); border-color: var(--err); }
+
+  .card {
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: var(--radius); padding: 16px; margin-bottom: 16px;
+  }
+  .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+  .between { justify-content: space-between; }
+  .meta-grid { display: flex; flex-wrap: wrap; gap: 18px; font-size: 0.9rem; color: var(--muted); margin-top: 8px; }
+  .meta-grid strong { color: var(--text); }
+
+  button {
+    background: var(--card-alt); color: var(--text); border: 1px solid var(--border);
+    padding: 8px 14px; border-radius: 7px; font-size: 0.9rem; font-weight: 600;
+    cursor: pointer; transition: 0.15s;
+  }
+  button:hover:not(:disabled) { border-color: var(--accent); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #08111f; }
+  button.primary:hover:not(:disabled) { background: var(--accent-hover); }
+  button.danger { background: rgba(248,113,113,0.14); border-color: var(--err); color: var(--err); }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+
+  input[type="text"], input[type="number"], select {
+    background: #10151f; color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 6px 8px; font-size: 0.86rem; width: 100%;
+  }
+  input:focus, select:focus { outline: none; border-color: var(--accent); }
+  label.inline { display: inline-flex; align-items: center; gap: 6px; font-size: 0.88rem; color: var(--muted); cursor: pointer; }
+
+  .lookup-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 12px; }
+  .lookup-bar input[type="text"] { width: 260px; }
+  .lookup-bar input[type="number"] { width: 90px; }
+
+  .progress-wrap { margin-top: 12px; }
+  .bar-bg { height: 12px; background: #0c1018; border: 1px solid var(--border); border-radius: 999px; overflow: hidden; margin: 6px 0; }
+  .bar-fill { height: 100%; background: linear-gradient(90deg, var(--accent), var(--ok)); width: 0%; transition: width 0.25s; }
+
+  table { width: 100%; border-collapse: collapse; font-size: 0.87rem; }
+  th {
+    text-align: left; color: var(--muted); font-weight: 600; font-size: 0.78rem;
+    text-transform: uppercase; letter-spacing: 0.04em; padding: 8px 6px;
+    border-bottom: 1px solid var(--border);
+  }
+  td { padding: 8px 6px; border-bottom: 1px solid rgba(42,51,69,0.55); vertical-align: top; }
+  tr.dim { opacity: 0.55; }
+  tr.selected { background: rgba(76,154,255,0.06); }
+
+  .badge {
+    display: inline-block; font-size: 0.72rem; font-weight: 600; padding: 2px 7px;
+    border-radius: 5px; margin-top: 4px;
+  }
+  .badge.catalog { background: rgba(52,211,153,0.16); color: var(--ok); }
+  .badge.likely { background: rgba(76,154,255,0.16); color: var(--accent); }
+  .badge.possible, .badge.ambiguous { background: rgba(251,191,36,0.16); color: var(--warn); }
+  .badge.unidentified, .badge.play_all, .badge.disc_label { background: rgba(139,152,176,0.14); color: var(--muted); }
+  .badge.exists { background: rgba(52,211,153,0.12); color: var(--ok); border: 1px solid rgba(52,211,153,0.35); }
+
+  .plex-preview { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.78rem; color: var(--muted); word-break: break-all; margin-top: 4px; }
+  .plex-preview.err { color: var(--err); }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+
+  .banner { padding: 10px 12px; border-radius: 7px; font-size: 0.88rem; margin-bottom: 12px; }
+  .banner.warn { background: rgba(251,191,36,0.12); border: 1px solid rgba(251,191,36,0.4); color: var(--warn); }
+  .banner.err { background: rgba(248,113,113,0.12); border: 1px solid rgba(248,113,113,0.4); color: var(--err); }
+  .banner.ok { background: rgba(52,211,153,0.12); border: 1px solid rgba(52,211,153,0.4); color: var(--ok); }
+
+  .logs {
+    background: #0a0d13; border: 1px solid var(--border); border-radius: 7px;
+    padding: 10px; max-height: 180px; overflow-y: auto;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.78rem; color: var(--muted);
+    white-space: pre-wrap;
+  }
+  .empty { text-align: center; padding: 40px 20px; color: var(--muted); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>
+      <span>AutoRipper</span>
+      <span id="phasePill" class="pill idle">IDLE</span>
+    </h1>
+    <div class="row">
+      <button id="btnScan" onclick="triggerScan()">Rescan Disc</button>
+      <button id="btnEject" onclick="triggerEject()">Eject</button>
+      <button id="btnCancel" class="danger" onclick="triggerCancel()" style="display:none">Cancel</button>
+    </div>
+  </header>
+
+  <div id="alertBox" style="display:none"></div>
+
+  <div class="card">
+    <div class="row between">
+      <div>
+        <strong id="statusMsg">Connecting...</strong>
+        <div id="discMeta" class="meta-grid"></div>
+      </div>
+      <div class="mono" style="font-size:0.82rem;color:var(--muted)">Output: <span id="outputDir"></span></div>
+    </div>
+
+    <div id="lookupBar" class="lookup-bar" style="display:none">
+      <input id="lookupTitle" type="text" placeholder="Show or movie name (e.g. House of the Dragon)">
+      <input id="lookupSeason" type="number" min="0" max="99" placeholder="Season">
+      <button id="btnLookup" onclick="triggerLookup()">Re-match Catalog</button>
+      <span id="catalogInfo" style="font-size:0.82rem;color:var(--muted)"></span>
+    </div>
+
+    <div id="progressBox" class="progress-wrap" style="display:none">
+      <div class="row between" style="font-size:0.86rem">
+        <span id="progTitle"></span>
+        <span id="progPct" class="mono">0%</span>
+      </div>
+      <div class="bar-bg"><div id="progBar" class="bar-fill"></div></div>
+      <div class="row between" style="font-size:0.78rem;color:var(--muted)">
+        <span id="progDest" class="mono"></span>
+        <span id="progCounts"></span>
+      </div>
+    </div>
+  </div>
+
+  <div id="titlesCard" class="card">
+    <div class="row between" style="margin-bottom:12px">
+      <div class="row">
+        <strong>Detected Titles</strong>
+        <label class="inline"><input type="checkbox" id="showHidden" onchange="renderTable()"> Show short / hidden titles</label>
+        <label class="inline"><input type="checkbox" id="autoEject" checked> Auto-eject when done</label>
+      </div>
+      <div class="row">
+        <button id="btnExtract" class="primary" onclick="triggerExtract()" disabled>Extract Selected (0)</button>
+      </div>
+    </div>
+    <div id="tableWrap" class="empty">Insert a DVD or Blu-ray to auto-scan, or click <strong>Rescan Disc</strong>.</div>
+  </div>
+
+  <div class="card">
+    <div style="font-size:0.82rem;color:var(--muted);margin-bottom:6px;font-weight:600">ACTIVITY LOG</div>
+    <div id="logBox" class="logs">Waiting for events...</div>
+  </div>
+</div>
+
+<script>
+let appState = null;
+let edits = {}; // keyed by title.number -> {selected, kind, media, season, episode, episodeTitle}
+let lastScanSig = "";
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function fmtRuntime(sec) {
+  sec = Math.max(0, sec | 0);
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  return `${h}:${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')}`;
+}
+
+function sanitizeComponent(v) {
+  v = String(v || "").replace(/[\\/:*?"<>|]+/g, " - ").replace(/\s+/g, " ").replace(/^[ .]+|[ .]+$/g, "");
+  return (v === "" || v === "-") ? "" : v;
+}
+
+function pad2(v) {
+  v = String(v || "").trim().replace(/^0+/, "") || "0";
+  return v.length === 1 ? "0" + v : v;
+}
+
+function computePlexPath(row) {
+  const media = sanitizeComponent(row.media);
+  if (!media) return { error: "Enter show or movie name" };
+  if (row.kind === "MainMovie") {
+    return { path: `${media}/${media}.mkv` };
+  }
+  const sn = String(row.season || "").trim();
+  const ep = String(row.episode || "").trim();
+  if (!/^\d{1,4}$/.test(sn)) return { error: "Enter season number" };
+  if (!/^\d{1,4}(-\d{1,4})?$/.test(ep)) return { error: "Enter episode (e.g. 01 or 01-02)" };
+  const epTitle = sanitizeComponent(row.episodeTitle);
+  if (!epTitle) return { error: "Enter episode title" };
+  const sPad = pad2(sn);
+  const parts = ep.split("-").map(x => parseInt(x, 10));
+  if (!parts[0] || (parts.length === 2 && parts[1] <= parts[0])) return { error: "Invalid episode range" };
+  const code = parts.length === 2
+    ? `S${sPad}e${String(parts[0]).padStart(2,'0')}-e${String(parts[1]).padStart(2,'0')}`
+    : `S${sPad}e${String(parts[0]).padStart(2,'0')}`;
+  return { path: `${media}/Season ${sPad}/${media} - ${code} - ${epTitle}.mkv` };
+}
+
+function showAlert(msg, cls) {
+  const el = document.getElementById("alertBox");
+  if (!msg) { el.style.display = "none"; return; }
+  el.className = "banner " + (cls || "warn");
+  el.textContent = msg;
+  el.style.display = "block";
+}
+
+function syncEditsFromScan(scan) {
+  if (!scan) { edits = {}; lastScanSig = ""; return; }
+  const sig = `${scan.device}|${scan.fsUuid}|${scan.queryTitle}|${scan.season}|${(scan.suggestions||[]).length}|${scan.catalogSource}`;
+  if (sig === lastScanSig) {
+    // Only update exists/selected status after extraction completes a file.
+    for (const s of (scan.suggestions || [])) {
+      if (edits[s.title.number] && s.exists) {
+        edits[s.title.number].exists = true;
+        edits[s.title.number].selected = false;
+      }
+    }
+    return;
+  }
+  lastScanSig = sig;
+  edits = {};
+  for (const s of (scan.suggestions || [])) {
+    const kind = (s.kind === "MainMovie" || s.kind === "Episode") ? s.kind : (scan.season ? "Episode" : "MainMovie");
+    edits[s.title.number] = {
+      selected: !!s.selected,
+      kind: kind,
+      media: s.media || scan.queryTitle || "",
+      season: s.season || (scan.season ? String(scan.season) : ""),
+      episode: s.episode || "",
+      episodeTitle: s.episodeTitle || "",
+      exists: !!s.exists,
+    };
+  }
+  document.getElementById("lookupTitle").value = scan.queryTitle || "";
+  document.getElementById("lookupSeason").value = scan.season ? String(scan.season) : "";
+}
+
+function updateState(st) {
+  appState = st;
+  const pill = document.getElementById("phasePill");
+  pill.textContent = st.phase;
+  pill.className = "pill " + st.phase;
+  document.getElementById("statusMsg").textContent = st.message || "";
+  document.getElementById("outputDir").textContent = st.outputDir || "";
+
+  const busy = st.phase === "scanning" || st.phase === "extracting";
+  document.getElementById("btnScan").disabled = busy;
+  document.getElementById("btnEject").disabled = st.phase === "extracting";
+  document.getElementById("btnCancel").style.display = busy ? "inline-block" : "none";
+
+  const metaEl = document.getElementById("discMeta");
+  const lookupBar = document.getElementById("lookupBar");
+  if (st.scan) {
+    const sc = st.scan;
+    const bits = [
+      `<span>Medium: <strong>${esc(sc.medium)}</strong></span>`,
+      `<span>Label: <strong>${esc(sc.label || '(none)')}</strong></span>`,
+    ];
+    if (sc.altLabel) bits.push(`<span>Alt: <strong class="mono">${esc(sc.altLabel)}</strong></span>`);
+    if (sc.season) bits.push(`<span>Season <strong>${sc.season}</strong></span>`);
+    if (sc.discNumber) bits.push(`<span>Disc <strong>${sc.discNumber}</strong></span>`);
+    bits.push(`<span>Drive: <strong class="mono">${esc(sc.device)}</strong></span>`);
+    metaEl.innerHTML = bits.join("");
+    lookupBar.style.display = "flex";
+    document.getElementById("btnLookup").disabled = busy;
+    const catTxt = sc.catalogError
+      ? `Catalog error: ${sc.catalogError}`
+      : (sc.catalogSource === "cache" ? "Matched from local cache" : (sc.catalogSource === "live" ? "Matched via TheDiscDB" : "No catalog match"));
+    document.getElementById("catalogInfo").textContent = catTxt;
+
+    if (sc.warnings && sc.warnings.length > 0) {
+      showAlert("Disc warnings: " + sc.warnings.join(" | "), "warn");
+    } else if (st.phase === "error") {
+      showAlert(st.message, "err");
+    } else if (st.phase === "done") {
+      showAlert(st.message, "ok");
+    } else {
+      showAlert("");
+    }
+  } else {
+    metaEl.innerHTML = st.drivePath ? `<span>Drive: <strong class="mono">${esc(st.drivePath)}</strong></span>` : "";
+    lookupBar.style.display = "none";
+    if (st.phase === "error") showAlert(st.message, "err");
+    else if (st.phase === "done") showAlert(st.message, "ok");
+    else showAlert("");
+  }
+
+  const progBox = document.getElementById("progressBox");
+  if (st.progress && (st.progress.active || (st.progress.completed && st.progress.completed.length) || (st.progress.failed && st.progress.failed.length))) {
+    progBox.style.display = "block";
+    const pct = Math.round((st.progress.totalPercent || 0) * 10) / 10;
+    document.getElementById("progBar").style.width = pct + "%";
+    document.getElementById("progPct").textContent = pct.toFixed(1) + "%";
+    document.getElementById("progTitle").textContent = st.progress.active
+      ? `(${st.progress.currentIndex}/${st.progress.totalItems}) ${st.progress.currentTitle}`
+      : st.message;
+    document.getElementById("progDest").textContent = st.progress.currentDest || "";
+    const c = (st.progress.completed || []).length;
+    const sk = (st.progress.skipped || []).length;
+    const f = (st.progress.failed || []).length;
+    document.getElementById("progCounts").textContent = `Saved: ${c} · Skipped: ${sk} · Failed: ${f}`;
+  } else {
+    progBox.style.display = "none";
+  }
+
+  const logBox = document.getElementById("logBox");
+  logBox.textContent = (st.logs && st.logs.length) ? st.logs.join("\n") : "Waiting for events...";
+  logBox.scrollTop = logBox.scrollHeight;
+
+  syncEditsFromScan(st.scan);
+  renderTable();
+}
+
+function updateExtractButton() {
+  const busy = appState && (appState.phase === "scanning" || appState.phase === "extracting");
+  const selected = Object.values(edits).filter(e => e.selected);
+  const btn = document.getElementById("btnExtract");
+  btn.textContent = `Extract Selected (${selected.length})`;
+  btn.disabled = busy || selected.length === 0;
+}
+
+function onEdit(num, field, value) {
+  if (!edits[num]) return;
+  edits[num][field] = value;
+  const row = edits[num];
+  const prevEl = document.getElementById(`prev-${num}`);
+  if (prevEl) {
+    const res = computePlexPath(row);
+    if (res.error) {
+      prevEl.textContent = res.error;
+      prevEl.className = "plex-preview err";
+    } else {
+      prevEl.textContent = res.path;
+      prevEl.className = "plex-preview";
+    }
+  }
+  const epFields = document.getElementById(`ep-fields-${num}`);
+  if (epFields) epFields.style.display = row.kind === "Episode" ? "flex" : "none";
+  const tr = document.getElementById(`tr-${num}`);
+  if (tr) tr.className = row.selected ? "selected" : "";
+  updateExtractButton();
+}
+
+function renderTable() {
+  const wrap = document.getElementById("tableWrap");
+  const sc = appState && appState.scan;
+  if (!sc || !sc.suggestions || sc.suggestions.length === 0) {
+    wrap.className = "empty";
+    wrap.innerHTML = appState && appState.phase === "scanning"
+      ? "Scanning optical disc… this usually takes 30–60 seconds for Blu-ray."
+      : "Insert a DVD or Blu-ray to auto-scan, or click <strong>Rescan Disc</strong>.";
+    updateExtractButton();
+    return;
+  }
+
+  const showHidden = document.getElementById("showHidden").checked;
+  const busy = appState.phase === "scanning" || appState.phase === "extracting";
+  const rows = sc.suggestions.filter(s => showHidden || !s.hidden || (edits[s.title.number] && edits[s.title.number].selected));
+  const hiddenCount = sc.suggestions.length - rows.length;
+
+  let html = `<table><thead><tr>
+    <th style="width:36px">Rip</th>
+    <th style="width:95px">Title</th>
+    <th style="width:220px">Detected Match</th>
+    <th style="width:110px">Type</th>
+    <th>Plex Naming (Editable)</th>
+  </tr></thead><tbody>`;
+
+  for (const s of rows) {
+    const num = s.title.number;
+    const e = edits[num] || { selected: false, kind: "Episode", media: "", season: "", episode: "", episodeTitle: "" };
+    const prev = computePlexPath(e);
+    const idLabel = (s.title.aliases && s.title.aliases.length > 1) ? s.title.aliases.join("/") : String(num);
+    html += `<tr id="tr-${num}" class="${e.selected ? 'selected' : (s.hidden ? 'dim' : '')}">
+      <td><input type="checkbox" ${e.selected ? 'checked' : ''} ${busy ? 'disabled' : ''} onchange="onEdit(${num},'selected',this.checked)"></td>
+      <td class="mono">
+        <strong>#${esc(idLabel)}</strong><br>
+        ${fmtRuntime(s.title.seconds)}<br>
+        <span style="font-size:0.75rem;color:var(--muted)">${esc(s.title.source || '')}</span>
+      </td>
+      <td>
+        <div style="font-size:0.84rem">${esc(s.statusLabel)}</div>
+        <span class="badge ${esc(s.confidence)}">${esc(s.confidence)}</span>
+        ${e.exists ? '<span class="badge exists">already exists</span>' : ''}
+      </td>
+      <td>
+        <select ${busy ? 'disabled' : ''} onchange="onEdit(${num},'kind',this.value)">
+          <option value="Episode" ${e.kind === 'Episode' ? 'selected' : ''}>Episode</option>
+          <option value="MainMovie" ${e.kind === 'MainMovie' ? 'selected' : ''}>Movie</option>
+        </select>
+      </td>
+      <td>
+        <div class="row" style="gap:6px">
+          <input type="text" style="flex:2;min-width:150px" placeholder="Show or Movie name" value="${esc(e.media)}" ${busy ? 'disabled' : ''} oninput="onEdit(${num},'media',this.value)">
+          <div id="ep-fields-${num}" class="row" style="flex:3;gap:6px;display:${e.kind === 'Episode' ? 'flex' : 'none'}">
+            <input type="text" style="width:62px" placeholder="S" title="Season" value="${esc(e.season)}" ${busy ? 'disabled' : ''} oninput="onEdit(${num},'season',this.value)">
+            <input type="text" style="width:74px" placeholder="Ep" title="Episode (e.g. 01 or 01-02)" value="${esc(e.episode)}" ${busy ? 'disabled' : ''} oninput="onEdit(${num},'episode',this.value)">
+            <input type="text" style="flex:1;min-width:160px" placeholder="Episode title" value="${esc(e.episodeTitle)}" ${busy ? 'disabled' : ''} oninput="onEdit(${num},'episodeTitle',this.value)">
+          </div>
+        </div>
+        <div id="prev-${num}" class="plex-preview ${prev.error ? 'err' : ''}">${esc(prev.error || prev.path)}</div>
+      </td>
+    </tr>`;
+  }
+  html += `</tbody></table>`;
+  if (hiddenCount > 0) {
+    html += `<div style="margin-top:8px;font-size:0.82rem;color:var(--muted)">${hiddenCount} short/hidden title(s) not shown.</div>`;
+  }
+  wrap.className = "";
+  wrap.innerHTML = html;
+  updateExtractButton();
+}
+
+async function triggerScan() {
+  showAlert("");
+  await fetch("/api/scan", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({}) });
+}
+
+async function triggerLookup() {
+  showAlert("");
+  const title = document.getElementById("lookupTitle").value.trim();
+  const season = parseInt(document.getElementById("lookupSeason").value, 10) || 0;
+  const res = await fetch("/api/lookup", {
+    method: "POST",
+    headers: {"Content-Type":"application/json"},
+    body: JSON.stringify({ title, season })
+  });
+  const data = await res.json();
+  if (!res.ok) showAlert(data.error || "Lookup failed", "err");
+  else { lastScanSig = ""; updateState(data); }
+}
+
+async function triggerExtract() {
+  showAlert("");
+  const items = [];
+  for (const [numStr, e] of Object.entries(edits)) {
+    if (!e.selected) continue;
+    const prev = computePlexPath(e);
+    if (prev.error) {
+      showAlert(`Title #${numStr}: ${prev.error}`, "err");
+      return;
+    }
+    items.push({
+      titleNumber: parseInt(numStr, 10),
+      kind: e.kind,
+      media: e.media.trim(),
+      season: e.season.trim(),
+      episode: e.episode.trim(),
+      episodeTitle: e.episodeTitle.trim(),
+    });
+  }
+  if (!items.length) return;
+  const autoEject = document.getElementById("autoEject").checked;
+  const res = await fetch("/api/extract", {
+    method: "POST",
+    headers: {"Content-Type":"application/json"},
+    body: JSON.stringify({ items, autoEject })
+  });
+  const data = await res.json();
+  if (!res.ok) showAlert(data.error || "Extraction could not start", "err");
+}
+
+async function triggerCancel() {
+  await fetch("/api/cancel", { method: "POST" });
+}
+
+async function triggerEject() {
+  const res = await fetch("/api/eject", { method: "POST" });
+  if (!res.ok) {
+    const data = await res.json();
+    showAlert(data.error || "Eject failed", "err");
+  }
+}
+
+function connectSSE() {
+  const es = new EventSource("/api/events");
+  es.addEventListener("state", ev => {
+    try { updateState(JSON.parse(ev.data)); } catch (e) {}
+  });
+  es.onerror = () => {
+    es.close();
+    setTimeout(connectSSE, 2000);
+  };
+}
+
+fetch("/api/state").then(r => r.json()).then(updateState).catch(() => {});
+connectSSE();
+</script>
+</body>
+</html>

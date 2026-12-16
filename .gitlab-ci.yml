@@ -1,0 +1,107 @@
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS && $CI_PIPELINE_SOURCE == "push"'
+      when: never
+    - if: '$CI_COMMIT_BRANCH'
+    - if: '$CI_COMMIT_TAG'
+
+stages:
+  - test
+  - build
+
+variables:
+  GO_IMAGE: "harbor.durp.info/dockerhub/library/golang:1.26.12-bookworm@sha256:3b99e9aac875be108f84977411858dff8155b1ee26f154a4c025139f7b3353ff"
+  DEBIAN_IMAGE: "harbor.durp.info/dockerhub/library/debian:bookworm-slim"
+  DOCKER_IMAGE: "harbor.durp.info/dockerhub/library/docker@sha256:ff6bd2b68a433ad63bb88db1db2087d0e6d1a5a913b3ca42dfe3cb3bd6475881"
+  GOTOOLCHAIN: "local"
+  GOCACHE: "$CI_PROJECT_DIR/.cache/go-build"
+  GOMODCACHE: "$CI_PROJECT_DIR/.cache/go-mod"
+
+default:
+  interruptible: true
+
+go-vet:
+  stage: test
+  image: $GO_IMAGE
+  timeout: 5 minutes
+  cache:
+    key:
+      files: [go.mod]
+    paths:
+      - .cache/go-build/
+      - .cache/go-mod/
+  script:
+    - go vet ./...
+
+go-test:
+  stage: test
+  image: $GO_IMAGE
+  timeout: 10 minutes
+  variables:
+    CGO_ENABLED: "1"
+  cache:
+    key:
+      files: [go.mod]
+    paths:
+      - .cache/go-build/
+      - .cache/go-mod/
+  script:
+    - go test -count=1 -race -v ./...
+
+container-build:
+  stage: build
+  needs: [go-vet, go-test]
+  timeout: 15 minutes
+  image:
+    name: $DOCKER_IMAGE
+    entrypoint: [""]
+  services:
+    - name: $DOCKER_IMAGE
+      entrypoint: [dockerd-entrypoint.sh]
+      command: [dockerd, "--host=tcp://127.0.0.1:2375", "--tls=false", "--storage-driver=vfs"]
+      variables:
+        HEALTHCHECK_TCP_PORT: "2375"
+  variables:
+    DOCKER_HOST: tcp://127.0.0.1:2375
+    DOCKER_TLS_CERTDIR: ""
+  script:
+    - |
+      i=0
+      until docker info >/dev/null 2>&1; do
+        i=$((i + 1))
+        if [ "$i" -ge 90 ]; then
+          echo "Timed out waiting for dockerd" >&2
+          exit 1
+        fi
+        sleep 1
+      done
+    - |
+      IMAGE_TAG="${CI_REGISTRY_IMAGE}:${CI_COMMIT_SHORT_SHA}"
+      docker build \
+        --build-arg "GO_IMAGE=${GO_IMAGE}" \
+        --build-arg "DEBIAN_IMAGE=${DEBIAN_IMAGE}" \
+        -t "${IMAGE_TAG}" \
+        .
+    - |
+      # Smoke-test binaries inside the built image (without touching any physical drive).
+      docker run --rm --entrypoint sh "${CI_REGISTRY_IMAGE}:${CI_COMMIT_SHORT_SHA}" -c '
+        makemkvcon -r info list 2>&1 | grep -q "MakeMKV"
+        ffprobe -version >/dev/null
+        which blkid eject udevadm autoripper
+      '
+    - |
+      # Push tagged images to the GitLab Container Registry on protected default branch or git tags.
+      if [ -n "${CI_REGISTRY:-}" ] && [ "${CI_COMMIT_REF_PROTECTED:-false}" = "true" ] && \
+         { [ "${CI_COMMIT_BRANCH:-}" = "${CI_DEFAULT_BRANCH:-}" ] || [ -n "${CI_COMMIT_TAG:-}" ]; }; then
+        printf '%s' "$CI_REGISTRY_PASSWORD" | docker login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
+        docker push "${CI_REGISTRY_IMAGE}:${CI_COMMIT_SHORT_SHA}"
+        if [ "${CI_COMMIT_BRANCH:-}" = "${CI_DEFAULT_BRANCH:-}" ]; then
+          docker tag "${CI_REGISTRY_IMAGE}:${CI_COMMIT_SHORT_SHA}" "${CI_REGISTRY_IMAGE}:latest"
+          docker push "${CI_REGISTRY_IMAGE}:latest"
+        fi
+        if [ -n "${CI_COMMIT_TAG:-}" ]; then
+          docker tag "${CI_REGISTRY_IMAGE}:${CI_COMMIT_SHORT_SHA}" "${CI_REGISTRY_IMAGE}:${CI_COMMIT_TAG}"
+          docker push "${CI_REGISTRY_IMAGE}:${CI_COMMIT_TAG}"
+        fi
+      fi

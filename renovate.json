@@ -1,0 +1,40 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "postUpdateOptions": [
+    "gomodTidy"
+  ],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^Dockerfile$/"
+      ],
+      "matchStrings": [
+        "ARG MAKEMKV_OSS_VERSION=(?<currentValue>[0-9.]+)"
+      ],
+      "depNameTemplate": "makemkv-oss",
+      "datasourceTemplate": "custom.makemkv",
+      "versioningTemplate": "semver"
+    },
+    {
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^Dockerfile$/"
+      ],
+      "matchStrings": [
+        "ARG MAKEMKV_BIN_VERSION=(?<currentValue>[0-9.]+)"
+      ],
+      "depNameTemplate": "makemkv-bin",
+      "datasourceTemplate": "custom.makemkv",
+      "versioningTemplate": "semver"
+    }
+  ],
+  "packageRules": [
+    {
+      "matchDatasources": [
+        "custom.makemkv"
+      ],
+      "groupName": "MakeMKV"
+    }
+  ]
+}

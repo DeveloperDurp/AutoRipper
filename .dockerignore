@@ -1,0 +1,11 @@
+.git
+.env
+.gitignore
+.gitlab-ci.yml
+renovate.json
+README.md
+compose.yml
+deploy/
+autoripper
+*.test
+*.out

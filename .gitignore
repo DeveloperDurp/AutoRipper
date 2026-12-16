@@ -1,0 +1,5 @@
+/autoripper
+.env
+data/
+*.test
+*.out

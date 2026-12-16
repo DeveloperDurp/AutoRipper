@@ -1,0 +1,849 @@
+package service
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"gitlab.durp.info/durfy/apps/autoripper/internal/catalog"
+	"gitlab.durp.info/durfy/apps/autoripper/internal/drive"
+	"gitlab.durp.info/durfy/apps/autoripper/internal/dvd"
+	"gitlab.durp.info/durfy/apps/autoripper/internal/makemkv"
+	"gitlab.durp.info/durfy/apps/autoripper/internal/model"
+	"gitlab.durp.info/durfy/apps/autoripper/internal/plex"
+)
+
+// Config configures the Autoripper service.
+type Config struct {
+	OutputDir    string
+	StagingDir   string // Optional staging root (defaults to OutputDir; useful for MakeMKV Flatpak).
+	RequestedDev string
+	AutoScan     bool
+	AutoEject    bool
+	PollInterval time.Duration
+}
+
+// DVDReader abstracts reading DVD IFO titles from a device for testability.
+type DVDReader func(dev string) ([]model.Title, error)
+
+// Service coordinates disc detection, scanning, catalog matching, extraction, and live SSE state.
+type Service struct {
+	cfg      Config
+	drives   drive.Manager
+	mkv      makemkv.Runner
+	catalog  catalog.Client
+	verifier plex.Verifier
+	readDVD  DVDReader
+
+	mu             sync.RWMutex
+	state          model.AppState
+	lastSeenKey    string // device + "|" + fsuid + "|" + diskseq for auto-scan deduplication
+	activeCancel   context.CancelFunc
+	subscribers    map[chan model.AppState]struct{}
+	dvdAliases     map[string][]int
+	cachedNodes    []catalog.MediaNode
+	cachedNodesKey string
+}
+
+func New(cfg Config, dm drive.Manager, mk makemkv.Runner, cat catalog.Client, ver plex.Verifier) *Service {
+	if cfg.PollInterval <= 0 {
+		cfg.PollInterval = 3 * time.Second
+	}
+	if cfg.OutputDir == "" {
+		home, _ := os.UserHomeDir()
+		cfg.OutputDir = filepath.Join(home, "Videos")
+	}
+	if cfg.StagingDir == "" {
+		cfg.StagingDir = cfg.OutputDir
+	}
+	s := &Service{
+		cfg:         cfg,
+		drives:      dm,
+		mkv:         mk,
+		catalog:     cat,
+		verifier:    ver,
+		readDVD:     dvd.ReadTitlesFromDevice,
+		subscribers: make(map[chan model.AppState]struct{}),
+		state: model.AppState{
+			Phase:     "idle",
+			Message:   "Waiting for a disc...",
+			OutputDir: cfg.OutputDir,
+			AutoScan:  cfg.AutoScan,
+			AutoEject: cfg.AutoEject,
+			DrivePath: cfg.RequestedDev,
+			UpdatedAt: time.Now().Format(time.RFC3339),
+		},
+	}
+	return s
+}
+
+// SetDVDReader overrides the DVD IFO reader (used in unit tests).
+func (s *Service) SetDVDReader(fn DVDReader) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.readDVD = fn
+}
+
+// State returns a snapshot of the current application state.
+func (s *Service) State() model.AppState {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.cloneStateLocked()
+}
+
+func (s *Service) cloneStateLocked() model.AppState {
+	st := s.state
+	st.Logs = append([]string(nil), s.state.Logs...)
+	st.Progress.Completed = append([]string(nil), s.state.Progress.Completed...)
+	st.Progress.Skipped = append([]string(nil), s.state.Progress.Skipped...)
+	st.Progress.Failed = append([]string(nil), s.state.Progress.Failed...)
+	return st
+}
+
+// Subscribe returns a channel that receives AppState snapshots and an unsubscribe function.
+func (s *Service) Subscribe() (<-chan model.AppState, func()) {
+	ch := make(chan model.AppState, 16)
+	s.mu.Lock()
+	s.subscribers[ch] = struct{}{}
+	initial := s.cloneStateLocked()
+	s.mu.Unlock()
+	ch <- initial
+	return ch, func() {
+		s.mu.Lock()
+		delete(s.subscribers, ch)
+		close(ch)
+		s.mu.Unlock()
+	}
+}
+
+func (s *Service) broadcastLocked() {
+	s.state.UpdatedAt = time.Now().Format(time.RFC3339)
+	snap := s.cloneStateLocked()
+	for ch := range s.subscribers {
+		select {
+		case ch <- snap:
+		default:
+			// Drop stale frame if slow client hasn't drained yet.
+			select {
+			case <-ch:
+			default:
+			}
+			select {
+			case ch <- snap:
+			default:
+			}
+		}
+	}
+}
+
+func (s *Service) addLog(format string, args ...any) {
+	line := fmt.Sprintf("[%s] %s", time.Now().Format("15:04:05"), fmt.Sprintf(format, args...))
+	s.mu.Lock()
+	s.state.Logs = append(s.state.Logs, line)
+	if len(s.state.Logs) > 200 {
+		s.state.Logs = s.state.Logs[len(s.state.Logs)-200:]
+	}
+	s.broadcastLocked()
+	s.mu.Unlock()
+}
+
+// StartWatcher polls optical drives in the background and triggers auto-scan on new disc insert.
+func (s *Service) StartWatcher(ctx context.Context) {
+	ticker := time.NewTicker(s.cfg.PollInterval)
+	defer ticker.Stop()
+
+	checkOnce := func() {
+		s.mu.RLock()
+		phase := s.state.Phase
+		autoScan := s.state.AutoScan
+		lastKey := s.lastSeenKey
+		s.mu.RUnlock()
+
+		if phase == "scanning" || phase == "extracting" {
+			return
+		}
+		props, err := s.drives.Detect(ctx, s.cfg.RequestedDev)
+		if err != nil {
+			if lastKey != "" {
+				s.mu.Lock()
+				s.lastSeenKey = ""
+				if s.state.Phase == "ready" || s.state.Phase == "done" || s.state.Phase == "error" {
+					s.state.Phase = "idle"
+					s.state.Message = "Disc removed. Waiting for next disc..."
+					s.state.Scan = nil
+					s.broadcastLocked()
+				}
+				s.mu.Unlock()
+			}
+			return
+		}
+		key := fmt.Sprintf("%s|%s|%s", props.Device, props.FSUUID, props.FSLabel)
+		if key != lastKey {
+			s.mu.Lock()
+			s.lastSeenKey = key
+			s.state.DrivePath = props.Device
+			s.mu.Unlock()
+			if autoScan {
+				go func() {
+					_ = s.Scan(ctx, "")
+				}()
+			}
+		}
+	}
+
+	checkOnce()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			checkOnce()
+		}
+	}
+}
+
+// Scan inspects the currently inserted disc and queries TheDiscDB for suggestions.
+func (s *Service) Scan(ctx context.Context, overrideTitle string) error {
+	s.mu.Lock()
+	if s.state.Phase == "scanning" || s.state.Phase == "extracting" {
+		s.mu.Unlock()
+		return errors.New("an operation is already in progress")
+	}
+	scanCtx, cancel := context.WithCancel(ctx)
+	s.activeCancel = cancel
+	s.state.Phase = "scanning"
+	s.state.Message = "Scanning disc..."
+	s.state.Progress = model.ProgressState{}
+	s.broadcastLocked()
+	s.mu.Unlock()
+
+	defer func() {
+		s.mu.Lock()
+		if s.activeCancel != nil {
+			s.activeCancel = nil
+		}
+		s.mu.Unlock()
+		cancel()
+	}()
+
+	props, err := s.drives.Detect(scanCtx, s.cfg.RequestedDev)
+	if err != nil {
+		s.failState("No disc detected: %v", err)
+		return err
+	}
+	s.addLog("Detected disc in %s (label=%q, uuid=%s)", props.Device, props.FSLabel, props.FSUUID)
+
+	scan, aliases, err := s.readDiscMetadata(scanCtx, props)
+	if err != nil {
+		s.failState("Scan failed: %v", err)
+		return err
+	}
+
+	s.applyCatalog(scanCtx, scan, overrideTitle, 0)
+
+	s.mu.Lock()
+	s.dvdAliases = aliases
+	s.lastSeenKey = fmt.Sprintf("%s|%s|%s", props.Device, props.FSUUID, props.FSLabel)
+	s.state.DrivePath = props.Device
+	s.state.Scan = scan
+	s.state.Phase = "ready"
+	s.state.Message = fmt.Sprintf("Ready: %s (%d titles found)", scan.Label, len(scan.Titles))
+	s.broadcastLocked()
+	s.mu.Unlock()
+	s.addLog("Scan complete: %s (%d suggestions)", scan.Label, len(scan.Suggestions))
+	return nil
+}
+
+func (s *Service) readDiscMetadata(ctx context.Context, props model.DriveProps) (*model.DiscScan, map[string][]int, error) {
+	if err := s.drives.CheckBusy(props.Device); err != nil {
+		return nil, nil, err
+	}
+
+	var scan *model.DiscScan
+	var aliases map[string][]int
+
+	for attempt := 0; attempt < 2; attempt++ {
+		var (
+			label, alt, medium, gid string
+			titles, phys            []model.Title
+			order                   []model.Title
+			playAllNum              int
+			warnings                []string
+			nativeDVD               bool
+			readErr                 error
+		)
+
+		label = props.FSLabel
+		alt = props.VolumeSet
+		if props.IsDVD {
+			s.addLog("Reading DVD navigation IFOs from %s...", props.Device)
+			if dvdTitles, err := s.readDVD(props.Device); err == nil && len(dvdTitles) > 0 {
+				nativeDVD = true
+				medium = "DVD"
+				phys = dvdTitles
+				lay := dvd.Layout(dvdTitles)
+				titles = lay.Unique
+				aliases = lay.Aliases
+				order = lay.Order
+				if lay.PlayAll != nil {
+					playAllNum = lay.PlayAll.Number
+				}
+			} else {
+				if err != nil {
+					warnings = append(warnings, fmt.Sprintf("Direct DVD IFO read fell back to MakeMKV: %v", err))
+				}
+				s.addLog("Scanning %s with MakeMKV...", props.Device)
+				info, err2 := s.mkv.Info(ctx, props.Device)
+				if err2 != nil {
+					readErr = err2
+				} else {
+					if info.Label != "" {
+						if label != "" && label != info.Label && alt == "" {
+							alt = label
+						}
+						label = info.Label
+					}
+					if info.AltLabel != "" && alt == "" {
+						alt = info.AltLabel
+					}
+					medium, gid, titles, warnings = info.Medium, info.GlobalDiscID, info.Titles, append(warnings, info.Warnings...)
+				}
+			}
+		} else {
+			s.addLog("Scanning %s with MakeMKV (this may take ~30–60s on Blu-ray)...", props.Device)
+			info, err2 := s.mkv.Info(ctx, props.Device)
+			if err2 != nil {
+				readErr = err2
+			} else {
+				if info.Label != "" {
+					if label != "" && label != info.Label {
+						alt = label
+					}
+					label = info.Label
+				}
+				if info.AltLabel != "" && alt == "" {
+					alt = info.AltLabel
+				}
+				medium, gid, titles, warnings = info.Medium, info.GlobalDiscID, info.Titles, info.Warnings
+			}
+		}
+
+		fresh, refErr := s.drives.RefreshAfterEvent(ctx, props.Device, props.DiskSeq, props.FSUUID)
+		if refErr != nil {
+			return nil, nil, refErr
+		}
+		if readErr != nil {
+			if fresh == nil || attempt == 1 {
+				return nil, nil, readErr
+			}
+			props = *fresh
+			s.addLog("Drive event interrupted scan; retrying once...")
+			continue
+		}
+		if fresh != nil {
+			props = *fresh
+			if nativeDVD && attempt == 0 {
+				s.addLog("Drive event during DVD IFO read; rescanning once...")
+				continue
+			}
+		}
+
+		orderNums := make([]int, len(order))
+		for i, t := range order {
+			orderNums[i] = t.Number
+		}
+		scan = &model.DiscScan{
+			Device:         props.Device,
+			Medium:         medium,
+			Label:          label,
+			AltLabel:       alt,
+			GlobalDiscID:   gid,
+			FSUUID:         props.FSUUID,
+			DiskSeq:        props.DiskSeq,
+			NativeDVD:      nativeDVD,
+			Warnings:       warnings,
+			Titles:         titles,
+			PhysicalTitles: phys,
+			PlayAllNumber:  playAllNum,
+			OrderNumbers:   orderNums,
+		}
+		return scan, aliases, nil
+	}
+	return nil, nil, errors.New("repeated drive resets interrupted disc scan")
+}
+
+// Relookup re-queries TheDiscDB against the already-scanned disc without touching the optical drive.
+func (s *Service) Relookup(ctx context.Context, queryTitle string, seasonOverride int) error {
+	s.mu.Lock()
+	if s.state.Scan == nil {
+		s.mu.Unlock()
+		return errors.New("no scanned disc to re-match; scan a disc first")
+	}
+	if s.state.Phase == "scanning" || s.state.Phase == "extracting" {
+		s.mu.Unlock()
+		return errors.New("cannot re-match while scanning or extracting")
+	}
+	scanCopy := *s.state.Scan
+	s.mu.Unlock()
+
+	s.addLog("Re-matching catalog with title=%q season=%d...", queryTitle, seasonOverride)
+	s.applyCatalog(ctx, &scanCopy, queryTitle, seasonOverride)
+
+	s.mu.Lock()
+	s.state.Scan = &scanCopy
+	s.state.Message = fmt.Sprintf("Updated suggestions for %q", scanCopy.QueryTitle)
+	s.broadcastLocked()
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *Service) applyCatalog(ctx context.Context, scan *model.DiscScan, overrideTitle string, seasonOverride int) {
+	season := seasonOverride
+	if season <= 0 {
+		season = catalog.ParseSeason(scan.Label)
+		if season == 0 {
+			season = catalog.ParseSeason(scan.AltLabel)
+		}
+	}
+	discNum := catalog.ParseDiscNumber(scan.Label + " " + scan.AltLabel)
+	scan.Season = season
+	scan.DiscNumber = discNum
+
+	hint := strings.TrimSpace(overrideTitle)
+	if hint == "" {
+		hint = catalog.TitleHint(scan.Label)
+		if hint == "" {
+			hint = catalog.TitleHint(scan.AltLabel)
+		}
+	}
+	scan.QueryTitle = hint
+	scan.CatalogError = ""
+	scan.CatalogSource = "none"
+
+	var nodes []catalog.MediaNode
+	if s.catalog != nil && (hint != "" || scan.GlobalDiscID != "") {
+		var err error
+		if scan.GlobalDiscID != "" && overrideTitle == "" {
+			if n, src, e := s.catalog.Lookup(ctx, scan.GlobalDiscID, true); e == nil && len(n) > 0 {
+				nodes, scan.CatalogSource = n, src
+			}
+		}
+		if len(nodes) == 0 && hint != "" {
+			n, src, e := s.catalog.Lookup(ctx, hint, false)
+			if e != nil {
+				err = e
+			} else {
+				nodes, scan.CatalogSource = n, src
+			}
+		}
+		if len(nodes) == 0 && overrideTitle == "" && scan.AltLabel != "" {
+			altHint := catalog.TitleHint(scan.AltLabel)
+			if altHint != "" && !strings.EqualFold(altHint, hint) {
+				if n, src, e := s.catalog.Lookup(ctx, altHint, false); e == nil && len(n) > 0 {
+					nodes, scan.CatalogSource = n, src
+					scan.QueryTitle = altHint
+					err = nil
+				}
+			}
+		}
+		if err != nil {
+			scan.CatalogSource = "error"
+			scan.CatalogError = err.Error()
+			s.addLog("Warning: TheDiscDB lookup failed: %v", err)
+		}
+	}
+
+	// Reconstruct order slice from scan.OrderNumbers.
+	byNum := make(map[int]model.Title, len(scan.Titles))
+	for _, t := range scan.Titles {
+		byNum[t.Number] = t
+	}
+	var order []model.Title
+	for _, num := range scan.OrderNumbers {
+		if t, ok := byNum[num]; ok {
+			order = append(order, t)
+		}
+	}
+
+	choices := catalog.MatchCatalog(nodes, scan.Titles, order, season, scan.GlobalDiscID, scan.PlayAllNumber)
+	if len(choices) == 0 && season > 0 && seasonOverride <= 0 {
+		// Automatically retry across all seasons in case of a disc label typo (e.g. S2_D2 on Season 3).
+		choices = catalog.MatchCatalog(nodes, scan.Titles, order, 0, scan.GlobalDiscID, scan.PlayAllNumber)
+	}
+
+	scan.Suggestions = catalog.BuildSuggestions(
+		scan.Titles, order, scan.PlayAllNumber, choices, scan.Label, scan.QueryTitle, s.cfg.OutputDir,
+	)
+}
+
+// Extract validates the user's reviewed items and runs MakeMKV extraction in the background.
+func (s *Service) Extract(ctx context.Context, req model.ExtractRequest) error {
+	if len(req.Items) == 0 {
+		return errors.New("no titles selected for extraction")
+	}
+
+	s.mu.Lock()
+	if s.state.Phase == "scanning" || s.state.Phase == "extracting" {
+		s.mu.Unlock()
+		return errors.New("an operation is already in progress")
+	}
+	if s.state.Scan == nil {
+		s.mu.Unlock()
+		return errors.New("no scanned disc ready for extraction")
+	}
+	scan := *s.state.Scan
+	aliases := s.dvdAliases
+	autoEject := s.state.AutoEject
+	if req.AutoEject != nil {
+		autoEject = *req.AutoEject
+		s.state.AutoEject = autoEject
+	}
+
+	// Build lookup map of titles (include physical DVD titles so any explicit DVD title ID is valid).
+	titleMap := make(map[int]model.Title)
+	for _, t := range scan.Titles {
+		titleMap[t.Number] = t
+	}
+	for _, t := range scan.PhysicalTitles {
+		titleMap[t.Number] = t
+	}
+
+	type extractJob struct {
+		title model.Title
+		rel   string
+		dest  string
+		label string
+	}
+	var jobs []extractJob
+	seenTitle := make(map[int]bool)
+	seenDest := make(map[string]bool)
+	for _, item := range req.Items {
+		t, ok := titleMap[item.TitleNumber]
+		if !ok {
+			s.mu.Unlock()
+			return fmt.Errorf("title %d not found in current scan", item.TitleNumber)
+		}
+		if seenTitle[item.TitleNumber] {
+			s.mu.Unlock()
+			return fmt.Errorf("title %d selected more than once", item.TitleNumber)
+		}
+		seenTitle[item.TitleNumber] = true
+
+		rel, err := plex.RelativePath(item.Kind, item.Media, item.Season, item.Episode, item.EpisodeTitle)
+		if err != nil {
+			s.mu.Unlock()
+			return fmt.Errorf("title %d invalid Plex path: %w", item.TitleNumber, err)
+		}
+		dest, err := plex.SafeJoin(s.cfg.OutputDir, rel)
+		if err != nil {
+			s.mu.Unlock()
+			return err
+		}
+		if seenDest[dest] {
+			s.mu.Unlock()
+			return fmt.Errorf("duplicate destination path: %s", rel)
+		}
+		seenDest[dest] = true
+		jobs = append(jobs, extractJob{
+			title: t,
+			rel:   rel,
+			dest:  dest,
+			label: filepath.Base(rel),
+		})
+	}
+
+	extCtx, cancel := context.WithCancel(context.Background())
+	s.activeCancel = cancel
+	s.state.Phase = "extracting"
+	s.state.Message = fmt.Sprintf("Starting extraction of %d title(s)...", len(jobs))
+	s.state.Progress = model.ProgressState{
+		Active:     true,
+		TotalItems: len(jobs),
+	}
+	s.broadcastLocked()
+	s.mu.Unlock()
+
+	go func() {
+		defer func() {
+			s.mu.Lock()
+			s.activeCancel = nil
+			s.mu.Unlock()
+			cancel()
+		}()
+
+		var dvdScan []model.Title
+		failures := 0
+		curSeq := scan.DiskSeq
+
+		for idx, job := range jobs {
+			if extCtx.Err() != nil {
+				s.failState("Extraction cancelled by user.")
+				return
+			}
+			if _, err := os.Lstat(job.dest); err == nil {
+				s.addLog("Skipping already existing file: %s", job.rel)
+				s.mu.Lock()
+				s.state.Progress.Skipped = append(s.state.Progress.Skipped, job.rel)
+				s.state.Progress.CurrentIndex = idx + 1
+				s.broadcastLocked()
+				s.mu.Unlock()
+				continue
+			}
+
+			s.mu.Lock()
+			s.state.Progress.CurrentIndex = idx + 1
+			s.state.Progress.CurrentTitle = job.label
+			s.state.Progress.CurrentDest = job.rel
+			s.state.Progress.TitlePercent = 0
+			s.state.Message = fmt.Sprintf("Extracting (%d/%d): %s", idx+1, len(jobs), job.label)
+			s.broadcastLocked()
+			s.mu.Unlock()
+
+			// Verify disc hasn't been swapped before starting this title.
+			if fresh, err := s.drives.RefreshAfterEvent(extCtx, scan.Device, curSeq, scan.FSUUID); err != nil {
+				s.failState("Stopped extraction: %v", err)
+				return
+			} else if fresh != nil {
+				curSeq = fresh.DiskSeq
+				dvdScan = nil
+			}
+
+			mkvIndex := job.title.Number
+			if scan.NativeDVD {
+				if dvdScan == nil {
+					s.addLog("Mapping DVD titles with MakeMKV...")
+					info, err := s.mkv.Info(extCtx, scan.Device)
+					if err != nil {
+						s.failState("MakeMKV DVD scan failed: %v", err)
+						return
+					}
+					dvdScan = info.Titles
+				}
+				var aliasIDs []int
+				if len(job.title.Parts) >= 2 && aliases != nil {
+					aliasIDs = aliases[dvd.PartsKey(job.title.Parts)]
+				}
+				mapped, err := makemkv.MapDVDSource(job.title, aliasIDs, dvdScan)
+				if err != nil {
+					failures++
+					s.recordJobFailure(job.rel, err)
+					continue
+				}
+				mkvIndex = mapped.Number
+			}
+
+			if err := os.MkdirAll(s.cfg.StagingDir, 0o755); err != nil {
+				failures++
+				s.recordJobFailure(job.rel, err)
+				continue
+			}
+			staging, err := os.MkdirTemp(s.cfg.StagingDir, ".disc-rip-*")
+			if err != nil {
+				failures++
+				s.recordJobFailure(job.rel, err)
+				continue
+			}
+
+			s.addLog("Extracting MakeMKV title %d -> %s", mkvIndex, job.rel)
+			out, err := s.mkv.ExtractMKV(extCtx, scan.Device, mkvIndex, staging, func(curPct, _ float64, phaseMsg string) {
+				overall := (float64(idx)*100.0 + curPct) / float64(len(jobs))
+				s.mu.Lock()
+				s.state.Progress.TitlePercent = curPct
+				s.state.Progress.TotalPercent = overall
+				if phaseMsg != "" {
+					s.state.Message = fmt.Sprintf("(%d/%d) %s — %.1f%%", idx+1, len(jobs), job.label, curPct)
+				}
+				s.broadcastLocked()
+				s.mu.Unlock()
+			})
+
+			// Check disc swap after rip completes.
+			if fresh, refErr := s.drives.RefreshAfterEvent(extCtx, scan.Device, curSeq, scan.FSUUID); refErr != nil {
+				os.RemoveAll(staging)
+				s.failState("Discarded output: %v", refErr)
+				return
+			} else if fresh != nil {
+				curSeq = fresh.DiskSeq
+			}
+
+			if err != nil {
+				os.RemoveAll(staging)
+				if extCtx.Err() != nil {
+					s.failState("Extraction cancelled.")
+					return
+				}
+				failures++
+				s.recordJobFailure(job.rel, err)
+				continue
+			}
+			if err := makemkv.ValidateExtractionOutput(out); err != nil {
+				os.RemoveAll(staging)
+				failures++
+				s.recordJobFailure(job.rel, err)
+				continue
+			}
+
+			mkvFile, err := findSingleMKV(staging)
+			if err != nil {
+				os.RemoveAll(staging)
+				failures++
+				s.recordJobFailure(job.rel, err)
+				continue
+			}
+			if s.verifier != nil {
+				if err := s.verifier.Verify(extCtx, mkvFile, job.title); err != nil {
+					os.RemoveAll(staging)
+					failures++
+					s.recordJobFailure(job.rel, fmt.Errorf("verification failed: %w", err))
+					continue
+				}
+			}
+			if err := plex.Publish(mkvFile, job.dest); err != nil {
+				os.RemoveAll(staging)
+				failures++
+				s.recordJobFailure(job.rel, err)
+				continue
+			}
+			os.RemoveAll(staging)
+
+			s.addLog("Saved %s", job.dest)
+			s.mu.Lock()
+			s.state.Progress.Completed = append(s.state.Progress.Completed, job.rel)
+			s.state.Progress.TitlePercent = 100
+			s.state.Progress.TotalPercent = float64(idx+1) * 100.0 / float64(len(jobs))
+			// Mark suggestion as existing in UI state.
+			if s.state.Scan != nil {
+				for si := range s.state.Scan.Suggestions {
+					if s.state.Scan.Suggestions[si].Title.Number == job.title.Number {
+						s.state.Scan.Suggestions[si].Exists = true
+						s.state.Scan.Suggestions[si].Selected = false
+					}
+				}
+			}
+			s.broadcastLocked()
+			s.mu.Unlock()
+		}
+
+		if failures > 0 {
+			s.mu.Lock()
+			s.state.Phase = "error"
+			s.state.Progress.Active = false
+			s.state.Message = fmt.Sprintf("Finished with %d failure(s). Completed files are safe.", failures)
+			s.broadcastLocked()
+			s.mu.Unlock()
+			return
+		}
+
+		msg := fmt.Sprintf("Done! Saved %d file(s).", len(s.State().Progress.Completed))
+		if autoEject && scan.Device != "" {
+			if err := s.drives.Eject(context.Background(), scan.Device); err != nil {
+				s.addLog("Warning: auto-eject failed: %v", err)
+			} else {
+				s.addLog("Ejected %s", scan.Device)
+				msg += " Disc ejected."
+			}
+		}
+		s.mu.Lock()
+		s.state.Phase = "done"
+		s.state.Progress.Active = false
+		s.state.Progress.TotalPercent = 100
+		s.state.Message = msg
+		s.broadcastLocked()
+		s.mu.Unlock()
+	}()
+
+	return nil
+}
+
+func (s *Service) recordJobFailure(rel string, err error) {
+	s.addLog("ERROR %s: %v", rel, err)
+	s.mu.Lock()
+	s.state.Progress.Failed = append(s.state.Progress.Failed, fmt.Sprintf("%s: %v", rel, err))
+	s.broadcastLocked()
+	s.mu.Unlock()
+}
+
+func (s *Service) failState(format string, args ...any) {
+	msg := fmt.Sprintf(format, args...)
+	s.addLog("ERROR: %s", msg)
+	s.mu.Lock()
+	s.state.Phase = "error"
+	s.state.Progress.Active = false
+	s.state.Message = msg
+	s.broadcastLocked()
+	s.mu.Unlock()
+}
+
+// Cancel stops an active scan or extraction.
+func (s *Service) Cancel() bool {
+	s.mu.Lock()
+	cancel := s.activeCancel
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+		s.addLog("Cancellation requested.")
+		return true
+	}
+	return false
+}
+
+// Eject ejects the optical drive tray and clears current scan state.
+func (s *Service) Eject(ctx context.Context) error {
+	s.mu.RLock()
+	if s.state.Phase == "extracting" {
+		s.mu.RUnlock()
+		return errors.New("cannot eject while extraction is active; cancel first")
+	}
+	dev := s.state.DrivePath
+	if dev == "" && s.state.Scan != nil {
+		dev = s.state.Scan.Device
+	}
+	s.mu.RUnlock()
+
+	if dev == "" {
+		if props, err := s.drives.Detect(ctx, s.cfg.RequestedDev); err == nil {
+			dev = props.Device
+		}
+	}
+	if dev == "" {
+		return errors.New("no optical drive found to eject")
+	}
+	if err := s.drives.Eject(ctx, dev); err != nil {
+		return err
+	}
+	s.addLog("Ejected %s", dev)
+	s.mu.Lock()
+	s.lastSeenKey = ""
+	s.state.Phase = "idle"
+	s.state.Scan = nil
+	s.state.Progress = model.ProgressState{}
+	s.state.Message = "Disc ejected. Insert the next disc..."
+	s.broadcastLocked()
+	s.mu.Unlock()
+	return nil
+}
+
+func findSingleMKV(dir string) (string, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return "", err
+	}
+	var mkvs []string
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(strings.ToLower(e.Name()), ".mkv") {
+			info, err := e.Info()
+			if err == nil && info.Mode().IsRegular() {
+				mkvs = append(mkvs, filepath.Join(dir, e.Name()))
+			}
+		}
+	}
+	if len(mkvs) != 1 {
+		return "", fmt.Errorf("expected 1 extracted MKV in staging, found %d", len(mkvs))
+	}
+	return mkvs[0], nil
+}
