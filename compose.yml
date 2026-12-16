@@ -18,6 +18,9 @@ services:
       AUTORIPPER_DRIVE: "${AUTORIPPER_DRIVE:-}"
       AUTORIPPER_AUTO_SCAN: "${AUTORIPPER_AUTO_SCAN:-true}"
       AUTORIPPER_AUTO_EJECT: "${AUTORIPPER_AUTO_EJECT:-true}"
+      AUTORIPPER_GOTIFY_URL: "${AUTORIPPER_GOTIFY_URL:-}"
+      AUTORIPPER_GOTIFY_TOKEN: "${AUTORIPPER_GOTIFY_TOKEN:-}"
+      AUTORIPPER_GOTIFY_PRIORITY: "${AUTORIPPER_GOTIFY_PRIORITY:-5}"
       TZ: "${TZ:-America/Chicago}"
     devices:
       # Pass both the optical block device (/dev/sr*) and its matching SCSI generic node (/dev/sg*).

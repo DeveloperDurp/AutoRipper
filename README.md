@@ -16,6 +16,7 @@ Compiled Go web service that automatically detects inserted DVDs and Blu-rays, i
   - Re-match against TheDiscDB with a custom show/movie title or season without re-scanning the optical disc.
   - Edit media type (`Episode` / `Movie`), show/movie name, season, episode/range, and episode title with live Plex path preview before clicking **Extract**.
   - Auto-eject on completion (configurable in UI or CLI).
+- **Optional Gotify push notifications** when a disc rip finishes or fails.
 
 ## Container Deployment (Docker / Podman)
 
@@ -61,6 +62,9 @@ Compiled Go web service that automatically detects inserted DVDs and Blu-rays, i
 | `AUTORIPPER_AUTO_SCAN` | `true` | Automatically scan newly inserted discs |
 | `AUTORIPPER_AUTO_EJECT` | `true` | Automatically eject disc after a successful extraction |
 | `AUTORIPPER_POLL` | `3s` | Optical drive polling interval |
+| `AUTORIPPER_GOTIFY_URL` | *(unset)* | Optional Gotify server base URL (e.g., `https://gotify.example.com`) for rip completion and failure notifications |
+| `AUTORIPPER_GOTIFY_TOKEN` | *(unset)* | Gotify application token sent via `X-Gotify-Key` header (required with `AUTORIPPER_GOTIFY_URL`; prefer env var over `-gotify-token` CLI flag) |
+| `AUTORIPPER_GOTIFY_PRIORITY` | `5` | Gotify notification priority (`>= 0`) |
 
 ## Build & Run Locally
 

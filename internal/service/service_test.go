@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -13,6 +16,7 @@ import (
 	"gitlab.durp.info/durfy/apps/autoripper/internal/catalog"
 	"gitlab.durp.info/durfy/apps/autoripper/internal/makemkv"
 	"gitlab.durp.info/durfy/apps/autoripper/internal/model"
+	"gitlab.durp.info/durfy/apps/autoripper/internal/notify"
 )
 
 type fakeDriveManager struct {
@@ -945,4 +949,595 @@ func TestWaitWorkersRespectsDeadline(t *testing.T) {
 	if err := svc.WaitWorkers(ctx); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected WaitWorkers to return context.DeadlineExceeded, got %v", err)
 	}
+}
+
+type fakeNotifier struct {
+	mu     sync.Mutex
+	events []notify.Event
+	err    error
+	ch     chan notify.Event
+}
+
+func newFakeNotifier(err error) *fakeNotifier {
+	return &fakeNotifier{
+		err: err,
+		ch:  make(chan notify.Event, 4),
+	}
+}
+
+func (f *fakeNotifier) Notify(_ context.Context, ev notify.Event) error {
+	f.mu.Lock()
+	f.events = append(f.events, ev)
+	err := f.err
+	f.mu.Unlock()
+	f.ch <- ev
+	return err
+}
+
+func (f *fakeNotifier) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.events)
+}
+
+type failingMKV struct {
+	info makemkv.InfoResult
+	err  error
+}
+
+func (f *failingMKV) Info(_ context.Context, _ string) (makemkv.InfoResult, error) {
+	return f.info, nil
+}
+func (f *failingMKV) ExtractMKV(_ context.Context, _ string, _ int, _ string, _ makemkv.ProgressFunc) (string, error) {
+	return "", f.err
+}
+
+type swapFailDriveManager struct {
+	fakeDriveManager
+	refreshErr error
+}
+
+func (d *swapFailDriveManager) RefreshAfterEvent(_ context.Context, _, _, _ string) (*model.DriveProps, error) {
+	return nil, d.refreshErr
+}
+
+func TestExtractNotifiesOnSuccess(t *testing.T) {
+	dm := &fakeDriveManager{
+		props: model.DriveProps{Device: "/dev/sr0", DiskSeq: "1", FSUUID: "u-n1", FSLabel: "DUNE_2021", IsBluRay: true, HasMedia: true},
+	}
+	mk := &fakeMKV{
+		info: makemkv.InfoResult{
+			Label:  "Dune (2021)",
+			Medium: "Blu-ray disc",
+			Titles: []model.Title{{Number: 0, Seconds: 9300}},
+		},
+	}
+	notif := newFakeNotifier(nil)
+	svc := New(Config{OutputDir: t.TempDir(), AutoEject: true, Notifier: notif}, dm, mk, &fakeCatalog{}, fakeVerifier{})
+	defer svc.Shutdown()
+
+	if err := svc.Scan(context.Background(), ""); err != nil {
+		t.Fatalf("Scan failed: %v", err)
+	}
+	if err := svc.Extract(context.Background(), model.ExtractRequest{
+		ScanID: svc.State().Scan.ScanID,
+		Items:  []model.ExtractItem{{TitleNumber: 0, Kind: "MainMovie", Media: "Dune (2021)"}},
+	}); err != nil {
+		t.Fatalf("Extract failed: %v", err)
+	}
+
+	select {
+	case ev := <-notif.ch:
+		if !ev.Success {
+			t.Fatalf("expected Success=true, got %+v", ev)
+		}
+		if ev.DiscLabel != "Dune (2021)" {
+			t.Fatalf("DiscLabel = %q, want Dune (2021)", ev.DiscLabel)
+		}
+		if !ev.Ejected {
+			t.Fatalf("expected Ejected=true, got %+v", ev)
+		}
+		if len(ev.Completed) != 1 {
+			t.Fatalf("expected 1 completed file, got %+v", ev.Completed)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for success notification")
+	}
+	if err := svc.WaitWorkers(context.Background()); err != nil {
+		t.Fatalf("WaitWorkers: %v", err)
+	}
+	if st := svc.State(); st.Phase != "done" {
+		t.Fatalf("expected phase done, got %q", st.Phase)
+	}
+}
+
+func TestExtractNotifiesOnJobFailure(t *testing.T) {
+	dm := &fakeDriveManager{
+		props: model.DriveProps{Device: "/dev/sr0", DiskSeq: "1", FSUUID: "u-n2", FSLabel: "BROKEN_DISC", IsBluRay: true, HasMedia: true},
+	}
+	mk := &failingMKV{
+		info: makemkv.InfoResult{
+			Label:  "Broken Disc",
+			Medium: "Blu-ray disc",
+			Titles: []model.Title{{Number: 0, Seconds: 3000}},
+		},
+		err: errors.New("read error on sector 42"),
+	}
+	notif := newFakeNotifier(nil)
+	svc := New(Config{OutputDir: t.TempDir(), AutoEject: true, Notifier: notif}, dm, mk, &fakeCatalog{}, fakeVerifier{})
+	defer svc.Shutdown()
+
+	if err := svc.Scan(context.Background(), ""); err != nil {
+		t.Fatalf("Scan failed: %v", err)
+	}
+	if err := svc.Extract(context.Background(), model.ExtractRequest{
+		ScanID: svc.State().Scan.ScanID,
+		Items:  []model.ExtractItem{{TitleNumber: 0, Kind: "MainMovie", Media: "Broken Movie"}},
+	}); err != nil {
+		t.Fatalf("Extract failed: %v", err)
+	}
+
+	select {
+	case ev := <-notif.ch:
+		if ev.Success {
+			t.Fatalf("expected Success=false, got %+v", ev)
+		}
+		if ev.DiscLabel != "Broken Disc" {
+			t.Fatalf("DiscLabel = %q, want Broken Disc", ev.DiscLabel)
+		}
+		if len(ev.Failed) != 1 {
+			t.Fatalf("expected 1 failure entry, got %+v", ev.Failed)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for failure notification")
+	}
+}
+
+func TestExtractNotifiesOnFatalDriveSwapError(t *testing.T) {
+	dm := &swapFailDriveManager{
+		fakeDriveManager: fakeDriveManager{
+			props: model.DriveProps{Device: "/dev/sr0", DiskSeq: "1", FSUUID: "u-n3", FSLabel: "SWAP_DISC", IsBluRay: true, HasMedia: true},
+		},
+	}
+	mk := &fakeMKV{
+		info: makemkv.InfoResult{
+			Label:  "Swap Disc",
+			Medium: "Blu-ray disc",
+			Titles: []model.Title{{Number: 0, Seconds: 3000}},
+		},
+	}
+	notif := newFakeNotifier(nil)
+	svc := New(Config{OutputDir: t.TempDir(), AutoEject: false, Notifier: notif}, dm, mk, &fakeCatalog{}, fakeVerifier{})
+	defer svc.Shutdown()
+
+	if err := svc.Scan(context.Background(), ""); err != nil {
+		t.Fatalf("Scan failed: %v", err)
+	}
+	// Inject refresh error only after Scan succeeds.
+	dm.refreshErr = errors.New("disc changed during operation")
+	if err := svc.Extract(context.Background(), model.ExtractRequest{
+		ScanID: svc.State().Scan.ScanID,
+		Items:  []model.ExtractItem{{TitleNumber: 0, Kind: "MainMovie", Media: "Swap Movie"}},
+	}); err != nil {
+		t.Fatalf("Extract failed: %v", err)
+	}
+
+	select {
+	case ev := <-notif.ch:
+		if ev.Success {
+			t.Fatalf("expected Success=false on fatal drive swap, got %+v", ev)
+		}
+		if ev.Message == "" {
+			t.Fatalf("expected non-empty failure message, got %+v", ev)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for fatal error notification")
+	}
+}
+
+func TestExtractNotificationErrorIsNonFatal(t *testing.T) {
+	outDir := t.TempDir()
+	dm := &fakeDriveManager{
+		props: model.DriveProps{Device: "/dev/sr0", DiskSeq: "1", FSUUID: "u-n4", FSLabel: "OK_DISC", IsBluRay: true, HasMedia: true},
+	}
+	mk := &fakeMKV{
+		info: makemkv.InfoResult{
+			Label:  "OK Disc",
+			Medium: "Blu-ray disc",
+			Titles: []model.Title{{Number: 0, Seconds: 3000}},
+		},
+	}
+	notif := newFakeNotifier(errors.New("Gotify returned HTTP 500"))
+	svc := New(Config{OutputDir: outDir, AutoEject: false, Notifier: notif}, dm, mk, &fakeCatalog{}, fakeVerifier{})
+	defer svc.Shutdown()
+
+	if err := svc.Scan(context.Background(), ""); err != nil {
+		t.Fatalf("Scan failed: %v", err)
+	}
+	if err := svc.Extract(context.Background(), model.ExtractRequest{
+		ScanID: svc.State().Scan.ScanID,
+		Items:  []model.ExtractItem{{TitleNumber: 0, Kind: "MainMovie", Media: "OK Movie"}},
+	}); err != nil {
+		t.Fatalf("Extract failed: %v", err)
+	}
+
+	select {
+	case <-notif.ch:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for notifier call")
+	}
+	if err := svc.WaitWorkers(context.Background()); err != nil {
+		t.Fatalf("WaitWorkers: %v", err)
+	}
+
+	st := svc.State()
+	if st.Phase != "done" {
+		t.Fatalf("notifier error must not change phase from done, got %q (%s)", st.Phase, st.Message)
+	}
+	if len(st.Progress.Completed) != 1 {
+		t.Fatalf("expected 1 completed file, got %+v", st.Progress.Completed)
+	}
+	foundWarn := false
+	for _, line := range st.Logs {
+		if strings.Contains(line, "Gotify notification failed") {
+			foundWarn = true
+			break
+		}
+	}
+	if !foundWarn {
+		t.Fatalf("expected Gotify failure warning in logs, got %v", st.Logs)
+	}
+}
+
+func TestExtractCancelDoesNotNotify(t *testing.T) {
+	dm := &fakeDriveManager{
+		props: model.DriveProps{Device: "/dev/sr0", DiskSeq: "1", FSUUID: "u-n5", FSLabel: "CANCEL_DISC", IsBluRay: true, HasMedia: true},
+	}
+	bmk := &cleanupTrackingMKV{
+		started: make(chan struct{}),
+	}
+	notif := newFakeNotifier(nil)
+	svc := New(Config{OutputDir: t.TempDir(), Notifier: notif}, dm, bmk, &fakeCatalog{}, fakeVerifier{})
+	defer svc.Shutdown()
+
+	if err := svc.Scan(context.Background(), ""); err != nil {
+		t.Fatalf("Scan failed: %v", err)
+	}
+	if err := svc.Extract(context.Background(), model.ExtractRequest{
+		ScanID: svc.State().Scan.ScanID,
+		Items:  []model.ExtractItem{{TitleNumber: 0, Kind: "MainMovie", Media: "Cancel Movie"}},
+	}); err != nil {
+		t.Fatalf("Extract failed: %v", err)
+	}
+	<-bmk.started
+	if !svc.Cancel() {
+		t.Fatal("expected Cancel to return true")
+	}
+	if err := svc.WaitWorkers(context.Background()); err != nil {
+		t.Fatalf("WaitWorkers: %v", err)
+	}
+	if notif.count() != 0 {
+		t.Fatalf("expected 0 notifications on user cancellation, got %d", notif.count())
+	}
+}
+
+type blockingEjectDriveManager struct {
+	fakeDriveManager
+	ejectStarted chan struct{}
+	ejectRelease chan struct{}
+}
+
+func (b *blockingEjectDriveManager) Eject(_ context.Context, _ string) error {
+	close(b.ejectStarted)
+	<-b.ejectRelease
+	b.ejected = true
+	return nil
+}
+
+func TestExtractCancelDuringSuccessfulEjectDoesNotNotify(t *testing.T) {
+	dm := &blockingEjectDriveManager{
+		fakeDriveManager: fakeDriveManager{
+			props: model.DriveProps{Device: "/dev/sr0", DiskSeq: "1", FSUUID: "u-n6", FSLabel: "EJECT_CANCEL", IsBluRay: true, HasMedia: true},
+		},
+		ejectStarted: make(chan struct{}),
+		ejectRelease: make(chan struct{}),
+	}
+	mk := &fakeMKV{
+		info: makemkv.InfoResult{
+			Label:  "Eject Cancel",
+			Medium: "Blu-ray disc",
+			Titles: []model.Title{{Number: 0, Seconds: 3000}},
+		},
+	}
+	notif := newFakeNotifier(nil)
+	svc := New(Config{OutputDir: t.TempDir(), AutoEject: true, Notifier: notif}, dm, mk, &fakeCatalog{}, fakeVerifier{})
+	defer svc.Shutdown()
+
+	if err := svc.Scan(context.Background(), ""); err != nil {
+		t.Fatalf("Scan failed: %v", err)
+	}
+	if err := svc.Extract(context.Background(), model.ExtractRequest{
+		ScanID: svc.State().Scan.ScanID,
+		Items:  []model.ExtractItem{{TitleNumber: 0, Kind: "MainMovie", Media: "Eject Cancel Movie"}},
+	}); err != nil {
+		t.Fatalf("Extract failed: %v", err)
+	}
+
+	<-dm.ejectStarted
+	if !svc.Cancel() {
+		t.Fatal("expected Cancel to return true while Eject is in progress")
+	}
+	close(dm.ejectRelease)
+
+	if err := svc.WaitWorkers(context.Background()); err != nil {
+		t.Fatalf("WaitWorkers: %v", err)
+	}
+	if notif.count() != 0 {
+		t.Fatalf("expected 0 notifications when Cancel succeeded during Eject, got %d", notif.count())
+	}
+	if st := svc.State(); st.Phase != "error" || !strings.Contains(st.Message, "cancelled") {
+		t.Fatalf("expected cancelled error state, got phase=%q msg=%q", st.Phase, st.Message)
+	}
+}
+
+func TestEndToEndGotifyIntegration(t *testing.T) {
+	const testToken = "A-integration-test-token"
+	type receivedMsg struct {
+		Method   string
+		Path     string
+		Query    string
+		Key      string
+		Title    string
+		Message  string
+		Priority int
+	}
+
+	var (
+		mu         sync.Mutex
+		statusCode = http.StatusOK
+		received   []receivedMsg
+		gotCh      = make(chan receivedMsg, 8)
+	)
+	gotifySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Title    string `json:"title"`
+			Message  string `json:"message"`
+			Priority int    `json:"priority"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		msg := receivedMsg{
+			Method:   r.Method,
+			Path:     r.URL.Path,
+			Query:    r.URL.RawQuery,
+			Key:      r.Header.Get("X-Gotify-Key"),
+			Title:    body.Title,
+			Message:  body.Message,
+			Priority: body.Priority,
+		}
+		mu.Lock()
+		code := statusCode
+		received = append(received, msg)
+		mu.Unlock()
+		gotCh <- msg
+		w.WriteHeader(code)
+		if code >= 400 {
+			_, _ = w.Write([]byte("server error with " + testToken))
+		} else {
+			_, _ = w.Write([]byte(`{"id":1}`))
+		}
+	}))
+	defer gotifySrv.Close()
+
+	gc, err := notify.NewGotifyFromConfig(gotifySrv.URL, testToken, 6)
+	if err != nil {
+		t.Fatalf("NewGotifyFromConfig: %v", err)
+	}
+
+	t.Run("success reaches Gotify and updates SSE stream", func(t *testing.T) {
+		dm := &fakeDriveManager{
+			props: model.DriveProps{Device: "/dev/sr0", DiskSeq: "1", FSUUID: "e2e-1", FSLabel: "MATRIX_1999", IsBluRay: true, HasMedia: true},
+		}
+		mk := &fakeMKV{
+			info: makemkv.InfoResult{
+				Label:  "The Matrix",
+				Medium: "Blu-ray disc",
+				Titles: []model.Title{{Number: 0, Seconds: 8160}},
+			},
+		}
+		svc := New(Config{OutputDir: t.TempDir(), AutoEject: true, Notifier: gc}, dm, mk, &fakeCatalog{}, fakeVerifier{})
+		defer svc.Shutdown()
+
+		sub, unsub := svc.Subscribe()
+		defer unsub()
+
+		if err := svc.Scan(context.Background(), ""); err != nil {
+			t.Fatalf("Scan: %v", err)
+		}
+		if err := svc.Extract(context.Background(), model.ExtractRequest{
+			ScanID: svc.State().Scan.ScanID,
+			Items:  []model.ExtractItem{{TitleNumber: 0, Kind: "MainMovie", Media: "The Matrix (1999)"}},
+		}); err != nil {
+			t.Fatalf("Extract: %v", err)
+		}
+
+		var msg receivedMsg
+		select {
+		case msg = <-gotCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for Gotify HTTP POST")
+		}
+		if err := svc.WaitWorkers(context.Background()); err != nil {
+			t.Fatalf("WaitWorkers: %v", err)
+		}
+
+		if msg.Method != http.MethodPost || msg.Path != "/message" || msg.Query != "" || msg.Key != testToken || msg.Priority != 6 {
+			t.Fatalf("unexpected Gotify request: %+v", msg)
+		}
+		if !strings.Contains(msg.Title, "The Matrix") || !strings.Contains(msg.Message, "Disc ejected.") {
+			t.Fatalf("unexpected Gotify payload: %+v", msg)
+		}
+
+		// Confirm subscriber receives final done state and Sent Gotify notification log without token.
+		sawDone := false
+		sawSentLog := false
+		deadline := time.After(2 * time.Second)
+	drainLoop:
+		for !sawDone || !sawSentLog {
+			select {
+			case st := <-sub:
+				if st.Phase == "done" {
+					sawDone = true
+				}
+				for _, line := range st.Logs {
+					if strings.Contains(line, testToken) {
+						t.Fatalf("SSE log leaked token: %s", line)
+					}
+					if strings.Contains(line, "Sent Gotify notification.") {
+						sawSentLog = true
+					}
+				}
+			case <-deadline:
+				break drainLoop
+			}
+		}
+		if !sawDone || !sawSentLog {
+			t.Fatalf("expected SSE done=%v and sentLog=%v", sawDone, sawSentLog)
+		}
+	})
+
+	t.Run("failure sends failure notification", func(t *testing.T) {
+		dm := &fakeDriveManager{
+			props: model.DriveProps{Device: "/dev/sr0", DiskSeq: "1", FSUUID: "e2e-2", FSLabel: "BAD_DISC", IsBluRay: true, HasMedia: true},
+		}
+		mk := &failingMKV{
+			info: makemkv.InfoResult{
+				Label:  "Bad Disc",
+				Medium: "Blu-ray disc",
+				Titles: []model.Title{{Number: 0, Seconds: 3000}},
+			},
+			err: errors.New("optical read error"),
+		}
+		svc := New(Config{OutputDir: t.TempDir(), AutoEject: false, Notifier: gc}, dm, mk, &fakeCatalog{}, fakeVerifier{})
+		defer svc.Shutdown()
+
+		if err := svc.Scan(context.Background(), ""); err != nil {
+			t.Fatalf("Scan: %v", err)
+		}
+		if err := svc.Extract(context.Background(), model.ExtractRequest{
+			ScanID: svc.State().Scan.ScanID,
+			Items:  []model.ExtractItem{{TitleNumber: 0, Kind: "MainMovie", Media: "Bad Movie"}},
+		}); err != nil {
+			t.Fatalf("Extract: %v", err)
+		}
+
+		select {
+		case msg := <-gotCh:
+			if !strings.Contains(msg.Title, "Bad Disc failed") || !strings.Contains(msg.Message, "failed 1") {
+				t.Fatalf("unexpected failure notification: %+v", msg)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for failure notification")
+		}
+		if err := svc.WaitWorkers(context.Background()); err != nil {
+			t.Fatalf("WaitWorkers: %v", err)
+		}
+	})
+
+	t.Run("delivery HTTP 500 preserves done phase and logs warning without leaking token", func(t *testing.T) {
+		mu.Lock()
+		statusCode = http.StatusInternalServerError
+		mu.Unlock()
+		defer func() {
+			mu.Lock()
+			statusCode = http.StatusOK
+			mu.Unlock()
+		}()
+
+		dm := &fakeDriveManager{
+			props: model.DriveProps{Device: "/dev/sr0", DiskSeq: "1", FSUUID: "e2e-3", FSLabel: "OK_DISC_500", IsBluRay: true, HasMedia: true},
+		}
+		mk := &fakeMKV{
+			info: makemkv.InfoResult{
+				Label:  "OK Disc 500",
+				Medium: "Blu-ray disc",
+				Titles: []model.Title{{Number: 0, Seconds: 3000}},
+			},
+		}
+		svc := New(Config{OutputDir: t.TempDir(), AutoEject: false, Notifier: gc}, dm, mk, &fakeCatalog{}, fakeVerifier{})
+		defer svc.Shutdown()
+
+		if err := svc.Scan(context.Background(), ""); err != nil {
+			t.Fatalf("Scan: %v", err)
+		}
+		if err := svc.Extract(context.Background(), model.ExtractRequest{
+			ScanID: svc.State().Scan.ScanID,
+			Items:  []model.ExtractItem{{TitleNumber: 0, Kind: "MainMovie", Media: "OK Movie 500"}},
+		}); err != nil {
+			t.Fatalf("Extract: %v", err)
+		}
+
+		select {
+		case msg := <-gotCh:
+			if !strings.Contains(msg.Message, "Disc not ejected.") {
+				t.Fatalf("expected negative eject status, got: %+v", msg)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for HTTP 500 notification attempt")
+		}
+		if err := svc.WaitWorkers(context.Background()); err != nil {
+			t.Fatalf("WaitWorkers: %v", err)
+		}
+		st := svc.State()
+		if st.Phase != "done" {
+			t.Fatalf("expected done phase after Gotify 500, got %q", st.Phase)
+		}
+		sawWarn := false
+		for _, line := range st.Logs {
+			if strings.Contains(line, testToken) {
+				t.Fatalf("logs leaked token: %s", line)
+			}
+			if strings.Contains(line, "Gotify notification failed: Gotify returned HTTP 500") {
+				sawWarn = true
+			}
+		}
+		if !sawWarn {
+			t.Fatalf("expected HTTP 500 warning in logs, got %v", st.Logs)
+		}
+	})
+
+	t.Run("cancellation sends zero Gotify requests", func(t *testing.T) {
+		mu.Lock()
+		before := len(received)
+		mu.Unlock()
+
+		dm := &fakeDriveManager{
+			props: model.DriveProps{Device: "/dev/sr0", DiskSeq: "1", FSUUID: "e2e-4", FSLabel: "CANCEL_E2E", IsBluRay: true, HasMedia: true},
+		}
+		bmk := &cleanupTrackingMKV{started: make(chan struct{})}
+		svc := New(Config{OutputDir: t.TempDir(), AutoEject: false, Notifier: gc}, dm, bmk, &fakeCatalog{}, fakeVerifier{})
+		defer svc.Shutdown()
+
+		if err := svc.Scan(context.Background(), ""); err != nil {
+			t.Fatalf("Scan: %v", err)
+		}
+		if err := svc.Extract(context.Background(), model.ExtractRequest{
+			ScanID: svc.State().Scan.ScanID,
+			Items:  []model.ExtractItem{{TitleNumber: 0, Kind: "MainMovie", Media: "Cancel Movie"}},
+		}); err != nil {
+			t.Fatalf("Extract: %v", err)
+		}
+		<-bmk.started
+		if !svc.Cancel() {
+			t.Fatal("expected Cancel true")
+		}
+		if err := svc.WaitWorkers(context.Background()); err != nil {
+			t.Fatalf("WaitWorkers: %v", err)
+		}
+		mu.Lock()
+		after := len(received)
+		mu.Unlock()
+		if after != before {
+			t.Fatalf("expected 0 new Gotify requests on cancel, got %d", after-before)
+		}
+	})
 }

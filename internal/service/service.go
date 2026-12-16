@@ -16,8 +16,11 @@ import (
 	"gitlab.durp.info/durfy/apps/autoripper/internal/dvd"
 	"gitlab.durp.info/durfy/apps/autoripper/internal/makemkv"
 	"gitlab.durp.info/durfy/apps/autoripper/internal/model"
+	"gitlab.durp.info/durfy/apps/autoripper/internal/notify"
 	"gitlab.durp.info/durfy/apps/autoripper/internal/plex"
 )
+
+const notifyTimeout = 10 * time.Second
 
 // Config configures the Autoripper service.
 type Config struct {
@@ -27,6 +30,7 @@ type Config struct {
 	AutoScan     bool
 	AutoEject    bool
 	PollInterval time.Duration
+	Notifier     notify.Notifier
 }
 
 // DVDReader abstracts reading DVD IFO titles from a device for testability.
@@ -39,21 +43,23 @@ type Service struct {
 	mkv      makemkv.Runner
 	catalog  catalog.Client
 	verifier plex.Verifier
+	notifier notify.Notifier
 	readDVD  DVDReader
 
-	mu           sync.RWMutex
-	baseCtx      context.Context
-	baseCancel   context.CancelFunc
-	shuttingDown bool
-	workers      sync.WaitGroup
-	instanceID   string
-	state        model.AppState
-	lastSeenKey  string // device + "|" + fsuuid + "|" + fslabel (with diskseq fallback when fsuuid is empty)
-	scanSeq      uint64
-	activeOpID   uint64
-	activeCancel context.CancelFunc
-	subscribers  map[chan model.AppState]struct{}
-	dvdAliases   map[string][]int
+	mu            sync.RWMutex
+	baseCtx       context.Context
+	baseCancel    context.CancelFunc
+	shuttingDown  bool
+	workers       sync.WaitGroup
+	instanceID    string
+	state         model.AppState
+	lastSeenKey   string // device + "|" + fsuuid + "|" + fslabel (with diskseq fallback when fsuuid is empty)
+	scanSeq       uint64
+	activeOpID    uint64
+	cancelledOpID uint64
+	activeCancel  context.CancelFunc
+	subscribers   map[chan model.AppState]struct{}
+	dvdAliases    map[string][]int
 }
 
 func (s *Service) nextScanIDLocked() string {
@@ -80,6 +86,7 @@ func New(cfg Config, dm drive.Manager, mk makemkv.Runner, cat catalog.Client, ve
 		mkv:         mk,
 		catalog:     cat,
 		verifier:    ver,
+		notifier:    cfg.Notifier,
 		readDVD:     dvd.ReadTitlesFromDevice,
 		baseCtx:     baseCtx,
 		baseCancel:  baseCancel,
@@ -841,7 +848,7 @@ func (s *Service) Extract(ctx context.Context, req model.ExtractRequest) error {
 
 			// Verify disc hasn't been swapped before starting this title.
 			if fresh, err := s.drives.RefreshAfterEvent(extCtx, scan.Device, curSeq, scan.FSUUID); err != nil {
-				s.failState(opID, "Stopped extraction: %v", err)
+				s.failExtractionAndNotify(opID, extCtx, scan, "Stopped extraction: %v", err)
 				return
 			} else if fresh != nil {
 				curSeq = fresh.DiskSeq
@@ -854,7 +861,7 @@ func (s *Service) Extract(ctx context.Context, req model.ExtractRequest) error {
 					s.addLog("Mapping DVD titles with MakeMKV...")
 					info, err := s.mkv.Info(extCtx, scan.Device)
 					if err != nil {
-						s.failState(opID, "MakeMKV DVD scan failed: %v", err)
+						s.failExtractionAndNotify(opID, extCtx, scan, "MakeMKV DVD scan failed: %v", err)
 						return
 					}
 					dvdScan = info.Titles
@@ -900,7 +907,7 @@ func (s *Service) Extract(ctx context.Context, req model.ExtractRequest) error {
 			// Check disc swap after rip completes.
 			if fresh, refErr := s.drives.RefreshAfterEvent(extCtx, scan.Device, curSeq, scan.FSUUID); refErr != nil {
 				os.RemoveAll(staging)
-				s.failState(opID, "Discarded output: %v", refErr)
+				s.failExtractionAndNotify(opID, extCtx, scan, "Discarded output: %v", refErr)
 				return
 			} else if fresh != nil {
 				curSeq = fresh.DiskSeq
@@ -992,15 +999,27 @@ func (s *Service) Extract(ctx context.Context, req model.ExtractRequest) error {
 		}
 
 		if failures > 0 {
+			msg := fmt.Sprintf("Finished with %d failure(s). Completed files are safe.", failures)
 			s.mu.Lock()
 			if s.activeOpID == opID {
 				s.activeCancel = nil
 			}
+			if s.cancelledOpID == opID || extCtx.Err() != nil {
+				s.state.Phase = "error"
+				s.state.Progress.Active = false
+				s.state.Message = "Extraction cancelled."
+				s.broadcastLocked()
+				s.mu.Unlock()
+				s.addLog("ERROR: Extraction cancelled.")
+				return
+			}
 			s.state.Phase = "error"
 			s.state.Progress.Active = false
-			s.state.Message = fmt.Sprintf("Finished with %d failure(s). Completed files are safe.", failures)
+			s.state.Message = msg
+			ev := s.buildNotifyEventLocked(scan, false, false, msg)
 			s.broadcastLocked()
 			s.mu.Unlock()
+			s.notifyExtractionOutcome(ev)
 			return
 		}
 
@@ -1028,15 +1047,89 @@ func (s *Service) Extract(ctx context.Context, req model.ExtractRequest) error {
 			s.scanSeq++
 			s.state.Scan = nil
 		}
+		if s.cancelledOpID == opID || extCtx.Err() != nil {
+			s.state.Phase = "error"
+			s.state.Progress.Active = false
+			s.state.Message = "Extraction cancelled."
+			s.broadcastLocked()
+			s.mu.Unlock()
+			s.addLog("ERROR: Extraction cancelled.")
+			return
+		}
 		s.state.Phase = "done"
 		s.state.Progress.Active = false
 		s.state.Progress.TotalPercent = 100
 		s.state.Message = msg
+		ev := s.buildNotifyEventLocked(scan, true, ejected, msg)
 		s.broadcastLocked()
 		s.mu.Unlock()
+		s.notifyExtractionOutcome(ev)
 	}()
 
 	return nil
+}
+
+func discDisplayLabel(scan *model.DiscScan) string {
+	if scan == nil {
+		return ""
+	}
+	if s := strings.TrimSpace(scan.Label); s != "" {
+		return s
+	}
+	if s := strings.TrimSpace(scan.QueryTitle); s != "" {
+		return s
+	}
+	return strings.TrimSpace(scan.Device)
+}
+
+func (s *Service) buildNotifyEventLocked(scan *model.DiscScan, success, ejected bool, msg string) notify.Event {
+	return notify.Event{
+		Success:   success,
+		DiscLabel: discDisplayLabel(scan),
+		Completed: append([]string(nil), s.state.Progress.Completed...),
+		Skipped:   append([]string(nil), s.state.Progress.Skipped...),
+		Failed:    append([]string(nil), s.state.Progress.Failed...),
+		Ejected:   ejected,
+		Message:   msg,
+	}
+}
+
+func (s *Service) failExtractionAndNotify(opID uint64, extCtx context.Context, scan *model.DiscScan, format string, args ...any) {
+	msg := fmt.Sprintf(format, args...)
+	s.mu.Lock()
+	if s.activeOpID == opID {
+		s.activeCancel = nil
+	}
+	if s.cancelledOpID == opID || extCtx.Err() != nil {
+		s.state.Phase = "error"
+		s.state.Progress.Active = false
+		s.state.Message = "Extraction cancelled."
+		s.broadcastLocked()
+		s.mu.Unlock()
+		s.addLog("ERROR: Extraction cancelled.")
+		return
+	}
+	s.state.Phase = "error"
+	s.state.Progress.Active = false
+	s.state.Message = msg
+	ev := s.buildNotifyEventLocked(scan, false, false, msg)
+	s.broadcastLocked()
+	s.mu.Unlock()
+	s.addLog("ERROR: %s", msg)
+	s.notifyExtractionOutcome(ev)
+}
+
+func (s *Service) notifyExtractionOutcome(ev notify.Event) {
+	if s.notifier == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(s.baseCtx, notifyTimeout)
+	defer cancel()
+	if err := s.notifier.Notify(ctx, ev); err != nil {
+		s.addLog("Warning: Gotify notification failed: %v", err)
+		return
+	}
+	s.addLog("Sent Gotify notification.")
 }
 
 func (s *Service) recordJobFailure(rel string, err error) {
@@ -1065,6 +1158,9 @@ func (s *Service) failState(opID uint64, format string, args ...any) {
 func (s *Service) Cancel() bool {
 	s.mu.Lock()
 	cancel := s.activeCancel
+	if cancel != nil {
+		s.cancelledOpID = s.activeOpID
+	}
 	s.mu.Unlock()
 	if cancel != nil {
 		cancel()
