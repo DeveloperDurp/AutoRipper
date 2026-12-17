@@ -187,7 +187,10 @@ func main() {
 	dm := drive.NewLinuxManager()
 	mk := makemkv.NewExecRunner()
 	mk.ConfigDir = mkvCfgDir
-	cat := catalog.NewTheDiscDBClient(cfg.cacheDir)
+	cat := catalog.NewCompositeClient(
+		catalog.NewTheDiscDBClient(cfg.cacheDir),
+		catalog.NewTVMazeClient(cfg.cacheDir),
+	)
 	ver := plex.FFProbeVerifier{}
 	notifier := configureGotify(cfg, log.Printf)
 

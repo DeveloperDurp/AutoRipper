@@ -80,11 +80,12 @@ func TestWebUIAndAPI(t *testing.T) {
 		t.Fatalf("unexpected GET /healthz: code=%d body=%s", rec.Code, rec.Body.String())
 	}
 
-	// 1. HTML index page serves embedded UI.
+	// 1. HTML index page serves embedded UI with chapter display and episode sequence picker.
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/", nil))
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "AutoRipper") {
-		t.Fatalf("unexpected GET /: code=%d", rec.Code)
+	htmlBody := rec.Body.String()
+	if rec.Code != http.StatusOK || !strings.Contains(htmlBody, "AutoRipper") || !strings.Contains(htmlBody, `id="seqBar"`) || !strings.Contains(htmlBody, " ch`") {
+		t.Fatalf("unexpected GET /: code=%d missing expected UI controls", rec.Code)
 	}
 
 	// 2. GET /api/state returns Interstellar suggestion.

@@ -1541,3 +1541,335 @@ func TestEndToEndGotifyIntegration(t *testing.T) {
 		}
 	})
 }
+
+type fakeEpisodeFallbackCatalog struct {
+	primaryNodes  []catalog.MediaNode
+	fallbackNodes []catalog.MediaNode
+	fallbackCalls int
+}
+
+func (f *fakeEpisodeFallbackCatalog) Lookup(_ context.Context, _ string, _ bool) ([]catalog.MediaNode, string, error) {
+	if len(f.primaryNodes) == 0 {
+		return nil, "none", nil
+	}
+	return f.primaryNodes, "live", nil
+}
+
+func (f *fakeEpisodeFallbackCatalog) LookupEpisodes(_ context.Context, _ string, _ int) ([]catalog.MediaNode, string, error) {
+	f.fallbackCalls++
+	if len(f.fallbackNodes) == 0 {
+		return nil, "none", nil
+	}
+	return f.fallbackNodes, "tvmaze", nil
+}
+
+func TestServiceTVMazeFallbackAndMovieExclusion(t *testing.T) {
+	t.Run("TV DVD falls back to TVMaze when TheDiscDB has no entries", func(t *testing.T) {
+		cat := &fakeEpisodeFallbackCatalog{
+			fallbackNodes: []catalog.MediaNode{{
+				Title: "Obscure Sitcom",
+				Year:  2018,
+				Releases: []catalog.ReleaseNode{{
+					Title: "TVMaze Episode Guide",
+					Discs: []catalog.DiscNode{{
+						Name: "Episode List",
+						Titles: []catalog.EntryNode{
+							{Item: &catalog.ItemNode{Type: "Episode", Title: "Pilot", Season: "1", Episode: "1"}},
+							{Item: &catalog.ItemNode{Type: "Episode", Title: "Second Act", Season: "1", Episode: "2"}},
+							{Item: &catalog.ItemNode{Type: "Episode", Title: "Third Charm", Season: "1", Episode: "3"}},
+						},
+					}},
+				}},
+			}},
+		}
+		dm := &fakeDriveManager{
+			props: model.DriveProps{
+				Device:    "/dev/sr0",
+				DiskSeq:   "10",
+				FSUUID:    "tv-fallback-1",
+				FSLabel:   "OBSCURE_SITCOM",
+				VolumeSet: "S1_D1_R1",
+				IsDVD:     true,
+				HasMedia:  true,
+			},
+		}
+		svc := New(Config{OutputDir: t.TempDir()}, dm, &fakeMKV{}, cat, fakeVerifier{})
+		defer svc.Shutdown()
+		svc.SetDVDReader(func(_ string) ([]model.Title, error) {
+			return []model.Title{
+				{Number: 1, Seconds: 1300, Chapters: 5, Source: "01", Parts: []uint64{1000000, 2000000}, CellSig: "vts01:1-2"},
+				{Number: 2, Seconds: 1300, Chapters: 5, Source: "02", Parts: []uint64{3000000, 4000000}, CellSig: "vts01:3-4"},
+				{Number: 3, Seconds: 2600, Chapters: 4, Source: "03", Parts: []uint64{1000000, 2000000, 3000000, 4000000}, CellSig: "vts01:1-4"},
+			}, nil
+		})
+
+		if err := svc.Scan(context.Background(), ""); err != nil {
+			t.Fatalf("Scan failed: %v", err)
+		}
+		st := svc.State()
+		if st.Scan == nil || st.Scan.CatalogSource != "tvmaze" || st.Scan.CatalogMedia != "Obscure Sitcom" {
+			t.Fatalf("expected tvmaze fallback state, got %+v", st.Scan)
+		}
+		if len(st.Scan.SeasonEpisodes) != 3 {
+			t.Fatalf("expected 3 SeasonEpisodes from TVMaze, got %+v", st.Scan.SeasonEpisodes)
+		}
+		if st.Scan.Suggestions[0].Episode != "1" || st.Scan.Suggestions[0].EpisodeTitle != "Pilot" || st.Scan.Suggestions[0].Selected {
+			t.Fatalf("expected T01 possible unselected Pilot, got %+v", st.Scan.Suggestions[0])
+		}
+		// Verify cloneScan deep-copies SeasonEpisodes.
+		st.Scan.SeasonEpisodes[0].Title = "mutated"
+		if svc.State().Scan.SeasonEpisodes[0].Title != "Pilot" {
+			t.Fatal("mutating cloned SeasonEpisodes leaked into Service state")
+		}
+	})
+
+	t.Run("Single-title movie does not invoke TVMaze fallback", func(t *testing.T) {
+		cat := &fakeEpisodeFallbackCatalog{}
+		dm := &fakeDriveManager{
+			props: model.DriveProps{
+				Device:   "/dev/sr0",
+				DiskSeq:  "11",
+				FSUUID:   "movie-1",
+				FSLabel:  "INDIE_MOVIE",
+				IsBluRay: true,
+				HasMedia: true,
+			},
+		}
+		mk := &fakeMKV{
+			info: makemkv.InfoResult{
+				Label:  "INDIE_MOVIE",
+				Medium: "Blu-ray disc",
+				Titles: []model.Title{{Number: 0, Seconds: 6400, Chapters: 12, Source: "00001.mpls"}},
+			},
+		}
+		svc := New(Config{OutputDir: t.TempDir()}, dm, mk, cat, fakeVerifier{})
+		defer svc.Shutdown()
+		if err := svc.Scan(context.Background(), ""); err != nil {
+			t.Fatalf("Scan failed: %v", err)
+		}
+		if cat.fallbackCalls != 0 {
+			t.Fatalf("expected 0 TVMaze fallback calls for movie disc, got %d", cat.fallbackCalls)
+		}
+	})
+
+	t.Run("Extras do not suppress mistaken-season all-season recovery", func(t *testing.T) {
+		// Disc label mistakenly says S2, while catalog has S3 episodes + 2 S3 extras that match.
+		cat := &fakeCatalog{
+			nodes: []catalog.MediaNode{{
+				Title: "House of the Dragon",
+				Releases: []catalog.ReleaseNode{{
+					Discs: []catalog.DiscNode{{
+						Titles: []catalog.EntryNode{
+							{Duration: "0:56:24", Item: &catalog.ItemNode{Type: "Episode", Title: "Rhaenyra Triumphant", Season: "3", Episode: "3"}},
+							{Duration: "1:01:30", Item: &catalog.ItemNode{Type: "Episode", Title: "Tumbleton", Season: "3", Episode: "4"}},
+							{Duration: "0:33:14", Item: &catalog.ItemNode{Type: "Extra", Title: "Inside S3 E3", Season: "0"}},
+							{Duration: "0:31:17", Item: &catalog.ItemNode{Type: "Extra", Title: "Inside S3 E4", Season: "0"}},
+						},
+					}},
+				}},
+			}},
+		}
+		dm := &fakeDriveManager{
+			props: model.DriveProps{
+				Device:   "/dev/sr0",
+				DiskSeq:  "20",
+				FSUUID:   "hotd-typo",
+				FSLabel:  "HOUSE_OF_THE_DRAGON_S2_D2",
+				IsBluRay: true,
+				HasMedia: true,
+			},
+		}
+		mk := &fakeMKV{
+			info: makemkv.InfoResult{
+				Label:  "HOUSE_OF_THE_DRAGON_S2_D2",
+				Medium: "Blu-ray disc",
+				Titles: []model.Title{
+					{Number: 1, Seconds: 3384, Chapters: 8, Source: "00901.mpls"},
+					{Number: 2, Seconds: 3690, Chapters: 8, Source: "00902.mpls"},
+					{Number: 3, Seconds: 1994, Chapters: 2, Source: "01318.mpls"},
+					{Number: 4, Seconds: 1877, Chapters: 2, Source: "01319.mpls"},
+				},
+			},
+		}
+		svc := New(Config{OutputDir: t.TempDir()}, dm, mk, cat, fakeVerifier{})
+		defer svc.Shutdown()
+		if err := svc.Scan(context.Background(), ""); err != nil {
+			t.Fatalf("Scan failed: %v", err)
+		}
+		st := svc.State()
+		if st.Scan == nil || !st.Scan.Suggestions[0].Selected || st.Scan.Suggestions[0].Season != "3" || st.Scan.Suggestions[0].Episode != "3" {
+			t.Fatalf("expected S3E03 recovered despite S2 label and matching extras, got %+v", st.Scan.Suggestions)
+		}
+	})
+
+	t.Run("Play All TV disc without season label falls back to TVMaze when TheDiscDB only has a movie", func(t *testing.T) {
+		cat := &fakeEpisodeFallbackCatalog{
+			primaryNodes: []catalog.MediaNode{{
+				Title: "Fargo",
+				Year:  1996,
+				Releases: []catalog.ReleaseNode{{
+					Discs: []catalog.DiscNode{{
+						Titles: []catalog.EntryNode{
+							{Duration: "1:38:00", Item: &catalog.ItemNode{Type: "MainMovie", Title: "Fargo"}},
+						},
+					}},
+				}},
+			}},
+			fallbackNodes: []catalog.MediaNode{{
+				Title: "Fargo",
+				Year:  2014,
+				Releases: []catalog.ReleaseNode{{
+					Title: "TVMaze Episode Guide",
+					Discs: []catalog.DiscNode{{
+						Name: "Episode List",
+						Titles: []catalog.EntryNode{
+							{Item: &catalog.ItemNode{Type: "Episode", Title: "The Crocodile's Dilemma", Season: "1", Episode: "1"}},
+							{Item: &catalog.ItemNode{Type: "Episode", Title: "The Rooster Prince", Season: "1", Episode: "2"}},
+						},
+					}},
+				}},
+			}},
+		}
+		dm := &fakeDriveManager{
+			props: model.DriveProps{
+				Device:   "/dev/sr0",
+				DiskSeq:  "21",
+				FSUUID:   "fargo-tv",
+				FSLabel:  "FARGO",
+				IsDVD:    true,
+				HasMedia: true,
+			},
+		}
+		svc := New(Config{OutputDir: t.TempDir()}, dm, &fakeMKV{}, cat, fakeVerifier{})
+		defer svc.Shutdown()
+		svc.SetDVDReader(func(_ string) ([]model.Title, error) {
+			return []model.Title{
+				{Number: 1, Seconds: 3200, Chapters: 6, Source: "01", Parts: []uint64{1000000, 2000000}, CellSig: "vts01:1-2"},
+				{Number: 2, Seconds: 3100, Chapters: 6, Source: "02", Parts: []uint64{3000000, 4000000}, CellSig: "vts01:3-4"},
+				{Number: 3, Seconds: 6300, Chapters: 12, Source: "03", Parts: []uint64{1000000, 2000000, 3000000, 4000000}, CellSig: "vts01:1-4"},
+			}, nil
+		})
+		if err := svc.Scan(context.Background(), ""); err != nil {
+			t.Fatalf("Scan failed: %v", err)
+		}
+		if cat.fallbackCalls != 1 || len(svc.State().Scan.SeasonEpisodes) != 2 {
+			t.Fatalf("expected TVMaze fallback for unknown-season Play All disc, calls=%d eps=%+v", cat.fallbackCalls, svc.State().Scan.SeasonEpisodes)
+		}
+	})
+
+	t.Run("Season with only 7-second placeholder entries still falls back to TVMaze", func(t *testing.T) {
+		cat := &fakeEpisodeFallbackCatalog{
+			primaryNodes: []catalog.MediaNode{{
+				Title: "Stub Show",
+				Releases: []catalog.ReleaseNode{{
+					Discs: []catalog.DiscNode{{
+						Titles: []catalog.EntryNode{
+							{Duration: "0:00:07", Item: &catalog.ItemNode{Type: "Episode", Title: "Broken Stub", Season: "8", Episode: "1"}},
+						},
+					}},
+				}},
+			}},
+			fallbackNodes: []catalog.MediaNode{{
+				Title: "Stub Show",
+				Releases: []catalog.ReleaseNode{{
+					Title: "TVMaze Episode Guide",
+					Discs: []catalog.DiscNode{{
+						Name: "Episode List",
+						Titles: []catalog.EntryNode{
+							{Item: &catalog.ItemNode{Type: "Episode", Title: "Real Ep 1", Season: "8", Episode: "1"}},
+							{Item: &catalog.ItemNode{Type: "Episode", Title: "Real Ep 2", Season: "8", Episode: "2"}},
+						},
+					}},
+				}},
+			}},
+		}
+		dm := &fakeDriveManager{
+			props: model.DriveProps{
+				Device:    "/dev/sr0",
+				DiskSeq:   "22",
+				FSUUID:    "stub-s8",
+				FSLabel:   "STUB_SHOW",
+				VolumeSet: "S8_D1",
+				IsDVD:     true,
+				HasMedia:  true,
+			},
+		}
+		svc := New(Config{OutputDir: t.TempDir()}, dm, &fakeMKV{}, cat, fakeVerifier{})
+		defer svc.Shutdown()
+		svc.SetDVDReader(func(_ string) ([]model.Title, error) {
+			return []model.Title{
+				{Number: 1, Seconds: 1320, Chapters: 5, Source: "01", Parts: []uint64{1000000, 2000000}, CellSig: "vts01:1-2"},
+				{Number: 2, Seconds: 1320, Chapters: 5, Source: "02", Parts: []uint64{3000000, 4000000}, CellSig: "vts01:3-4"},
+				{Number: 3, Seconds: 2640, Chapters: 10, Source: "03", Parts: []uint64{1000000, 2000000, 3000000, 4000000}, CellSig: "vts01:1-4"},
+			}, nil
+		})
+		if err := svc.Scan(context.Background(), ""); err != nil {
+			t.Fatalf("Scan failed: %v", err)
+		}
+		if cat.fallbackCalls != 1 || len(svc.State().Scan.SeasonEpisodes) != 2 {
+			t.Fatalf("expected TVMaze fallback when season only has 7s placeholders, calls=%d eps=%+v", cat.fallbackCalls, svc.State().Scan.SeasonEpisodes)
+		}
+	})
+
+	t.Run("Primary all-season recovery runs before TVMaze fallback on mislabeled Play All DVD", func(t *testing.T) {
+		cat := &fakeEpisodeFallbackCatalog{
+			primaryNodes: []catalog.MediaNode{{
+				Title: "Drama Show",
+				Releases: []catalog.ReleaseNode{{
+					Discs: []catalog.DiscNode{{
+						Titles: []catalog.EntryNode{
+							{Duration: "0:56:24", Item: &catalog.ItemNode{Type: "Episode", Title: "S3 Ep 1", Season: "3", Episode: "1"}},
+							{Duration: "1:01:30", Item: &catalog.ItemNode{Type: "Episode", Title: "S3 Ep 2", Season: "3", Episode: "2"}},
+							{Duration: "0:33:14", Item: &catalog.ItemNode{Type: "Extra", Title: "S3 Extra 1", Season: "0"}},
+							{Duration: "0:31:17", Item: &catalog.ItemNode{Type: "Extra", Title: "S3 Extra 2", Season: "0"}},
+						},
+					}},
+				}},
+			}},
+			fallbackNodes: []catalog.MediaNode{{
+				Title: "Drama Show",
+				Releases: []catalog.ReleaseNode{{
+					Title: "TVMaze Episode Guide",
+					Discs: []catalog.DiscNode{{
+						Titles: []catalog.EntryNode{
+							{Item: &catalog.ItemNode{Type: "Episode", Title: "Wrong S2 Ep 1", Season: "2", Episode: "1"}},
+							{Item: &catalog.ItemNode{Type: "Episode", Title: "Wrong S2 Ep 2", Season: "2", Episode: "2"}},
+						},
+					}},
+				}},
+			}},
+		}
+		dm := &fakeDriveManager{
+			props: model.DriveProps{
+				Device:    "/dev/sr0",
+				DiskSeq:   "23",
+				FSUUID:    "mislabeled-dvd",
+				FSLabel:   "DRAMA_SHOW",
+				VolumeSet: "S2_D1_R1",
+				IsDVD:     true,
+				HasMedia:  true,
+			},
+		}
+		svc := New(Config{OutputDir: t.TempDir()}, dm, &fakeMKV{}, cat, fakeVerifier{})
+		defer svc.Shutdown()
+		svc.SetDVDReader(func(_ string) ([]model.Title, error) {
+			return []model.Title{
+				{Number: 1, Seconds: 3384, Chapters: 6, Source: "01", Parts: []uint64{1000000, 2000000}, CellSig: "vts01:1-2"},
+				{Number: 2, Seconds: 3690, Chapters: 6, Source: "02", Parts: []uint64{3000000, 4000000}, CellSig: "vts01:3-4"},
+				{Number: 3, Seconds: 7074, Chapters: 12, Source: "03", Parts: []uint64{1000000, 2000000, 3000000, 4000000}, CellSig: "vts01:1-4"},
+				{Number: 4, Seconds: 1994, Chapters: 2, Source: "04", Parts: []uint64{5000000}, CellSig: "vts04:1-1"},
+				{Number: 5, Seconds: 1877, Chapters: 2, Source: "05", Parts: []uint64{6000000}, CellSig: "vts05:1-1"},
+			}, nil
+		})
+		if err := svc.Scan(context.Background(), ""); err != nil {
+			t.Fatalf("Scan failed: %v", err)
+		}
+		st := svc.State()
+		if cat.fallbackCalls != 0 {
+			t.Fatalf("expected 0 TVMaze calls when primary all-season recovery succeeds, got %d", cat.fallbackCalls)
+		}
+		if st.Scan.Suggestions[0].Season != "3" || st.Scan.Suggestions[0].EpisodeTitle != "S3 Ep 1" || !st.Scan.Suggestions[0].Selected {
+			t.Fatalf("expected recovered S3 Ep 1 selected, got %+v", st.Scan.Suggestions[0])
+		}
+	})
+}

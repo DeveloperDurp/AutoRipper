@@ -7,10 +7,14 @@ import (
 
 // Match rank tiers ordered from lowest to highest confidence.
 const (
-	RankMovieRuntime = 1
-	RankDiscRuntime  = 500
-	RankCatalog      = 1000
-	RankDiscID       = 1001
+	RankMovieRuntime     = 1
+	RankFlatAmbiguous    = 100
+	RankFlatCorroborated = 200
+	RankFlatLikely       = 450
+	RankDiscRuntime      = 500
+	RankDVDSource        = 900
+	RankCatalog          = 1000
+	RankDiscID           = 1001
 )
 
 // ToleranceSeconds is the allowed runtime difference between pressings/scanners.
@@ -43,7 +47,7 @@ type Match struct {
 // Describe formats a human-readable label for a match at the given confidence rank.
 func (m Match) Describe(rank int) string {
 	if m.Kind == "Episode" && m.Season != "" && m.Episode != "" {
-		if rank < RankDiscRuntime {
+		if rank < RankFlatAmbiguous {
 			return fmt.Sprintf("Season %s - %s", m.Season, m.Title)
 		}
 		return fmt.Sprintf("S%sE%s %s", Pad2(m.Season), Pad2(m.Episode), m.Title)
@@ -116,7 +120,10 @@ type Suggestion struct {
 	Selected       bool    `json:"selected"`
 	Hidden         bool    `json:"hidden"` // Short (< 8m) unidentified title hidden by default.
 	IsPlayAll      bool    `json:"isPlayAll,omitempty"`
-	Confidence     string  `json:"confidence"` // "catalog", "likely", "possible", "ambiguous", "disc_label", "unidentified"
+	PlayAllIndex   int     `json:"playAllIndex,omitempty"` // 1-based position within the Play All sequence.
+	PlayAllCount   int     `json:"playAllCount,omitempty"` // Total titles in the Play All sequence.
+	EpisodeHint    bool    `json:"episodeHint,omitempty"`  // Heuristic likely-episode hint when catalog has no match.
+	Confidence     string  `json:"confidence"`             // "catalog", "likely", "possible", "ambiguous", "disc_label", "unidentified"
 	ConfidenceRank int     `json:"confidenceRank"`
 	StatusLabel    string  `json:"statusLabel"`
 	Ambiguous      []Match `json:"ambiguous,omitempty"`
@@ -129,28 +136,40 @@ type Suggestion struct {
 	Exists         bool    `json:"exists"`
 }
 
+// CatalogEpisode represents one episode from TheDiscDB or TVMaze for the UI sequence picker.
+type CatalogEpisode struct {
+	Season  string `json:"season"`
+	Episode string `json:"episode"`
+	Title   string `json:"title"`
+	Seconds int    `json:"seconds,omitempty"`
+	Exists  bool   `json:"exists,omitempty"`
+}
+
 // DiscScan holds the full result of scanning a disc and matching against TheDiscDB.
 type DiscScan struct {
-	ScanID         string       `json:"scanId,omitempty"`
-	Device         string       `json:"device"`
-	Medium         string       `json:"medium"` // "DVD" or "Blu-ray disc"
-	Label          string       `json:"label"`
-	AltLabel       string       `json:"altLabel,omitempty"`
-	GlobalDiscID   string       `json:"globalDiscId,omitempty"`
-	FSUUID         string       `json:"fsUuid,omitempty"`
-	DiskSeq        string       `json:"diskSeq,omitempty"`
-	NativeDVD      bool         `json:"nativeDvd"`
-	Season         int          `json:"season,omitempty"`
-	DiscNumber     int          `json:"discNumber,omitempty"`
-	QueryTitle     string       `json:"queryTitle"`
-	CatalogSource  string       `json:"catalogSource,omitempty"` // "live", "cache", "none", "error"
-	CatalogError   string       `json:"catalogError,omitempty"`
-	Warnings       []string     `json:"warnings,omitempty"`
-	Titles         []Title      `json:"titles"`
-	PhysicalTitles []Title      `json:"-"`
-	PlayAllNumber  int          `json:"playAllNumber,omitempty"`
-	OrderNumbers   []int        `json:"orderNumbers,omitempty"`
-	Suggestions    []Suggestion `json:"suggestions"`
+	ScanID         string           `json:"scanId,omitempty"`
+	Device         string           `json:"device"`
+	Medium         string           `json:"medium"` // "DVD" or "Blu-ray disc"
+	Label          string           `json:"label"`
+	AltLabel       string           `json:"altLabel,omitempty"`
+	GlobalDiscID   string           `json:"globalDiscId,omitempty"`
+	FSUUID         string           `json:"fsUuid,omitempty"`
+	DiskSeq        string           `json:"diskSeq,omitempty"`
+	NativeDVD      bool             `json:"nativeDvd"`
+	Season         int              `json:"season,omitempty"`
+	DiscNumber     int              `json:"discNumber,omitempty"`
+	QueryTitle     string           `json:"queryTitle"`
+	CatalogMedia   string           `json:"catalogMedia,omitempty"`
+	CatalogMatches int              `json:"catalogMatches"`
+	CatalogSource  string           `json:"catalogSource,omitempty"` // "live", "cache", "tvmaze", "tvmaze-cache", "none", "error"
+	CatalogError   string           `json:"catalogError,omitempty"`
+	Warnings       []string         `json:"warnings,omitempty"`
+	Titles         []Title          `json:"titles"`
+	PhysicalTitles []Title          `json:"-"`
+	PlayAllNumber  int              `json:"playAllNumber,omitempty"`
+	OrderNumbers   []int            `json:"orderNumbers,omitempty"`
+	SeasonEpisodes []CatalogEpisode `json:"seasonEpisodes,omitempty"`
+	Suggestions    []Suggestion     `json:"suggestions"`
 }
 
 // ExtractItem is one user-confirmed (or edited) title to extract.

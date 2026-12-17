@@ -297,7 +297,25 @@
   .badge.likely { background: rgba(76,154,255,0.16); color: var(--accent); }
   .badge.possible, .badge.ambiguous { background: rgba(251,191,36,0.16); color: var(--warn); }
   .badge.unidentified, .badge.play_all, .badge.disc_label { background: rgba(139,152,176,0.14); color: var(--muted); }
+  .badge.playall-ep { background: rgba(76,154,255,0.14); color: #93c5fd; border: 1px solid rgba(76,154,255,0.32); }
+  .badge.ep-hint { background: rgba(167,139,250,0.15); color: #c4b5fd; }
   .badge.exists { background: rgba(52,211,153,0.12); color: var(--ok); border: 1px solid rgba(52,211,153,0.35); }
+
+  .seq-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 10px;
+    padding: 10px 12px;
+    margin-bottom: 12px;
+    background: var(--card-nested);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    font-size: 0.85rem;
+  }
+  .seq-bar-label { color: var(--muted); font-weight: 600; }
+  .seq-bar select { width: auto; flex: 1 1 240px; max-width: 460px; }
+  .seq-bar input[type="number"] { width: 92px; }
 
   .plex-preview {
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -407,6 +425,17 @@
     }
 
     .desktop-extract-wrap { display: none; }
+
+    .seq-bar {
+      flex-direction: column;
+      align-items: stretch;
+    }
+    .seq-bar select, .seq-bar input[type="number"], .seq-bar button {
+      flex: 0 0 auto;
+      width: 100%;
+      max-width: none;
+      min-height: 44px;
+    }
 
     /* Card layout for detected titles */
     .title-list { gap: 12px; }
@@ -562,6 +591,7 @@
         <button id="btnExtract" type="button" class="primary" onclick="triggerExtract()" disabled>Extract Selected (0)</button>
       </div>
     </div>
+    <div id="seqBar" class="seq-bar" style="display:none"></div>
     <div id="tableWrap" class="empty">Insert a DVD or Blu-ray to auto-scan, or click <strong>Rescan Disc</strong>.</div>
   </div>
 
@@ -673,7 +703,7 @@ function showWarnings(warnings) {
 
 function syncEditsFromScan(scan) {
   if (!scan) { edits = {}; lastScanSig = ""; return; }
-  const sig = `${scan.scanId || ""}|${scan.device}|${scan.fsUuid}|${scan.queryTitle}|${scan.season}|${(scan.suggestions||[]).length}|${scan.catalogSource}`;
+  const sig = `${scan.scanId || ""}|${scan.device}|${scan.fsUuid}|${scan.queryTitle}|${scan.catalogMedia || ""}|${scan.season}|${scan.catalogMatches || 0}|${(scan.seasonEpisodes||[]).length}|${(scan.suggestions||[]).length}|${scan.catalogSource}`;
   if (sig === lastScanSig) {
     // Only apply server confirmed naming/exists when a title actually transitions on the server
     // (newly published or confirmed path changed), preserving user edits on repeated SSE frames.
@@ -698,12 +728,13 @@ function syncEditsFromScan(scan) {
   }
   lastScanSig = sig;
   edits = {};
+  const defaultMedia = scan.catalogMedia || scan.queryTitle || "";
   for (const s of (scan.suggestions || [])) {
-    const kind = (s.kind === "MainMovie" || s.kind === "Episode") ? s.kind : (scan.season ? "Episode" : "MainMovie");
+    const kind = (s.kind === "MainMovie" || s.kind === "Episode") ? s.kind : ((scan.season || s.playAllIndex > 0) ? "Episode" : "MainMovie");
     edits[s.title.number] = {
       selected: !!s.selected,
       kind: kind,
-      media: s.media || scan.queryTitle || "",
+      media: s.media || defaultMedia,
       season: s.season || (scan.season ? String(scan.season) : ""),
       episode: s.episode || "",
       episodeTitle: s.episodeTitle || "",
@@ -762,9 +793,23 @@ function updateState(st) {
     metaEl.innerHTML = bits.join("");
     lookupBar.style.display = "grid";
     document.getElementById("btnLookup").disabled = busy;
-    const catTxt = sc.catalogError
-      ? `Catalog error: ${sc.catalogError}`
-      : (sc.catalogSource === "cache" ? "Matched from local cache" : (sc.catalogSource === "live" ? "Matched via TheDiscDB" : "No catalog match"));
+    const epCount = (sc.seasonEpisodes && sc.seasonEpisodes.length) ? sc.seasonEpisodes.length : 0;
+    let catTxt = "No catalog match";
+    if (sc.catalogError) {
+      catTxt = `Catalog error: ${sc.catalogError}`;
+    } else if (sc.catalogSource === "tvmaze" || sc.catalogSource === "tvmaze-cache") {
+      const fromCache = sc.catalogSource === "tvmaze-cache" ? " (cache)" : "";
+      catTxt = `TVMaze${fromCache}: ${sc.catalogMedia || sc.queryTitle} (${epCount} episode${epCount === 1 ? "" : "s"} loaded)`;
+    } else if (sc.catalogSource === "live" || sc.catalogSource === "cache") {
+      const fromCache = sc.catalogSource === "cache" ? " (cache)" : "";
+      if (sc.catalogMatches > 0) {
+        catTxt = `Matched ${sc.catalogMatches} title${sc.catalogMatches === 1 ? "" : "s"} via TheDiscDB${fromCache}`;
+      } else if (epCount > 0) {
+        catTxt = `TheDiscDB${fromCache}: ${sc.catalogMedia || sc.queryTitle} (0 exact matches · ${epCount} season eps loaded)`;
+      } else {
+        catTxt = `TheDiscDB${fromCache}: no matching titles`;
+      }
+    }
     document.getElementById("catalogInfo").textContent = catTxt;
 
     showWarnings(sc.warnings);
@@ -869,7 +914,175 @@ function onEdit(num, field, value) {
     itemEl.classList.toggle("dim", !row.selected && isHidden);
     itemEl.classList.toggle("is-movie", row.kind !== "Episode");
   }
+  if (field === "selected" && appState && appState.scan && (!appState.scan.orderNumbers || appState.scan.orderNumbers.length < 2)) {
+    const lbl = document.querySelector("#seqBar .seq-bar-label");
+    if (lbl) {
+      const target = sequenceTargetInfo(appState.scan);
+      lbl.textContent = `Assign ${target.label} starting at:`;
+    }
+  }
   updateExtractButton();
+}
+
+function sequenceTargetInfo(sc) {
+  if (!sc || !sc.suggestions) return { label: "", numbers: [] };
+  if (sc.orderNumbers && sc.orderNumbers.length >= 2) {
+    return { label: `Play All (${sc.orderNumbers.length} titles)`, numbers: sc.orderNumbers.slice() };
+  }
+  const hinted = sc.suggestions.filter(s => s.episodeHint).map(s => s.title.number);
+  if (hinted.length >= 2) {
+    return { label: `likely episodes (${hinted.length} titles)`, numbers: hinted };
+  }
+  const checked = sc.suggestions
+    .filter(s => !s.isPlayAll && edits[s.title.number] && edits[s.title.number].selected)
+    .map(s => s.title.number);
+  if (checked.length >= 1) {
+    return { label: `selected (${checked.length} title${checked.length === 1 ? "" : "s"})`, numbers: checked };
+  }
+  return { label: "selected titles", numbers: [] };
+}
+
+function renderSequenceBar(sc, busy) {
+  const bar = document.getElementById("seqBar");
+  if (!bar) return;
+  if (!sc || !sc.suggestions || sc.suggestions.length === 0) {
+    bar.style.display = "none";
+    bar.innerHTML = "";
+    return;
+  }
+  const eps = sc.seasonEpisodes || [];
+  const hasPlayAll = sc.orderNumbers && sc.orderNumbers.length >= 2;
+  if (eps.length === 0 && !hasPlayAll) {
+    bar.style.display = "none";
+    bar.innerHTML = "";
+    return;
+  }
+  const target = sequenceTargetInfo(sc);
+  if (eps.length > 0) {
+    let defaultIdx = -1;
+    if (target.numbers.length > 0) {
+      const firstEdit = edits[target.numbers[0]];
+      if (firstEdit && firstEdit.episode) {
+        const firstEp = String(firstEdit.episode).trim();
+        defaultIdx = eps.findIndex(ep => ep.episode === firstEp && (!firstEdit.season || pad2(ep.season) === pad2(firstEdit.season)));
+      }
+    }
+    if (defaultIdx < 0) {
+      defaultIdx = eps.findIndex(ep => !ep.exists);
+    }
+    if (defaultIdx < 0) defaultIdx = 0;
+
+    let options = "";
+    for (let i = 0; i < eps.length; i++) {
+      const ep = eps[i];
+      const code = `S${pad2(ep.season)}E${pad2(ep.episode)}`;
+      const dur = ep.seconds > 0 ? ` (${fmtRuntime(ep.seconds)})` : "";
+      const ex = ep.exists ? " [exists]" : "";
+      options += `<option value="${i}" ${i === defaultIdx ? "selected" : ""}>${esc(code)} — ${esc(ep.title)}${esc(dur)}${esc(ex)}</option>`;
+    }
+    bar.innerHTML = `
+      <span class="seq-bar-label">Assign ${esc(target.label)} starting at:</span>
+      <select id="seqStartEp" aria-label="Starting episode" ${busy ? "disabled" : ""}>${options}</select>
+      <button type="button" onclick="applyEpisodeSequence()" ${busy ? "disabled" : ""}>Apply Sequence</button>
+    `;
+    bar.style.display = "flex";
+    return;
+  }
+
+  // Zero-DB Play All sequential numbering helper.
+  let startNum = 1;
+  const firstEdit = edits[sc.orderNumbers[0]];
+  if (firstEdit && /^\d+$/.test(String(firstEdit.episode || "").trim())) {
+    const parsed = parseInt(firstEdit.episode, 10);
+    if (parsed > 0) startNum = parsed;
+  }
+  bar.innerHTML = `
+    <span class="seq-bar-label">Number ${esc(target.label)} starting at Ep:</span>
+    <input id="seqStartNum" type="number" inputmode="numeric" min="1" max="9999" value="${startNum}" aria-label="Starting episode number" ${busy ? "disabled" : ""}>
+    <button type="button" onclick="applyNumericSequence()" ${busy ? "disabled" : ""}>Apply Numbers</button>
+  `;
+  bar.style.display = "flex";
+}
+
+function parseEpisodeSpanJS(epStr) {
+  const s = String(epStr || "").trim();
+  const m = /^(\d{1,4})(?:-(\d{1,4}))?$/.exec(s);
+  if (!m) return null;
+  const start = parseInt(m[1], 10);
+  const end = m[2] ? parseInt(m[2], 10) : start;
+  if (start <= 0 || end < start) return null;
+  return { start, end };
+}
+
+function applyEpisodeSequence() {
+  const sc = appState && appState.scan;
+  if (!sc || !sc.seasonEpisodes || sc.seasonEpisodes.length === 0) return;
+  const sel = document.getElementById("seqStartEp");
+  if (!sel) return;
+  const startIdx = parseInt(sel.value, 10);
+  if (isNaN(startIdx) || startIdx < 0 || startIdx >= sc.seasonEpisodes.length) return;
+  const target = sequenceTargetInfo(sc);
+  if (target.numbers.length === 0) {
+    showAlert("Check one or more titles first, then click Apply Sequence.", "warn", true);
+    return;
+  }
+  if (startIdx + target.numbers.length > sc.seasonEpisodes.length) {
+    const remaining = sc.seasonEpisodes.length - startIdx;
+    showAlert(`Not enough episodes remaining from that starting point (${remaining} left for ${target.numbers.length} titles). Choose an earlier starting episode or edit rows individually.`, "warn", true);
+    return;
+  }
+  const slice = sc.seasonEpisodes.slice(startIdx, startIdx + target.numbers.length);
+  for (let i = 0; i < slice.length; i++) {
+    const curSpan = parseEpisodeSpanJS(slice[i].episode);
+    if (!curSpan) {
+      showAlert("Catalog episode numbering is invalid for sequential assignment; edit rows individually.", "warn", true);
+      return;
+    }
+    if (i > 0) {
+      const prevSpan = parseEpisodeSpanJS(slice[i - 1].episode);
+      if (pad2(slice[i].season) !== pad2(slice[i - 1].season) || curSpan.start !== prevSpan.end + 1) {
+        showAlert(`Catalog episode list has a gap or season change between S${pad2(slice[i - 1].season)}E${pad2(slice[i - 1].episode)} and S${pad2(slice[i].season)}E${pad2(slice[i].episode)}. Edit rows individually instead.`, "warn", true);
+        return;
+      }
+    }
+  }
+  showAlert("");
+  const mediaName = sc.catalogMedia || sc.queryTitle || "";
+  for (let i = 0; i < target.numbers.length && startIdx + i < sc.seasonEpisodes.length; i++) {
+    const tNum = target.numbers[i];
+    const ep = sc.seasonEpisodes[startIdx + i];
+    if (!edits[tNum]) continue;
+    edits[tNum].kind = "Episode";
+    if (mediaName) edits[tNum].media = mediaName;
+    edits[tNum].season = ep.season;
+    edits[tNum].episode = ep.episode;
+    edits[tNum].episodeTitle = ep.title;
+    edits[tNum].exists = !!ep.exists;
+    edits[tNum].selected = !ep.exists;
+  }
+  renderTable(true);
+}
+
+function applyNumericSequence() {
+  const sc = appState && appState.scan;
+  if (!sc || !sc.orderNumbers || sc.orderNumbers.length < 2) return;
+  const inp = document.getElementById("seqStartNum");
+  if (!inp) return;
+  const startNum = parseInt(inp.value, 10);
+  if (isNaN(startNum) || startNum < 1) {
+    showAlert("Enter a starting episode number of 1 or higher.", "warn", true);
+    return;
+  }
+  showAlert("");
+  for (let i = 0; i < sc.orderNumbers.length; i++) {
+    const tNum = sc.orderNumbers[i];
+    if (!edits[tNum]) continue;
+    edits[tNum].kind = "Episode";
+    if (!edits[tNum].season && sc.season) edits[tNum].season = String(sc.season);
+    edits[tNum].episode = String(startNum + i);
+    edits[tNum].selected = true;
+  }
+  renderTable(true);
 }
 
 function renderTable(force) {
@@ -888,6 +1101,7 @@ function renderTable(force) {
   lastTableRenderKey = renderKey;
 
   if (!sc || !sc.suggestions || sc.suggestions.length === 0) {
+    renderSequenceBar(null, busy);
     wrap.className = "empty";
     wrap.innerHTML = appState && appState.phase === "scanning"
       ? "Scanning optical disc… this usually takes 30–60 seconds for Blu-ray."
@@ -895,6 +1109,8 @@ function renderTable(force) {
     updateExtractButton();
     return;
   }
+
+  renderSequenceBar(sc, busy);
 
   const rows = sc.suggestions.filter(s => showHidden || !s.hidden || (edits[s.title.number] && edits[s.title.number].selected));
   const hiddenCount = sc.suggestions.length - rows.length;
@@ -913,6 +1129,9 @@ function renderTable(force) {
     const e = edits[num] || { selected: false, kind: "Episode", media: "", season: "", episode: "", episodeTitle: "" };
     const prev = computePlexPath(e);
     const idLabel = (s.title.aliases && s.title.aliases.length > 1) ? s.title.aliases.join("/") : String(num);
+    const subBits = [];
+    if (s.title.chapters > 0) subBits.push(`${s.title.chapters} ch`);
+    if (s.title.source) subBits.push(s.title.source);
     const itemClasses = [
       "title-item",
       e.selected ? "selected" : (s.hidden ? "dim" : ""),
@@ -926,7 +1145,7 @@ function renderTable(force) {
           <span class="title-meta mono">
             <strong class="title-num">#${esc(idLabel)}</strong>
             <span class="title-dur">${fmtRuntime(s.title.seconds)}</span>
-            ${s.title.source ? `<span class="title-src">${esc(s.title.source)}</span>` : ''}
+            ${subBits.length ? `<span class="title-src">${esc(subBits.join(" · "))}</span>` : ''}
           </span>
         </label>
       </div>
@@ -934,6 +1153,8 @@ function renderTable(force) {
         <div class="match-label">${esc(s.statusLabel)}</div>
         <div class="badge-row">
           <span class="badge ${esc(s.confidence)}">${esc(s.confidence)}</span>
+          ${(s.playAllIndex > 0 && s.playAllCount > 0) ? `<span class="badge playall-ep">Play All ${s.playAllIndex}/${s.playAllCount}</span>` : ''}
+          ${s.episodeHint ? '<span class="badge ep-hint">likely episode</span>' : ''}
           ${e.exists ? '<span class="badge exists">already exists</span>' : ''}
         </div>
       </div>

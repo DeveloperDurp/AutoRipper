@@ -188,6 +188,7 @@ func cloneScan(src *model.DiscScan) *model.DiscScan {
 	cp := *src
 	cp.Warnings = append([]string(nil), src.Warnings...)
 	cp.OrderNumbers = append([]int(nil), src.OrderNumbers...)
+	cp.SeasonEpisodes = append([]model.CatalogEpisode(nil), src.SeasonEpisodes...)
 	if src.Titles != nil {
 		cp.Titles = make([]model.Title, len(src.Titles))
 		for i, t := range src.Titles {
@@ -648,43 +649,13 @@ func (s *Service) applyCatalog(ctx context.Context, scan *model.DiscScan, overri
 		}
 	}
 	scan.QueryTitle = hint
+	scan.CatalogMedia = ""
+	scan.CatalogMatches = 0
 	scan.CatalogError = ""
 	scan.CatalogSource = "none"
+	scan.SeasonEpisodes = nil
 
-	var nodes []catalog.MediaNode
-	if s.catalog != nil && (hint != "" || scan.GlobalDiscID != "") {
-		var err error
-		if scan.GlobalDiscID != "" && overrideTitle == "" {
-			if n, src, e := s.catalog.Lookup(ctx, scan.GlobalDiscID, true); e == nil && len(n) > 0 {
-				nodes, scan.CatalogSource = n, src
-			}
-		}
-		if len(nodes) == 0 && hint != "" {
-			n, src, e := s.catalog.Lookup(ctx, hint, false)
-			if e != nil {
-				err = e
-			} else if len(n) > 0 {
-				nodes, scan.CatalogSource = n, src
-			}
-		}
-		if len(nodes) == 0 && overrideTitle == "" && scan.AltLabel != "" {
-			altHint := catalog.TitleHint(scan.AltLabel)
-			if altHint != "" && !strings.EqualFold(altHint, hint) {
-				if n, src, e := s.catalog.Lookup(ctx, altHint, false); e == nil && len(n) > 0 {
-					nodes, scan.CatalogSource = n, src
-					scan.QueryTitle = altHint
-					err = nil
-				}
-			}
-		}
-		if err != nil {
-			scan.CatalogSource = "error"
-			scan.CatalogError = err.Error()
-			s.addLog("Warning: TheDiscDB lookup failed: %v", err)
-		}
-	}
-
-	// Reconstruct order slice from scan.OrderNumbers.
+	// Reconstruct order slice from scan.OrderNumbers before lookup so we know whether this looks like a TV disc.
 	byNum := make(map[int]model.Title, len(scan.Titles))
 	for _, t := range scan.Titles {
 		byNum[t.Number] = t
@@ -696,15 +667,211 @@ func (s *Service) applyCatalog(ctx context.Context, scan *model.DiscScan, overri
 		}
 	}
 
-	choices := catalog.MatchCatalog(nodes, scan.Titles, order, season, scan.GlobalDiscID, scan.PlayAllNumber)
-	if len(choices) == 0 && season > 0 && seasonOverride <= 0 {
-		// Automatically retry across all seasons in case of a disc label typo (e.g. S2_D2 on Season 3).
-		choices = catalog.MatchCatalog(nodes, scan.Titles, order, 0, scan.GlobalDiscID, scan.PlayAllNumber)
+	var nodes []catalog.MediaNode
+	var lookupErr error
+	if s.catalog != nil && (hint != "" || scan.GlobalDiscID != "") {
+		if scan.GlobalDiscID != "" && overrideTitle == "" {
+			if n, src, e := s.catalog.Lookup(ctx, scan.GlobalDiscID, true); e == nil && len(n) > 0 {
+				nodes, scan.CatalogSource = n, src
+			}
+		}
+		if len(nodes) == 0 && hint != "" {
+			n, src, e := s.catalog.Lookup(ctx, hint, false)
+			if e != nil {
+				lookupErr = e
+			} else if len(n) > 0 {
+				nodes, scan.CatalogSource = n, src
+			}
+		}
+		if len(nodes) == 0 && overrideTitle == "" && scan.AltLabel != "" {
+			altHint := catalog.TitleHint(scan.AltLabel)
+			if altHint != "" && !strings.EqualFold(altHint, hint) {
+				if n, src, e := s.catalog.Lookup(ctx, altHint, false); e == nil && len(n) > 0 {
+					nodes, scan.CatalogSource = n, src
+					scan.QueryTitle = altHint
+					hint = altHint
+					lookupErr = nil
+				}
+			}
+		}
 	}
 
-	scan.Suggestions = catalog.BuildSuggestions(
-		scan.Titles, order, scan.PlayAllNumber, choices, scan.Label, scan.QueryTitle, s.cfg.OutputDir,
+	canonicalMedia := catalog.CanonicalMediaTitle(nodes)
+	fallbackMedia := canonicalMedia
+	if fallbackMedia == "" {
+		fallbackMedia = scan.QueryTitle
+	}
+	existingEps := scanExistingForMedia(s.cfg.OutputDir, fallbackMedia, scan.QueryTitle, season)
+
+	matchOpts := catalog.MatchOptions{
+		Season:           season,
+		DiscNumber:       discNum,
+		GlobalDiscID:     scan.GlobalDiscID,
+		PlayAllNum:       scan.PlayAllNumber,
+		NativeDVD:        scan.NativeDVD,
+		ExistingEpisodes: existingEps,
+	}
+	choices := catalog.MatchCatalogWithOptions(nodes, scan.Titles, order, matchOpts)
+	pickerSeason := season
+	if !hasPrimaryMatch(choices) && season > 0 && seasonOverride <= 0 && len(nodes) > 0 {
+		// Run primary-catalog all-season recovery BEFORE invoking metadata-only fallback
+		// so a mislabeled disc (e.g. S2 on an S3 disc) recovers real catalog matches first.
+		retryOpts := matchOpts
+		retryOpts.Season = 0
+		retryOpts.ExistingEpisodes = nil
+		retryChoices := catalog.MatchCatalogWithOptions(nodes, scan.Titles, order, retryOpts)
+		if hasPrimaryMatch(retryChoices) {
+			choices = retryChoices
+			if recovered := singleMatchedEpisodeSeason(choices); recovered > 0 {
+				pickerSeason = recovered
+			} else {
+				pickerSeason = 0
+			}
+		}
+	}
+
+	// Fall back to episode metadata lookup (e.g. TVMaze) for TV-like discs only when the primary
+	// catalog produced no primary matches and lacks usable episode entries for the target season.
+	needEpisodeFallback := !hasPrimaryMatch(choices) && (len(nodes) == 0 || !catalog.HasSeasonEpisodes(nodes, pickerSeason))
+	if needEpisodeFallback && s.catalog != nil && hint != "" && isTVContext(season, order, scan.Titles, scan.PlayAllNumber) {
+		if epLookup, ok := s.catalog.(catalog.EpisodeLookup); ok {
+			tvNodes, tvSrc, tvErr := epLookup.LookupEpisodes(ctx, hint, season)
+			if tvErr == nil && len(tvNodes) > 0 {
+				if len(nodes) == 0 {
+					nodes = tvNodes
+					scan.CatalogSource = tvSrc
+					lookupErr = nil
+					s.addLog("Using %s fallback for %q (%d season episode entries).", tvSrc, hint, countEpisodeEntries(tvNodes))
+				} else {
+					nodes = append(nodes, tvNodes...)
+					scan.CatalogSource = tvSrc
+					s.addLog("Supplemented catalog with %s episode list for Season %d.", tvSrc, season)
+				}
+				canonicalMedia = catalog.CanonicalMediaTitle(nodes)
+				fallbackMedia = canonicalMedia
+				if fallbackMedia == "" {
+					fallbackMedia = scan.QueryTitle
+				}
+				existingEps = scanExistingForMedia(s.cfg.OutputDir, fallbackMedia, scan.QueryTitle, season)
+				matchOpts.ExistingEpisodes = existingEps
+				choices = catalog.MatchCatalogWithOptions(nodes, scan.Titles, order, matchOpts)
+			} else if tvErr != nil {
+				s.addLog("Warning: episode fallback lookup failed: %v", tvErr)
+			}
+		}
+	}
+
+	if lookupErr != nil {
+		scan.CatalogSource = "error"
+		scan.CatalogError = lookupErr.Error()
+		s.addLog("Warning: TheDiscDB lookup failed: %v", lookupErr)
+	}
+
+	scan.CatalogMedia = canonicalMedia
+
+	matchedCount := 0
+	for _, t := range scan.Titles {
+		if scan.PlayAllNumber > 0 && t.Number == scan.PlayAllNumber {
+			continue
+		}
+		if len(choices[t.Number]) > 0 {
+			matchedCount++
+		}
+	}
+	scan.CatalogMatches = matchedCount
+	_, scan.SeasonEpisodes = catalog.ExtractSeasonEpisodes(nodes, pickerSeason, s.cfg.OutputDir)
+
+	scan.Suggestions = catalog.BuildSuggestionsWithOptions(
+		scan.Titles, order, scan.PlayAllNumber, choices, catalog.BuildOptions{
+			Label:            scan.Label,
+			FallbackMedia:    fallbackMedia,
+			OutputDir:        s.cfg.OutputDir,
+			Season:           season,
+			DiscNumber:       discNum,
+			CatalogSource:    scan.CatalogSource,
+			ExistingEpisodes: existingEps,
+		},
 	)
+}
+
+func scanExistingForMedia(outputDir, primary, query string, season int) map[int]bool {
+	existing := catalog.ScanExistingEpisodes(outputDir, primary, season)
+	if len(existing) == 0 && query != "" && !strings.EqualFold(query, primary) {
+		existing = catalog.ScanExistingEpisodes(outputDir, query, season)
+	}
+	return existing
+}
+
+func hasPrimaryMatch(choices catalog.Choices) bool {
+	for _, ranks := range choices {
+		for _, matches := range ranks {
+			for m := range matches {
+				if m.Kind == "Episode" || m.Kind == "MainMovie" {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func singleMatchedEpisodeSeason(choices catalog.Choices) int {
+	season := 0
+	for _, ranks := range choices {
+		best := 0
+		for r := range ranks {
+			if r > best {
+				best = r
+			}
+		}
+		for m := range ranks[best] {
+			if m.Kind != "Episode" || m.Season == "" {
+				continue
+			}
+			sn := catalog.ParseSeason("S" + m.Season)
+			if sn <= 0 {
+				continue
+			}
+			if season == 0 {
+				season = sn
+			} else if season != sn {
+				return 0
+			}
+		}
+	}
+	return season
+}
+
+func isTVContext(season int, order, titles []model.Title, playAllNum int) bool {
+	if season > 0 || len(order) >= 2 {
+		return true
+	}
+	epLike := 0
+	for _, t := range titles {
+		if playAllNum > 0 && t.Number == playAllNum {
+			continue
+		}
+		if t.Seconds >= 900 && t.Seconds <= 4200 && t.Chapters >= 3 {
+			epLike++
+		}
+	}
+	return epLike >= 2
+}
+
+func countEpisodeEntries(nodes []catalog.MediaNode) int {
+	n := 0
+	for _, m := range nodes {
+		for _, r := range m.Releases {
+			for _, d := range r.Discs {
+				for _, e := range d.Titles {
+					if e.Item != nil && e.Item.Type == "Episode" {
+						n++
+					}
+				}
+			}
+		}
+	}
+	return n
 }
 
 // Extract validates the user's reviewed items and runs MakeMKV extraction in the background.
