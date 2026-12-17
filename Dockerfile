@@ -9,8 +9,12 @@ COPY go.mod ./
 COPY cmd ./cmd
 COPY internal ./internal
 
-RUN go test ./... && \
-    CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/autoripper ./cmd/autoripper
+RUN go test ./...
+
+ARG APP_VERSION=dev
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath \
+    -ldflags="-s -w -X 'gitlab.durp.info/durfy/apps/autoripper/internal/version.Version=${APP_VERSION}'" \
+    -o /out/autoripper ./cmd/autoripper
 
 # Stage 2: Build headless MakeMKV CLI (makemkvcon + shared libs, no Qt GUI)
 FROM ${DEBIAN_IMAGE} AS makemkv-builder

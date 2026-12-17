@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -21,10 +22,12 @@ import (
 	"gitlab.durp.info/durfy/apps/autoripper/internal/notify"
 	"gitlab.durp.info/durfy/apps/autoripper/internal/plex"
 	"gitlab.durp.info/durfy/apps/autoripper/internal/service"
+	"gitlab.durp.info/durfy/apps/autoripper/internal/version"
 	"gitlab.durp.info/durfy/apps/autoripper/internal/web"
 )
 
 type cliConfig struct {
+	showVersion       bool
 	addr              string
 	allowedHosts      string
 	outputDir         string
@@ -72,6 +75,7 @@ func parseFlags(args []string, getenv func(string) string, stderr io.Writer) (cl
 	fs := flag.NewFlagSet("autoripper", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
+	showVersion := fs.Bool("version", false, "Print application version and exit")
 	addr := fs.String("addr", envStr(getenv, "AUTORIPPER_ADDR", ":8080"), "HTTP listen address")
 	allowedHosts := fs.String("allowed-hosts", envStr(getenv, "AUTORIPPER_ALLOWED_HOSTS", ""), "Comma-separated extra trusted Host names (in addition to IPs, localhost, and OS hostname)")
 	outputDir := fs.String("output", defaultOut, "Plex output root directory")
@@ -110,6 +114,7 @@ func parseFlags(args []string, getenv func(string) string, stderr io.Writer) (cl
 	}
 
 	return cliConfig{
+		showVersion:       *showVersion,
 		addr:              *addr,
 		allowedHosts:      *allowedHosts,
 		outputDir:         *outputDir,
@@ -163,6 +168,12 @@ func main() {
 		os.Exit(2)
 	}
 
+	appVersion := version.Current()
+	if cfg.showVersion {
+		fmt.Println(appVersion)
+		return
+	}
+
 	mkvKey := os.Getenv("MAKEMKV_KEY")
 	mkvSDFStop := os.Getenv("MAKEMKV_SDF_STOP")
 	mkvCfgDir := os.Getenv("MAKEMKV_CONFIG_DIR")
@@ -195,6 +206,7 @@ func main() {
 	notifier := configureGotify(cfg, log.Printf)
 
 	svc := service.New(service.Config{
+		Version:      appVersion,
 		OutputDir:    cfg.outputDir,
 		StagingDir:   cfg.stagingDir,
 		RequestedDev: cfg.drivePath,
@@ -225,8 +237,8 @@ func main() {
 		}
 	}()
 
-	log.Printf("AutoRipper listening on http://%s (output=%s, auto-scan=%v, auto-eject=%v)",
-		cfg.addr, cfg.outputDir, cfg.autoScan, cfg.autoEject)
+	log.Printf("AutoRipper %s listening on http://%s (output=%s, auto-scan=%v, auto-eject=%v)",
+		appVersion, cfg.addr, cfg.outputDir, cfg.autoScan, cfg.autoEject)
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		stop()
 		<-shutdownDone

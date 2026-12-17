@@ -36,6 +36,8 @@ jobs:
           set -euo pipefail
           publish=false
           promote_latest=false
+          short_sha="${GITHUB_SHA:0:8}"
+          app_version="dev-${short_sha}"
           if [ "$GITHUB_EVENT_NAME" != "pull_request" ]; then
             if [ "$GITHUB_REF" = "refs/heads/main" ]; then
               publish=true
@@ -45,17 +47,18 @@ jobs:
                 refs/tags/v*/*) ;;
                 refs/tags/v*)
                   publish=true
+                  app_version="${GITHUB_REF#refs/tags/}"
                   ;;
               esac
             fi
           fi
           image_name="$(printf '%s' "ghcr.io/${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
-          short_sha="${GITHUB_SHA:0:8}"
           {
             echo "publish=$publish"
             echo "promote_latest=$promote_latest"
             echo "image_name=$image_name"
             echo "sha_tag=${image_name}:${short_sha}"
+            echo "app_version=$app_version"
           } >> "$GITHUB_OUTPUT"
 
       - name: Checkout
@@ -87,17 +90,20 @@ jobs:
           push: false
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            APP_VERSION=${{ steps.policy.outputs.app_version }}
           cache-from: type=gha
           cache-to: ${{ steps.policy.outputs.publish == 'true' && 'type=gha,mode=max' || '' }}
 
       - name: Smoke-test container binaries
         env:
           IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
+          APP_VERSION: ${{ steps.policy.outputs.app_version }}
         run: |
           set -euo pipefail
           FIRST_TAG="$(printf '%s\n' "$IMAGE_TAGS" | head -n 1)"
           test -n "$FIRST_TAG"
-          sh scripts/smoke-test-image.sh "$FIRST_TAG"
+          sh scripts/smoke-test-image.sh "$FIRST_TAG" "$APP_VERSION"
 
       - name: Log in to GitHub Container Registry
         if: steps.policy.outputs.publish == 'true'

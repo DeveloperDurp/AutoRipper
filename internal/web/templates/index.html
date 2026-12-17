@@ -56,6 +56,24 @@
     gap: 10px;
     flex-wrap: wrap;
   }
+  .brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+  .version-badge {
+    font-size: 0.76rem;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 6px;
+    background: var(--card-alt);
+    border: 1px solid var(--border);
+    color: var(--muted);
+    letter-spacing: 0.01em;
+    line-height: 1.35;
+  }
   .header-actions {
     display: flex;
     flex-wrap: wrap;
@@ -538,7 +556,10 @@
 <div class="wrap">
   <header>
     <h1>
-      <span>AutoRipper</span>
+      <span class="brand">
+        <span>AutoRipper</span>
+        <span id="appVersion" class="version-badge mono" title="Running AutoRipper {{.Version}}">{{.Version}}</span>
+      </span>
       <span id="phasePill" class="pill idle">IDLE</span>
     </h1>
     <div class="header-actions">
@@ -765,6 +786,11 @@ function updateState(st) {
   if (!autoEjectInitialized && typeof st.autoEject === "boolean") {
     document.getElementById("autoEject").checked = st.autoEject;
     autoEjectInitialized = true;
+  }
+  const verEl = document.getElementById("appVersion");
+  if (verEl && st.version) {
+    verEl.textContent = st.version;
+    verEl.title = `Running AutoRipper ${st.version}`;
   }
   const pill = document.getElementById("phasePill");
   pill.textContent = st.phase;

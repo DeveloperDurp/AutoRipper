@@ -67,28 +67,28 @@ type stubVerifier struct{}
 func (stubVerifier) Verify(_ context.Context, _ string, _ model.Title) error { return nil }
 
 func TestWebUIAndAPI(t *testing.T) {
-	svc := service.New(service.Config{OutputDir: t.TempDir()}, stubDrive{}, stubMKV{}, stubCat{}, stubVerifier{})
+	svc := service.New(service.Config{Version: "v0.1.5", OutputDir: t.TempDir()}, stubDrive{}, stubMKV{}, stubCat{}, stubVerifier{})
 	if err := svc.Scan(context.Background(), ""); err != nil {
 		t.Fatalf("Scan failed: %v", err)
 	}
 	srv := NewServer(svc)
 
-	// 0. Healthcheck endpoint returns 200 OK.
+	// 0. Healthcheck endpoint returns 200 OK with version.
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/healthz", nil))
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"ok"`) {
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"ok"`) || !strings.Contains(rec.Body.String(), `"v0.1.5"`) {
 		t.Fatalf("unexpected GET /healthz: code=%d body=%s", rec.Code, rec.Body.String())
 	}
 
-	// 1. HTML index page serves embedded UI with chapter display and episode sequence picker.
+	// 1. HTML index page serves embedded UI with version badge, chapter display, and episode sequence picker.
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/", nil))
 	htmlBody := rec.Body.String()
-	if rec.Code != http.StatusOK || !strings.Contains(htmlBody, "AutoRipper") || !strings.Contains(htmlBody, `id="seqBar"`) || !strings.Contains(htmlBody, " ch`") {
-		t.Fatalf("unexpected GET /: code=%d missing expected UI controls", rec.Code)
+	if rec.Code != http.StatusOK || !strings.Contains(htmlBody, "AutoRipper") || !strings.Contains(htmlBody, `id="appVersion"`) || !strings.Contains(htmlBody, ">v0.1.5<") || !strings.Contains(htmlBody, `id="seqBar"`) || !strings.Contains(htmlBody, " ch`") {
+		t.Fatalf("unexpected GET /: code=%d missing expected UI controls or version", rec.Code)
 	}
 
-	// 2. GET /api/state returns Interstellar suggestion.
+	// 2. GET /api/state returns Interstellar suggestion and version.
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/state", nil))
 	if rec.Code != http.StatusOK {
@@ -97,6 +97,9 @@ func TestWebUIAndAPI(t *testing.T) {
 	var st model.AppState
 	if err := json.Unmarshal(rec.Body.Bytes(), &st); err != nil {
 		t.Fatalf("decode state: %v", err)
+	}
+	if st.Version != "v0.1.5" {
+		t.Fatalf("expected state version v0.1.5, got %q", st.Version)
 	}
 	if st.Scan == nil || len(st.Scan.Suggestions) != 1 || st.Scan.Suggestions[0].PlexPath != "Interstellar/Interstellar.mkv" {
 		t.Fatalf("unexpected state suggestions: %+v", st.Scan)
@@ -249,4 +252,33 @@ func TestHandleScanSurvivesRequestCancelAndRejectsConcurrent(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatalf("timed out waiting for scan to reach ready, phase=%s", svc.State().Phase)
+}
+
+func TestWebUIVersionEscapingAndDefault(t *testing.T) {
+	t.Run("escapes HTML in version string", func(t *testing.T) {
+		svc := service.New(service.Config{Version: `v1.0"><script>alert(1)</script>`, OutputDir: t.TempDir()}, stubDrive{}, stubMKV{}, stubCat{}, stubVerifier{})
+		defer svc.Shutdown()
+		srv := NewServer(svc)
+
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET / code=%d", rec.Code)
+		}
+		body := rec.Body.String()
+		if strings.Contains(body, "<script>alert(1)</script>") {
+			t.Fatalf("version string was not HTML-escaped in index page")
+		}
+		if !strings.Contains(body, "&lt;script&gt;alert(1)&lt;/script&gt;") {
+			t.Fatalf("expected escaped version string in index page")
+		}
+	})
+
+	t.Run("defaults to non-empty version when unset", func(t *testing.T) {
+		svc := service.New(service.Config{OutputDir: t.TempDir()}, stubDrive{}, stubMKV{}, stubCat{}, stubVerifier{})
+		defer svc.Shutdown()
+		if svc.Version() == "" || svc.State().Version == "" {
+			t.Fatalf("expected non-empty default version, got Version()=%q State().Version=%q", svc.Version(), svc.State().Version)
+		}
+	})
 }

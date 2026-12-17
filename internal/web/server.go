@@ -1,10 +1,12 @@
 package web
 
 import (
+	"bytes"
 	"embed"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html/template"
 	"io"
 	"net"
 	"net/http"
@@ -25,6 +27,8 @@ const maxJSONBodyBytes = 1 << 20 // 1 MiB
 
 //go:embed templates/index.html
 var templateFS embed.FS
+
+var indexTmpl = template.Must(template.ParseFS(templateFS, "templates/index.html"))
 
 // Server serves the embedded HTML UI and JSON/SSE API.
 type Server struct {
@@ -146,7 +150,10 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any, allowEmpty bool
 }
 
 func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	writeJSON(w, http.StatusOK, map[string]string{
+		"status":  "ok",
+		"version": s.svc.Version(),
+	})
 }
 
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
@@ -154,13 +161,18 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	b, err := templateFS.ReadFile("templates/index.html")
+	var buf bytes.Buffer
+	err := indexTmpl.Execute(&buf, struct {
+		Version string
+	}{
+		Version: s.svc.Version(),
+	})
 	if err != nil {
-		http.Error(w, "UI template missing", http.StatusInternalServerError)
+		http.Error(w, "UI template render failed", http.StatusInternalServerError)
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = w.Write(b)
+	_, _ = w.Write(buf.Bytes())
 }
 
 func (s *Server) handleState(w http.ResponseWriter, _ *http.Request) {

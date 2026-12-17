@@ -202,3 +202,14 @@ func TestParseFlagsAndConfigureGotifyPrecedenceAndValidation(t *testing.T) {
 		}
 	})
 }
+
+func TestParseFlagsVersionFlag(t *testing.T) {
+	var stderr bytes.Buffer
+	cfg, err := parseFlags([]string{"-version"}, envMap(nil), &stderr)
+	if err != nil {
+		t.Fatalf("parseFlags(-version) failed: %v", err)
+	}
+	if !cfg.showVersion {
+		t.Fatalf("expected showVersion=true, got false")
+	}
+}

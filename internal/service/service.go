@@ -18,12 +18,14 @@ import (
 	"gitlab.durp.info/durfy/apps/autoripper/internal/model"
 	"gitlab.durp.info/durfy/apps/autoripper/internal/notify"
 	"gitlab.durp.info/durfy/apps/autoripper/internal/plex"
+	"gitlab.durp.info/durfy/apps/autoripper/internal/version"
 )
 
 const notifyTimeout = 10 * time.Second
 
 // Config configures the Autoripper service.
 type Config struct {
+	Version      string
 	OutputDir    string
 	StagingDir   string // Optional staging root (defaults to OutputDir; useful for MakeMKV Flatpak).
 	RequestedDev string
@@ -68,6 +70,10 @@ func (s *Service) nextScanIDLocked() string {
 }
 
 func New(cfg Config, dm drive.Manager, mk makemkv.Runner, cat catalog.Client, ver plex.Verifier) *Service {
+	cfg.Version = strings.TrimSpace(cfg.Version)
+	if cfg.Version == "" {
+		cfg.Version = version.Current()
+	}
 	if cfg.PollInterval <= 0 {
 		cfg.PollInterval = 3 * time.Second
 	}
@@ -93,6 +99,7 @@ func New(cfg Config, dm drive.Manager, mk makemkv.Runner, cat catalog.Client, ve
 		instanceID:  instID,
 		subscribers: make(map[chan model.AppState]struct{}),
 		state: model.AppState{
+			Version:    cfg.Version,
 			InstanceID: instID,
 			Revision:   1,
 			Phase:      "idle",
@@ -105,6 +112,11 @@ func New(cfg Config, dm drive.Manager, mk makemkv.Runner, cat catalog.Client, ve
 		},
 	}
 	return s
+}
+
+// Version returns the configured application version string.
+func (s *Service) Version() string {
+	return s.cfg.Version
 }
 
 // Done returns a channel that is closed when Shutdown is called.

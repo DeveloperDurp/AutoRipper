@@ -205,6 +205,7 @@ type ProgressState struct {
 
 // AppState is the full snapshot pushed over /api/state and SSE /api/events.
 type AppState struct {
+	Version    string        `json:"version,omitempty"`
 	InstanceID string        `json:"instanceId,omitempty"`
 	Revision   uint64        `json:"revision,omitempty"`
 	Phase      string        `json:"phase"` // "idle", "scanning", "ready", "extracting", "done", "error"
