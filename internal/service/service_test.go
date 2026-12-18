@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -1870,6 +1872,816 @@ func TestServiceTVMazeFallbackAndMovieExclusion(t *testing.T) {
 		}
 		if st.Scan.Suggestions[0].Season != "3" || st.Scan.Suggestions[0].EpisodeTitle != "S3 Ep 1" || !st.Scan.Suggestions[0].Selected {
 			t.Fatalf("expected recovered S3 Ep 1 selected, got %+v", st.Scan.Suggestions[0])
+		}
+	})
+}
+
+type failOnTitleMKV struct {
+	info      makemkv.InfoResult
+	failTitle int
+}
+
+func (f *failOnTitleMKV) Info(_ context.Context, _ string) (makemkv.InfoResult, error) {
+	return f.info, nil
+}
+
+func (f *failOnTitleMKV) ExtractMKV(_ context.Context, _ string, titleIdx int, staging string, _ makemkv.ProgressFunc) (string, error) {
+	if titleIdx == f.failTitle {
+		return "", errors.New("optical read error on scratched sector")
+	}
+	outFile := filepath.Join(staging, fmt.Sprintf("title_t%02d.mkv", titleIdx))
+	if err := os.WriteFile(outFile, []byte("mock-mkv-data"), 0o644); err != nil {
+		return "", err
+	}
+	return `MSG:5005,128,1,"1 titles saved","%1 titles saved","1"`, nil
+}
+
+func makeSixEpDVDLayout() ([]model.Title, makemkv.InfoResult) {
+	var titles []model.Title
+	var playAllParts []uint64
+	for i := 1; i <= 6; i++ {
+		p1 := uint64(i*1000000 + 100000)
+		p2 := uint64(i*1000000 + 200000)
+		playAllParts = append(playAllParts, p1, p2)
+		titles = append(titles, model.Title{
+			Number:   i,
+			Seconds:  1320,
+			Chapters: 5,
+			Source:   fmt.Sprintf("%02d", i),
+			Parts:    []uint64{p1, p2},
+			CellSig:  fmt.Sprintf("vts01:%d-%d", i*2-1, i*2),
+		})
+	}
+	titles = append(titles, model.Title{
+		Number:   7,
+		Seconds:  7920,
+		Chapters: 12,
+		Source:   "07",
+		Parts:    playAllParts,
+		CellSig:  "vts01:1-12",
+	})
+	mkvTitles := make([]model.Title, 0, 6)
+	for i := 1; i <= 6; i++ {
+		mkvTitles = append(mkvTitles, model.Title{
+			Number:   i,
+			Seconds:  1320,
+			Chapters: 5,
+			Source:   fmt.Sprintf("%02d", i),
+		})
+	}
+	return titles, makemkv.InfoResult{
+		Label:  "SIX_EP_SHOW_S1",
+		Medium: "DVD",
+		Titles: mkvTitles,
+	}
+}
+
+func waitUntilIdleOrDoneOrError(t *testing.T, svc *Service) model.AppState {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		st := svc.State()
+		if st.Phase == "done" || st.Phase == "error" {
+			if err := svc.WaitWorkers(context.Background()); err != nil {
+				t.Fatalf("WaitWorkers: %v", err)
+			}
+			return svc.State()
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for extraction to finish, phase=%q", svc.State().Phase)
+	return model.AppState{}
+}
+
+func TestRescanAfterPartialFailureDoesNotIncrementEpisodeNumbers(t *testing.T) {
+	// Build an 18-episode TVMaze season guide (3 discs x 6 episodes).
+	var epEntries []catalog.EntryNode
+	for ep := 1; ep <= 18; ep++ {
+		epEntries = append(epEntries, catalog.EntryNode{
+			Item: &catalog.ItemNode{
+				Type:    "Episode",
+				Title:   fmt.Sprintf("Episode %d", ep),
+				Season:  "1",
+				Episode: strconv.Itoa(ep),
+			},
+		})
+	}
+	for ep := 1; ep <= 6; ep++ {
+		epEntries = append(epEntries, catalog.EntryNode{
+			Item: &catalog.ItemNode{
+				Type:    "Episode",
+				Title:   fmt.Sprintf("S2 Episode %d", ep),
+				Season:  "2",
+				Episode: strconv.Itoa(ep),
+			},
+		})
+	}
+
+	t.Run("same disc without disc number stays on E1..E6 across repeated errors, rescans, and reinsert", func(t *testing.T) {
+		outDir := t.TempDir()
+		dvdTitles, mkvInfo := makeSixEpDVDLayout()
+		var mu sync.Mutex
+		curProps := model.DriveProps{
+			Device:   "/dev/sr0",
+			DiskSeq:  "10",
+			FSUUID:   "disc1-uuid-aaa",
+			FSLabel:  "SIX_EP_SHOW_S1", // No Disc 1 tag in volume label!
+			IsDVD:    true,
+			HasMedia: true,
+		}
+		dm := &swappableDrive{
+			get: func() (model.DriveProps, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				return curProps, nil
+			},
+		}
+		mk := &failOnTitleMKV{info: mkvInfo, failTitle: 4}
+		cat := &fakeEpisodeFallbackCatalog{
+			fallbackNodes: []catalog.MediaNode{{
+				Title: "Six Ep Show",
+				Releases: []catalog.ReleaseNode{{
+					Title: "TVMaze Episode Guide",
+					Discs: []catalog.DiscNode{{Name: "Episode List", Titles: epEntries}},
+				}},
+			}},
+		}
+		svc := New(Config{OutputDir: outDir, AutoEject: false}, dm, mk, cat, fakeVerifier{})
+		defer svc.Shutdown()
+		svc.SetDVDReader(func(_ string) ([]model.Title, error) { return dvdTitles, nil })
+
+		// Scan 1: Disc 1 inserted.
+		if err := svc.Scan(context.Background(), ""); err != nil {
+			t.Fatalf("Scan 1 failed: %v", err)
+		}
+		st := svc.State()
+		// User maps titles 1..6 to E1..E6 and extracts; title #4 (E4) fails!
+		var items []model.ExtractItem
+		for i := 1; i <= 6; i++ {
+			items = append(items, model.ExtractItem{
+				TitleNumber:  i,
+				Kind:         "Episode",
+				Media:        "Six Ep Show",
+				Season:       "1",
+				Episode:      strconv.Itoa(i),
+				EpisodeTitle: fmt.Sprintf("Episode %d", i),
+			})
+		}
+		if err := svc.Extract(context.Background(), model.ExtractRequest{ScanID: st.Scan.ScanID, Items: items}); err != nil {
+			t.Fatalf("Extract 1 failed: %v", err)
+		}
+		afterExt1 := waitUntilIdleOrDoneOrError(t, svc)
+		if afterExt1.Phase != "error" || len(afterExt1.Progress.Completed) != 5 || len(afterExt1.Progress.Failed) != 1 {
+			t.Fatalf("expected 5 completed + 1 failed, got phase=%q completed=%d failed=%d", afterExt1.Phase, len(afterExt1.Progress.Completed), len(afterExt1.Progress.Failed))
+		}
+
+		// Rescan 1 (same disc still in drive): MUST stay on E1..E6, NEVER jump to E7..E12!
+		if err := svc.Scan(context.Background(), ""); err != nil {
+			t.Fatalf("Rescan 1 failed: %v", err)
+		}
+		rescan1 := svc.State()
+		for i := 0; i < 6; i++ {
+			sg := rescan1.Scan.Suggestions[i]
+			wantEp := strconv.Itoa(i + 1)
+			if sg.Episode != wantEp {
+				t.Fatalf("Rescan 1 row %d: got Episode %q, want %q (must not increment to E7+)", i, sg.Episode, wantEp)
+			}
+			wantExists := (i + 1) != 4
+			if sg.Exists != wantExists {
+				t.Fatalf("Rescan 1 row %d (ep %s): Exists=%v, want %v", i, wantEp, sg.Exists, wantExists)
+			}
+		}
+
+		// Retry extraction on the same disc (E1..E3,E5..E6 skip, E4 fails again), then Rescan 2!
+		if err := svc.Extract(context.Background(), model.ExtractRequest{ScanID: rescan1.Scan.ScanID, Items: items}); err != nil {
+			t.Fatalf("Extract 2 failed: %v", err)
+		}
+		afterExt2 := waitUntilIdleOrDoneOrError(t, svc)
+		if afterExt2.Phase != "error" || len(afterExt2.Progress.Skipped) != 5 || len(afterExt2.Progress.Failed) != 1 {
+			t.Fatalf("expected 5 skipped + 1 failed on retry, got %+v", afterExt2.Progress)
+		}
+
+		if err := svc.Scan(context.Background(), ""); err != nil {
+			t.Fatalf("Rescan 2 failed: %v", err)
+		}
+		rescan2 := svc.State()
+		for i := 0; i < 6; i++ {
+			sg := rescan2.Scan.Suggestions[i]
+			wantEp := strconv.Itoa(i + 1)
+			if sg.Episode != wantEp {
+				t.Fatalf("Rescan 2 row %d: got Episode %q, want %q (must not increment to E13+)", i, sg.Episode, wantEp)
+			}
+		}
+
+		// Simulate ejecting, wiping, and reinserting the EXACT same Disc 1 (new DiskSeq, same FSUUID).
+		mu.Lock()
+		curProps.DiskSeq = "11"
+		mu.Unlock()
+		if err := svc.Scan(context.Background(), ""); err != nil {
+			t.Fatalf("Rescan after clean/reinsert failed: %v", err)
+		}
+		rescan3 := svc.State()
+		if rescan3.Scan.Suggestions[0].Episode != "1" || rescan3.Scan.Suggestions[5].Episode != "6" {
+			t.Fatalf("reinsert same Disc 1 shifted episodes: first=%q last=%q", rescan3.Scan.Suggestions[0].Episode, rescan3.Scan.Suggestions[5].Episode)
+		}
+
+		// Relookup to Season 2 must NOT overwrite Season 2 with Season 1's remembered episodes.
+		if err := svc.Relookup(context.Background(), "Six Ep Show", 2); err != nil {
+			t.Fatalf("Relookup S2 failed: %v", err)
+		}
+		for i := 0; i < 6; i++ {
+			if svc.State().Scan.Suggestions[i].Season == "1" {
+				t.Fatalf("Relookup S2 row %d erroneously restored Season 1 history: %+v", i, svc.State().Scan.Suggestions[i])
+			}
+		}
+
+		// Now insert Disc 2 (different FSUUID and DiskSeq): MUST advance cleanly to E7..E12!
+		mu.Lock()
+		curProps = model.DriveProps{
+			Device:   "/dev/sr0",
+			DiskSeq:  "12",
+			FSUUID:   "disc2-uuid-bbb",
+			FSLabel:  "SIX_EP_SHOW_S1",
+			IsDVD:    true,
+			HasMedia: true,
+		}
+		mu.Unlock()
+		if err := svc.Scan(context.Background(), ""); err != nil {
+			t.Fatalf("Disc 2 scan failed: %v", err)
+		}
+		d2Scan := svc.State()
+		for i := 0; i < 6; i++ {
+			wantEp := strconv.Itoa(i + 7)
+			if d2Scan.Scan.Suggestions[i].Episode != wantEp {
+				t.Fatalf("Disc 2 row %d: got Episode %q, want %q", i, d2Scan.Scan.Suggestions[i].Episode, wantEp)
+			}
+		}
+
+		// Extract Disc 2 (E7..E12) with title #4 (E10) failing, then Rescan Disc 2:
+		// MUST stay on E7..E12 (NOT jump to E13..E18)!
+		var d2Items []model.ExtractItem
+		for i := 1; i <= 6; i++ {
+			ep := i + 6
+			d2Items = append(d2Items, model.ExtractItem{
+				TitleNumber:  i,
+				Kind:         "Episode",
+				Media:        "Six Ep Show",
+				Season:       "1",
+				Episode:      strconv.Itoa(ep),
+				EpisodeTitle: fmt.Sprintf("Episode %d", ep),
+			})
+		}
+		if err := svc.Extract(context.Background(), model.ExtractRequest{ScanID: d2Scan.Scan.ScanID, Items: d2Items}); err != nil {
+			t.Fatalf("Disc 2 extract failed: %v", err)
+		}
+		_ = waitUntilIdleOrDoneOrError(t, svc)
+
+		if err := svc.Scan(context.Background(), ""); err != nil {
+			t.Fatalf("Disc 2 rescan failed: %v", err)
+		}
+		d2Rescan := svc.State()
+		for i := 0; i < 6; i++ {
+			sg := d2Rescan.Scan.Suggestions[i]
+			wantEp := strconv.Itoa(i + 7)
+			if sg.Episode != wantEp {
+				t.Fatalf("Disc 2 rescan row %d: got Episode %q, want %q (must not jump to E13+)", i, sg.Episode, wantEp)
+			}
+			wantExists := (i + 7) != 10
+			if sg.Exists != wantExists {
+				t.Fatalf("Disc 2 rescan row %d (ep %s): Exists=%v, want %v", i, wantEp, sg.Exists, wantExists)
+			}
+		}
+
+		// Insert Disc 3 (different FSUUID and DiskSeq): MUST advance cleanly to E13..E18!
+		mu.Lock()
+		curProps = model.DriveProps{
+			Device:   "/dev/sr0",
+			DiskSeq:  "13",
+			FSUUID:   "disc3-uuid-ccc",
+			FSLabel:  "SIX_EP_SHOW_S1",
+			IsDVD:    true,
+			HasMedia: true,
+		}
+		mu.Unlock()
+		if err := svc.Scan(context.Background(), ""); err != nil {
+			t.Fatalf("Disc 3 scan failed: %v", err)
+		}
+		d3Scan := svc.State()
+		if d3Scan.Scan.Suggestions[0].Episode != "13" || d3Scan.Scan.Suggestions[5].Episode != "18" {
+			t.Fatalf("Disc 3 expected E13..E18, got first=%q last=%q", d3Scan.Scan.Suggestions[0].Episode, d3Scan.Scan.Suggestions[5].Episode)
+		}
+	})
+
+	t.Run("zero-DB Disc 1 stays on E1..E6 across partial failure and rescan", func(t *testing.T) {
+		outDir := t.TempDir()
+		dvdTitles, mkvInfo := makeSixEpDVDLayout()
+		dm := &fakeDriveManager{
+			props: model.DriveProps{
+				Device:    "/dev/sr0",
+				DiskSeq:   "20",
+				FSUUID:    "zerodb-disc1",
+				FSLabel:   "OBSCURE_ZERO_DB",
+				VolumeSet: "S1_D1",
+				IsDVD:     true,
+				HasMedia:  true,
+			},
+		}
+		mk := &failOnTitleMKV{info: mkvInfo, failTitle: 4}
+		svc := New(Config{OutputDir: outDir, AutoEject: false}, dm, mk, &fakeCatalog{}, fakeVerifier{})
+		defer svc.Shutdown()
+		svc.SetDVDReader(func(_ string) ([]model.Title, error) { return dvdTitles, nil })
+
+		if err := svc.Scan(context.Background(), ""); err != nil {
+			t.Fatalf("Scan 1 failed: %v", err)
+		}
+		st := svc.State()
+		if st.Scan.Suggestions[0].Episode != "1" || st.Scan.Suggestions[5].Episode != "6" {
+			t.Fatalf("initial zero-DB Disc 1 expected E1..E6, got %q..%q", st.Scan.Suggestions[0].Episode, st.Scan.Suggestions[5].Episode)
+		}
+
+		var items []model.ExtractItem
+		for i := 1; i <= 6; i++ {
+			items = append(items, model.ExtractItem{
+				TitleNumber:  i,
+				Kind:         "Episode",
+				Media:        "OBSCURE ZERO DB",
+				Season:       "1",
+				Episode:      strconv.Itoa(i),
+				EpisodeTitle: fmt.Sprintf("Ep %d", i),
+			})
+		}
+		if err := svc.Extract(context.Background(), model.ExtractRequest{ScanID: st.Scan.ScanID, Items: items}); err != nil {
+			t.Fatalf("Extract failed: %v", err)
+		}
+		_ = waitUntilIdleOrDoneOrError(t, svc)
+
+		if err := svc.Scan(context.Background(), ""); err != nil {
+			t.Fatalf("Rescan failed: %v", err)
+		}
+		rescan := svc.State()
+		for i := 0; i < 6; i++ {
+			sg := rescan.Scan.Suggestions[i]
+			wantEp := strconv.Itoa(i + 1)
+			if sg.Episode != wantEp {
+				t.Fatalf("zero-DB Disc 1 rescan row %d: got Episode %q, want %q", i, sg.Episode, wantEp)
+			}
+			wantExists := (i + 1) != 4
+			if sg.Exists != wantExists {
+				t.Fatalf("zero-DB Disc 1 rescan row %d (ep %s): Exists=%v, want %v", i, wantEp, sg.Exists, wantExists)
+			}
+		}
+	})
+
+	t.Run("trailing skipped jobs with preexisting files are flushed to history on failure", func(t *testing.T) {
+		outDir := t.TempDir()
+		s1Dir := filepath.Join(outDir, "Six Ep Show", "Season 01")
+		if err := os.MkdirAll(s1Dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		// Preexisting files before the first extraction in a fresh Service (simulating restart):
+		// E01..E03 and trailing E05..E06 already exist; E04 is missing.
+		for _, ep := range []int{1, 2, 3, 5, 6} {
+			name := fmt.Sprintf("Six Ep Show - S01e%02d - Episode %d.mkv", ep, ep)
+			if err := os.WriteFile(filepath.Join(s1Dir, name), []byte("ok"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		dvdTitles, mkvInfo := makeSixEpDVDLayout()
+		dm := &fakeDriveManager{
+			props: model.DriveProps{
+				Device:   "/dev/sr0",
+				DiskSeq:  "30",
+				FSUUID:   "trailing-skip-disc1",
+				FSLabel:  "SIX_EP_SHOW_S1",
+				IsDVD:    true,
+				HasMedia: true,
+			},
+		}
+		mk := &failOnTitleMKV{info: mkvInfo, failTitle: 4}
+		cat := &fakeEpisodeFallbackCatalog{
+			fallbackNodes: []catalog.MediaNode{{
+				Title: "Six Ep Show",
+				Releases: []catalog.ReleaseNode{{
+					Title: "TVMaze Episode Guide",
+					Discs: []catalog.DiscNode{{Name: "Episode List", Titles: epEntries}},
+				}},
+			}},
+		}
+		svc := New(Config{OutputDir: outDir, AutoEject: false}, dm, mk, cat, fakeVerifier{})
+		defer svc.Shutdown()
+		svc.SetDVDReader(func(_ string) ([]model.Title, error) { return dvdTitles, nil })
+
+		if err := svc.Scan(context.Background(), ""); err != nil {
+			t.Fatalf("Scan 1 failed: %v", err)
+		}
+		var items []model.ExtractItem
+		for i := 1; i <= 6; i++ {
+			items = append(items, model.ExtractItem{
+				TitleNumber:  i,
+				Kind:         "Episode",
+				Media:        "Six Ep Show",
+				Season:       "1",
+				Episode:      strconv.Itoa(i),
+				EpisodeTitle: fmt.Sprintf("Episode %d", i),
+			})
+		}
+		if err := svc.Extract(context.Background(), model.ExtractRequest{ScanID: svc.State().Scan.ScanID, Items: items}); err != nil {
+			t.Fatalf("Extract failed: %v", err)
+		}
+		after := waitUntilIdleOrDoneOrError(t, svc)
+		if after.Phase != "error" || len(after.Progress.Skipped) != 5 || len(after.Progress.Failed) != 1 {
+			t.Fatalf("expected 5 skipped + 1 failed, got %+v", after.Progress)
+		}
+
+		// Rescan must have flushed trailing skips E05..E06 so it stays on E01..E06, NOT E07..E12!
+		if err := svc.Scan(context.Background(), ""); err != nil {
+			t.Fatalf("Rescan failed: %v", err)
+		}
+		rescan := svc.State()
+		for i := 0; i < 6; i++ {
+			wantEp := strconv.Itoa(i + 1)
+			if rescan.Scan.Suggestions[i].Episode != wantEp {
+				t.Fatalf("trailing-skip rescan row %d: got Episode %q, want %q", i, rescan.Scan.Suggestions[i].Episode, wantEp)
+			}
+		}
+	})
+
+	t.Run("E04-only retry with preexisting E01-03, E05-06, and E07-12 never emits E07-18 on rescan", func(t *testing.T) {
+		outDir := t.TempDir()
+		s1Dir := filepath.Join(outDir, "Six Ep Show", "Season 01")
+		if err := os.MkdirAll(s1Dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, ep := range []int{1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12} {
+			name := fmt.Sprintf("Six Ep Show - S01e%02d - Episode %d.mkv", ep, ep)
+			if err := os.WriteFile(filepath.Join(s1Dir, name), []byte("ok"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		dvdTitles, mkvInfo := makeSixEpDVDLayout()
+		dm := &fakeDriveManager{
+			props: model.DriveProps{
+				Device:   "/dev/sr0",
+				DiskSeq:  "31",
+				FSUUID:   "e04-only-retry-disc1",
+				FSLabel:  "SIX_EP_SHOW_S1",
+				IsDVD:    true,
+				HasMedia: true,
+			},
+		}
+		mk := &failOnTitleMKV{info: mkvInfo, failTitle: 4}
+		cat := &fakeEpisodeFallbackCatalog{
+			fallbackNodes: []catalog.MediaNode{{
+				Title: "Six Ep Show",
+				Releases: []catalog.ReleaseNode{{
+					Title: "TVMaze Episode Guide",
+					Discs: []catalog.DiscNode{{Name: "Episode List", Titles: epEntries}},
+				}},
+			}},
+		}
+		svc := New(Config{OutputDir: outDir, AutoEject: false}, dm, mk, cat, fakeVerifier{})
+		defer svc.Shutdown()
+		svc.SetDVDReader(func(_ string) ([]model.Title, error) { return dvdTitles, nil })
+
+		if err := svc.Scan(context.Background(), ""); err != nil {
+			t.Fatalf("Scan 1 failed: %v", err)
+		}
+		// Submit ONLY E04 (e.g. after Apply Sequence unchecked preexisting E01-03 and E05-06).
+		if err := svc.Extract(context.Background(), model.ExtractRequest{
+			ScanID: svc.State().Scan.ScanID,
+			Items: []model.ExtractItem{{
+				TitleNumber:  4,
+				Kind:         "Episode",
+				Media:        "Six Ep Show",
+				Season:       "1",
+				Episode:      "4",
+				EpisodeTitle: "Episode 4",
+			}},
+		}); err != nil {
+			t.Fatalf("E04-only Extract failed: %v", err)
+		}
+		after := waitUntilIdleOrDoneOrError(t, svc)
+		if after.Phase != "error" || len(after.Progress.Failed) != 1 {
+			t.Fatalf("expected 1 failure on E04-only retry, got %+v", after.Progress)
+		}
+
+		if err := svc.Scan(context.Background(), ""); err != nil {
+			t.Fatalf("Rescan after E04-only failure failed: %v", err)
+		}
+		rescan := svc.State()
+		if rescan.Scan.Suggestions[3].Episode != "4" {
+			t.Fatalf("expected title #4 anchored at E04, got %+v", rescan.Scan.Suggestions[3])
+		}
+		for i := 0; i < 6; i++ {
+			ep := rescan.Scan.Suggestions[i].Episode
+			if ep != "" && ep != strconv.Itoa(i+1) {
+				t.Fatalf("rescan row %d erroneously suggested E%s (must not advance to E07-12): %+v", i, ep, rescan.Scan.Suggestions[i])
+			}
+		}
+	})
+
+	t.Run("incomplete E13-18 runtime catalog never overrides confirmed E04 history on unlabeled disc", func(t *testing.T) {
+		outDir := t.TempDir()
+		s1Dir := filepath.Join(outDir, "Six Ep Show", "Season 01")
+		if err := os.MkdirAll(s1Dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, ep := range []int{1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12} {
+			name := fmt.Sprintf("Six Ep Show - S01e%02d - Episode %d.mkv", ep, ep)
+			if err := os.WriteFile(filepath.Join(s1Dir, name), []byte("ok"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		dvdTitles, mkvInfo := makeSixEpDVDLayout()
+		dm := &fakeDriveManager{
+			props: model.DriveProps{
+				Device:   "/dev/sr0",
+				DiskSeq:  "32",
+				FSUUID:   "incomplete-runtime-e13-18",
+				FSLabel:  "SIX_EP_SHOW_S1",
+				IsDVD:    true,
+				HasMedia: true,
+			},
+		}
+		mk := &failOnTitleMKV{info: mkvInfo, failTitle: 4}
+		// Primary catalog contains ONLY E13..E18 with matching 22:00 flat runtimes.
+		var e13to18 []catalog.EntryNode
+		for ep := 13; ep <= 18; ep++ {
+			e13to18 = append(e13to18, catalog.EntryNode{
+				Duration: "0:22:00",
+				Item:     &catalog.ItemNode{Type: "Episode", Title: fmt.Sprintf("Episode %d", ep), Season: "1", Episode: strconv.Itoa(ep)},
+			})
+		}
+		cat := &fakeCatalog{
+			nodes: []catalog.MediaNode{{
+				Title:    "Six Ep Show",
+				Releases: []catalog.ReleaseNode{{Discs: []catalog.DiscNode{{Name: "Disc 3", Titles: e13to18}}}},
+			}},
+		}
+		svc := New(Config{OutputDir: outDir, AutoEject: false}, dm, mk, cat, fakeVerifier{})
+		defer svc.Shutdown()
+		svc.SetDVDReader(func(_ string) ([]model.Title, error) { return dvdTitles, nil })
+
+		if err := svc.Scan(context.Background(), ""); err != nil {
+			t.Fatalf("Scan 1 failed: %v", err)
+		}
+		if err := svc.Extract(context.Background(), model.ExtractRequest{
+			ScanID: svc.State().Scan.ScanID,
+			Items: []model.ExtractItem{{
+				TitleNumber:  4,
+				Kind:         "Episode",
+				Media:        "Six Ep Show",
+				Season:       "1",
+				Episode:      "4",
+				EpisodeTitle: "Episode 4",
+			}},
+		}); err != nil {
+			t.Fatalf("E04-only Extract failed: %v", err)
+		}
+		_ = waitUntilIdleOrDoneOrError(t, svc)
+
+		if err := svc.Scan(context.Background(), ""); err != nil {
+			t.Fatalf("Rescan failed: %v", err)
+		}
+		rescan := svc.State()
+		if rescan.Scan.Suggestions[3].Episode != "4" || !rescan.Scan.Suggestions[3].FromDiscHistory {
+			t.Fatalf("expected title #4 anchored at confirmed E04, got %+v", rescan.Scan.Suggestions[3])
+		}
+		for i := 0; i < 6; i++ {
+			sg := rescan.Scan.Suggestions[i]
+			if sg.Selected {
+				t.Fatalf("rescan row %d must not auto-select E13-18 over confirmed E04 history: %+v", i, sg)
+			}
+			if sg.Episode != "" && sg.Episode != strconv.Itoa(i+1) {
+				t.Fatalf("rescan row %d erroneously suggested E%s over confirmed E04 history: %+v", i, sg.Episode, sg)
+			}
+		}
+	})
+
+	t.Run("history never restores native DVD title numbers across MakeMKV fallback scan mode", func(t *testing.T) {
+		outDir := t.TempDir()
+		dvdTitles, _ := makeSixEpDVDLayout()
+		// MakeMKV fallback uses 0-based indices where physical title 5 becomes MakeMKV index 4.
+		mkvFallbackInfo := makemkv.InfoResult{
+			Label:  "SIX_EP_SHOW_S1",
+			Medium: "DVD",
+			Titles: []model.Title{
+				{Number: 0, Seconds: 1320, Chapters: 5, Source: "01"},
+				{Number: 1, Seconds: 1320, Chapters: 5, Source: "02"},
+				{Number: 2, Seconds: 1320, Chapters: 5, Source: "03"},
+				{Number: 3, Seconds: 1320, Chapters: 5, Source: "04"},
+				{Number: 4, Seconds: 1320, Chapters: 5, Source: "05"},
+				{Number: 5, Seconds: 1320, Chapters: 5, Source: "06"},
+			},
+		}
+		dm := &fakeDriveManager{
+			props: model.DriveProps{
+				Device:   "/dev/sr0",
+				DiskSeq:  "40",
+				FSUUID:   "mode-switch-disc1",
+				FSLabel:  "SIX_EP_SHOW_S1",
+				IsDVD:    true,
+				HasMedia: true,
+			},
+		}
+		// Title 4 maps to MakeMKV index 3 (source "04") and fails.
+		mk := &failOnTitleMKV{info: mkvFallbackInfo, failTitle: 3}
+		svc := New(Config{OutputDir: outDir, AutoEject: false}, dm, mk, &fakeCatalog{}, fakeVerifier{})
+		defer svc.Shutdown()
+		failIFO := false
+		svc.SetDVDReader(func(_ string) ([]model.Title, error) {
+			if failIFO {
+				return nil, errors.New("IFO read error")
+			}
+			return dvdTitles, nil
+		})
+
+		if err := svc.Scan(context.Background(), ""); err != nil {
+			t.Fatalf("Native DVD scan failed: %v", err)
+		}
+		var items []model.ExtractItem
+		for i := 1; i <= 6; i++ {
+			items = append(items, model.ExtractItem{
+				TitleNumber:  i,
+				Kind:         "Episode",
+				Media:        "Six Ep Show",
+				Season:       "1",
+				Episode:      strconv.Itoa(i),
+				EpisodeTitle: fmt.Sprintf("Episode %d", i),
+			})
+		}
+		if err := svc.Extract(context.Background(), model.ExtractRequest{ScanID: svc.State().Scan.ScanID, Items: items}); err != nil {
+			t.Fatalf("Extract failed: %v", err)
+		}
+		_ = waitUntilIdleOrDoneOrError(t, svc)
+
+		// Now native IFO read fails on rescan -> falls back to MakeMKV (NativeDVD=false).
+		// MakeMKV title #4 has source "05" (physical title 5) and MUST NOT be tagged as E04!
+		failIFO = true
+		if err := svc.Scan(context.Background(), ""); err != nil {
+			t.Fatalf("MakeMKV fallback rescan failed: %v", err)
+		}
+		rescan := svc.State()
+		if rescan.Scan.NativeDVD {
+			t.Fatal("expected MakeMKV fallback scan with NativeDVD=false")
+		}
+		for _, sg := range rescan.Scan.Suggestions {
+			if sg.Title.Number == 4 && sg.Episode == "4" {
+				t.Fatalf("MakeMKV index 4 (source %q) was erroneously restored with native DVD title 4 mapping E04: %+v", sg.Title.Source, sg)
+			}
+		}
+	})
+
+	t.Run("live SeasonEpisodes existence honors full span coverage in both directions", func(t *testing.T) {
+		// Direction 1: publishing combined E01-02 marks separate E01 and E02 picker entries Exists=true.
+		outDir1 := t.TempDir()
+		dm1 := &fakeDriveManager{
+			props: model.DriveProps{Device: "/dev/sr0", DiskSeq: "50", FSUUID: "span-1", FSLabel: "SPAN_SHOW_S1", IsBluRay: true, HasMedia: true},
+		}
+		mk1 := &fakeMKV{
+			info: makemkv.InfoResult{
+				Label:  "SPAN_SHOW_S1",
+				Medium: "Blu-ray disc",
+				Titles: []model.Title{{Number: 0, Seconds: 2600, Chapters: 10, Source: "00001.mpls"}},
+			},
+		}
+		cat1 := &fakeEpisodeFallbackCatalog{
+			fallbackNodes: []catalog.MediaNode{{
+				Title: "Span Show",
+				Releases: []catalog.ReleaseNode{{
+					Title: "TVMaze Episode Guide",
+					Discs: []catalog.DiscNode{{
+						Name: "Episode List",
+						Titles: []catalog.EntryNode{
+							{Item: &catalog.ItemNode{Type: "Episode", Title: "Part 1", Season: "1", Episode: "1"}},
+							{Item: &catalog.ItemNode{Type: "Episode", Title: "Part 2", Season: "1", Episode: "2"}},
+							{Item: &catalog.ItemNode{Type: "Episode", Title: "Ep 3", Season: "1", Episode: "3"}},
+						},
+					}},
+				}},
+			}},
+		}
+		svc1 := New(Config{OutputDir: outDir1, AutoEject: false}, dm1, mk1, cat1, fakeVerifier{})
+		defer svc1.Shutdown()
+		if err := svc1.Scan(context.Background(), ""); err != nil {
+			t.Fatalf("Scan 1 failed: %v", err)
+		}
+		if err := svc1.Extract(context.Background(), model.ExtractRequest{
+			ScanID: svc1.State().Scan.ScanID,
+			Items:  []model.ExtractItem{{TitleNumber: 0, Kind: "Episode", Media: "Span Show", Season: "1", Episode: "1-2", EpisodeTitle: "Double Feature"}},
+		}); err != nil {
+			t.Fatalf("Extract 1 failed: %v", err)
+		}
+		st1 := waitUntilIdleOrDoneOrError(t, svc1)
+		if !st1.Scan.SeasonEpisodes[0].Exists || !st1.Scan.SeasonEpisodes[1].Exists || st1.Scan.SeasonEpisodes[2].Exists {
+			t.Fatalf("expected E01 and E02 Exists=true and E03 Exists=false after publishing E01-02, got %+v", st1.Scan.SeasonEpisodes)
+		}
+
+		// Direction 2: publishing E01 then E02 marks combined E01-02 Exists=true only once both exist.
+		outDir2 := t.TempDir()
+		mk2 := &fakeMKV{
+			info: makemkv.InfoResult{
+				Label:  "SPAN_SHOW_S1",
+				Medium: "Blu-ray disc",
+				Titles: []model.Title{
+					{Number: 0, Seconds: 1300, Chapters: 5, Source: "00001.mpls"},
+					{Number: 1, Seconds: 1300, Chapters: 5, Source: "00002.mpls"},
+				},
+			},
+		}
+		cat2 := &fakeEpisodeFallbackCatalog{
+			fallbackNodes: []catalog.MediaNode{{
+				Title: "Span Show",
+				Releases: []catalog.ReleaseNode{{
+					Title: "TVMaze Episode Guide",
+					Discs: []catalog.DiscNode{{
+						Name: "Episode List",
+						Titles: []catalog.EntryNode{
+							{Item: &catalog.ItemNode{Type: "Episode", Title: "Two-Part Premiere", Season: "1", Episode: "1-2"}},
+						},
+					}},
+				}},
+			}},
+		}
+		svc2 := New(Config{OutputDir: outDir2, AutoEject: false}, dm1, mk2, cat2, fakeVerifier{})
+		defer svc2.Shutdown()
+		if err := svc2.Scan(context.Background(), ""); err != nil {
+			t.Fatalf("Scan 2 failed: %v", err)
+		}
+		if err := svc2.Extract(context.Background(), model.ExtractRequest{
+			ScanID: svc2.State().Scan.ScanID,
+			Items:  []model.ExtractItem{{TitleNumber: 0, Kind: "Episode", Media: "Span Show", Season: "1", Episode: "1", EpisodeTitle: "Part 1"}},
+		}); err != nil {
+			t.Fatalf("Extract E01 failed: %v", err)
+		}
+		st2a := waitUntilIdleOrDoneOrError(t, svc2)
+		if st2a.Scan.SeasonEpisodes[0].Exists {
+			t.Fatalf("combined E01-02 must stay Exists=false when only E01 was published: %+v", st2a.Scan.SeasonEpisodes)
+		}
+		if err := svc2.Extract(context.Background(), model.ExtractRequest{
+			ScanID: st2a.Scan.ScanID,
+			Items:  []model.ExtractItem{{TitleNumber: 1, Kind: "Episode", Media: "Span Show", Season: "1", Episode: "2", EpisodeTitle: "Part 2"}},
+		}); err != nil {
+			t.Fatalf("Extract E02 failed: %v", err)
+		}
+		st2b := waitUntilIdleOrDoneOrError(t, svc2)
+		if !st2b.Scan.SeasonEpisodes[0].Exists {
+			t.Fatalf("combined E01-02 must become Exists=true once both E01 and E02 are published: %+v", st2b.Scan.SeasonEpisodes)
+		}
+
+		// Direction 3: Season 00 specials combined range (S00E01 then S00E02 -> combined S00E01-02 Exists=true).
+		outDir3 := t.TempDir()
+		dm3 := &fakeDriveManager{
+			props: model.DriveProps{Device: "/dev/sr0", DiskSeq: "51", FSUUID: "span-s00", FSLabel: "SPECIALS_SHOW", IsBluRay: true, HasMedia: true},
+		}
+		mk3 := &fakeMKV{
+			info: makemkv.InfoResult{
+				Label:  "SPECIALS_SHOW",
+				Medium: "Blu-ray disc",
+				Titles: []model.Title{
+					{Number: 0, Seconds: 1300, Chapters: 5, Source: "00001.mpls"},
+					{Number: 1, Seconds: 1300, Chapters: 5, Source: "00002.mpls"},
+				},
+			},
+		}
+		cat3 := &fakeCatalog{
+			nodes: []catalog.MediaNode{{
+				Title: "Specials Show",
+				Releases: []catalog.ReleaseNode{{
+					Title: "Specials Blu-ray",
+					Discs: []catalog.DiscNode{{
+						Name: "Specials Disc",
+						Titles: []catalog.EntryNode{
+							{Duration: "0:43:00", Item: &catalog.ItemNode{Type: "Episode", Title: "Holiday Two-Parter", Season: "00", Episode: "1-2"}},
+						},
+					}},
+				}},
+			}},
+		}
+		svc3 := New(Config{OutputDir: outDir3, AutoEject: false}, dm3, mk3, cat3, fakeVerifier{})
+		defer svc3.Shutdown()
+		if err := svc3.Scan(context.Background(), ""); err != nil {
+			t.Fatalf("Scan S00 failed: %v", err)
+		}
+		if err := svc3.Extract(context.Background(), model.ExtractRequest{
+			ScanID: svc3.State().Scan.ScanID,
+			Items:  []model.ExtractItem{{TitleNumber: 0, Kind: "Episode", Media: "Specials Show", Season: "0", Episode: "1", EpisodeTitle: "Holiday Part 1"}},
+		}); err != nil {
+			t.Fatalf("Extract S00E01 failed: %v", err)
+		}
+		st3a := waitUntilIdleOrDoneOrError(t, svc3)
+		if st3a.Scan.SeasonEpisodes[0].Exists {
+			t.Fatalf("combined S00E01-02 must stay Exists=false when only S00E01 exists: %+v", st3a.Scan.SeasonEpisodes)
+		}
+		if err := svc3.Extract(context.Background(), model.ExtractRequest{
+			ScanID: st3a.Scan.ScanID,
+			Items:  []model.ExtractItem{{TitleNumber: 1, Kind: "Episode", Media: "Specials Show", Season: "0", Episode: "2", EpisodeTitle: "Holiday Part 2"}},
+		}); err != nil {
+			t.Fatalf("Extract S00E02 failed: %v", err)
+		}
+		st3b := waitUntilIdleOrDoneOrError(t, svc3)
+		if !st3b.Scan.SeasonEpisodes[0].Exists {
+			t.Fatalf("combined S00E01-02 must become Exists=true once both S00E01 and S00E02 are published: %+v", st3b.Scan.SeasonEpisodes)
 		}
 	})
 }

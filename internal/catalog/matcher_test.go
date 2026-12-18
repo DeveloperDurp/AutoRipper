@@ -245,6 +245,15 @@ func TestParseDiscNumberOrdinals(t *testing.T) {
 		"Disc One":               1,
 		"Season Five Disc Four":  4,
 		"The Office: Disk Three": 3,
+		"Show (Disc 1)":          1,
+		"SHOW_DISC-1":            1,
+		"Show Disc #2":           2,
+		"SHOW.DISC.3":            3,
+		"SHOW_S1-D1":             1,
+		"SHOW_S1DISC1":           1,
+		"SHOW_S1DISK2":           2,
+		"R2-D2":                  0,
+		"BD1":                    0,
 		"Season 2":               0,
 	}
 	for in, want := range cases {
@@ -1172,5 +1181,233 @@ func TestParseEpisodeSpanBoundsAndPickerSkipsInvalidDurations(t *testing.T) {
 	_, eps := ExtractSeasonEpisodes(nodes, 1, "")
 	if len(eps) != 2 || eps[0].Title != "Good One" || eps[1].Title != "Good Two" {
 		t.Fatalf("expected valid TVMaze entries to win picker over invalid durations, got %+v", eps)
+	}
+}
+
+func TestDisc1NeverIncrementsPastExistingEpisodesInZeroDBOrFlatFallback(t *testing.T) {
+	// 1. Zero-DB Play All Disc 1 with 6 episodes where E01..E03 and E05..E06 already exist on disk
+	// (e.g. E04 failed on an earlier rip): must stay anchored at E01..E06, NOT jump to E07..E12!
+	var titles []model.Title
+	for i := 1; i <= 6; i++ {
+		titles = append(titles, model.Title{Number: i, Seconds: 1320, Chapters: 5, Source: "0" + string(rune('0'+i))})
+	}
+	titles = append(titles, model.Title{Number: 7, Seconds: 7920, Chapters: 30, Source: "07"})
+	order := titles[:6]
+
+	existing := map[int]bool{1: true, 2: true, 3: true, 5: true, 6: true}
+	sugs := BuildSuggestionsWithOptions(titles, order, 7, make(Choices), BuildOptions{
+		Label:            "SIX_EP_SHOW_S1_D1",
+		FallbackMedia:    "Six Ep Show",
+		Season:           1,
+		DiscNumber:       1,
+		ExistingEpisodes: existing,
+	})
+	for i := 0; i < 6; i++ {
+		wantEp := string(rune('1' + i))
+		if sugs[i].Episode != wantEp {
+			t.Fatalf("zero-DB Disc 1 row %d: got episode %q, want %q", i, sugs[i].Episode, wantEp)
+		}
+		wantExists := (i + 1) != 4
+		if sugs[i].Exists != wantExists {
+			t.Fatalf("zero-DB Disc 1 row %d (ep %s): Exists=%v, want %v", i, wantEp, sugs[i].Exists, wantExists)
+		}
+	}
+
+	// 2. Flat-runtime catalog missing Episode 1 (only has E07..E18) with DiscNumber=1 and
+	// E01..E06 already on disk: Disc 1 must NOT fall through to ExistingEpisodes and map onto E07..E12!
+	var entries []EntryNode
+	for ep := 7; ep <= 18; ep++ {
+		entries = append(entries, EntryNode{
+			Duration: "0:22:00",
+			Item:     &ItemNode{Type: "Episode", Title: "Ep", Season: "1", Episode: string(rune('0'+ep/10)) + string(rune('0'+ep%10))},
+		})
+	}
+	nodes := []MediaNode{{
+		Title:    "Six Ep Show",
+		Releases: []ReleaseNode{{Discs: []DiscNode{{Name: "Disc 2-3", Titles: entries}}}},
+	}}
+	ch := MatchCatalogWithOptions(nodes, titles, order, MatchOptions{
+		Season:           1,
+		DiscNumber:       1,
+		PlayAllNum:       7,
+		NativeDVD:        true,
+		ExistingEpisodes: existing,
+	})
+	sugs2 := BuildSuggestionsWithOptions(titles, order, 7, ch, BuildOptions{
+		Label:            "SIX_EP_SHOW_S1_D1",
+		FallbackMedia:    "Six Ep Show",
+		Season:           1,
+		DiscNumber:       1,
+		ExistingEpisodes: existing,
+	})
+	for i := 0; i < 6; i++ {
+		if sugs2[i].Episode == "7" || sugs2[i].Episode == "07" || sugs2[i].Episode == "13" {
+			t.Fatalf("Disc 1 row %d erroneously jumped to episode %q: %+v", i, sugs2[i].Episode, sugs2[i])
+		}
+	}
+
+	// 3. Incomplete catalog containing ONLY a single 6-episode window (E07..E12) with matching
+	// runtimes: Disc 1 must NOT promote that sole window to RankFlatLikely!
+	singleWindowNodes := []MediaNode{{
+		Title:    "Six Ep Show",
+		Releases: []ReleaseNode{{Discs: []DiscNode{{Name: "Disc 2", Titles: entries[:6]}}}},
+	}}
+	ch3 := MatchCatalogWithOptions(singleWindowNodes, titles, order, MatchOptions{
+		Season:     1,
+		DiscNumber: 1,
+		PlayAllNum: 7,
+		NativeDVD:  true,
+	})
+	if len(ch3) != 0 {
+		t.Fatalf("Disc 1 must not match a sole E07..E12 runtime window, got %+v", ch3)
+	}
+
+	// 4. Native DVD catalog disc labeled Disc 2 (E07..E12) with matching numeric SourceFile
+	// values: Disc 1 must NOT auto-select E07..E12 via matchDVDSources!
+	var dvdSourceEntries []EntryNode
+	for i := 0; i < 6; i++ {
+		ep := 7 + i
+		dvdSourceEntries = append(dvdSourceEntries, EntryNode{
+			SourceFile: "0" + string(rune('1'+i)),
+			Duration:   "0:22:00",
+			Item:       &ItemNode{Type: "Episode", Title: "Ep", Season: "1", Episode: string(rune('0'+ep/10)) + string(rune('0'+ep%10))},
+		})
+	}
+	dvdDisc2Nodes := []MediaNode{{
+		Title:    "Six Ep Show",
+		Releases: []ReleaseNode{{Discs: []DiscNode{{Name: "Disc 2", Titles: dvdSourceEntries}}}},
+	}}
+	ch4 := MatchCatalogWithOptions(dvdDisc2Nodes, titles, order, MatchOptions{
+		Season:     1,
+		DiscNumber: 1,
+		PlayAllNum: 7,
+		NativeDVD:  true,
+	})
+	if len(ch4) != 0 {
+		t.Fatalf("Disc 1 must not match Disc 2 via native DVD source matching, got %+v", ch4)
+	}
+	// Even if the catalog disc omits a disc number in its name, Disc 1 must not match E07..E12.
+	dvdDisc2Nodes[0].Releases[0].Discs[0].Name = "Season 1"
+	ch5 := MatchCatalogWithOptions(dvdDisc2Nodes, titles, order, MatchOptions{
+		Season:     1,
+		DiscNumber: 1,
+		PlayAllNum: 7,
+		NativeDVD:  true,
+	})
+	if len(ch5) != 0 {
+		t.Fatalf("Disc 1 must not match unnamed E07..E12 DVD catalog disc, got %+v", ch5)
+	}
+
+	// 5. Distinct runtimes (22:00..22:25 in 5s increments) matching Disc 2 (E07..E12):
+	// Disc 1 must NOT match via matchDiscRuntimes or matchRuns!
+	distinctTitles := []model.Title{
+		{Number: 1, Seconds: 1320, Chapters: 5, Source: "01"},
+		{Number: 2, Seconds: 1325, Chapters: 5, Source: "02"},
+		{Number: 3, Seconds: 1330, Chapters: 5, Source: "03"},
+		{Number: 4, Seconds: 1335, Chapters: 5, Source: "04"},
+		{Number: 5, Seconds: 1340, Chapters: 5, Source: "05"},
+		{Number: 6, Seconds: 1345, Chapters: 5, Source: "06"},
+		{Number: 7, Seconds: 7995, Chapters: 30, Source: "07"},
+	}
+	distinctDisc2Nodes := []MediaNode{{
+		Title: "Six Ep Show",
+		Releases: []ReleaseNode{{Discs: []DiscNode{{
+			Name: "Disc 2",
+			Titles: []EntryNode{
+				{SourceFile: "01", Duration: "0:22:00", Item: &ItemNode{Type: "Episode", Title: "Ep 7", Season: "1", Episode: "7"}},
+				{SourceFile: "02", Duration: "0:22:05", Item: &ItemNode{Type: "Episode", Title: "Ep 8", Season: "1", Episode: "8"}},
+				{SourceFile: "03", Duration: "0:22:10", Item: &ItemNode{Type: "Episode", Title: "Ep 9", Season: "1", Episode: "9"}},
+				{SourceFile: "04", Duration: "0:22:15", Item: &ItemNode{Type: "Episode", Title: "Ep 10", Season: "1", Episode: "10"}},
+				{SourceFile: "05", Duration: "0:22:20", Item: &ItemNode{Type: "Episode", Title: "Ep 11", Season: "1", Episode: "11"}},
+				{SourceFile: "06", Duration: "0:22:25", Item: &ItemNode{Type: "Episode", Title: "Ep 12", Season: "1", Episode: "12"}},
+			},
+		}}}},
+	}}
+	if ch6 := MatchCatalogWithOptions(distinctDisc2Nodes, distinctTitles, distinctTitles[:6], MatchOptions{
+		Season:     1,
+		DiscNumber: 1,
+		PlayAllNum: 7,
+		NativeDVD:  true,
+	}); len(ch6) != 0 {
+		t.Fatalf("Disc 1 must not match Disc 2 via matchDiscRuntimes/matchRuns, got %+v", ch6)
+	}
+
+	// 6. Five equal runtimes (22:00) + one 22:05 matching Disc 2 (E07..E12):
+	// Disc 1 must NOT match via matchRuns!
+	runTitles := []model.Title{
+		{Number: 1, Seconds: 1320, Chapters: 5, Source: "01"},
+		{Number: 2, Seconds: 1320, Chapters: 5, Source: "02"},
+		{Number: 3, Seconds: 1320, Chapters: 5, Source: "03"},
+		{Number: 4, Seconds: 1320, Chapters: 5, Source: "04"},
+		{Number: 5, Seconds: 1320, Chapters: 5, Source: "05"},
+		{Number: 6, Seconds: 1325, Chapters: 5, Source: "06"},
+		{Number: 7, Seconds: 7925, Chapters: 30, Source: "07"},
+	}
+	runDisc2Nodes := []MediaNode{{
+		Title: "Six Ep Show",
+		Releases: []ReleaseNode{{Discs: []DiscNode{{
+			Name: "Disc 2",
+			Titles: []EntryNode{
+				{Duration: "0:22:00", Item: &ItemNode{Type: "Episode", Title: "Ep 7", Season: "1", Episode: "7"}},
+				{Duration: "0:22:00", Item: &ItemNode{Type: "Episode", Title: "Ep 8", Season: "1", Episode: "8"}},
+				{Duration: "0:22:00", Item: &ItemNode{Type: "Episode", Title: "Ep 9", Season: "1", Episode: "9"}},
+				{Duration: "0:22:00", Item: &ItemNode{Type: "Episode", Title: "Ep 10", Season: "1", Episode: "10"}},
+				{Duration: "0:22:00", Item: &ItemNode{Type: "Episode", Title: "Ep 11", Season: "1", Episode: "11"}},
+				{Duration: "0:22:05", Item: &ItemNode{Type: "Episode", Title: "Ep 12", Season: "1", Episode: "12"}},
+			},
+		}}}},
+	}}
+	if ch7 := MatchCatalogWithOptions(runDisc2Nodes, runTitles, runTitles[:6], MatchOptions{
+		Season:     1,
+		DiscNumber: 1,
+		PlayAllNum: 7,
+		NativeDVD:  true,
+	}); len(ch7) != 0 {
+		t.Fatalf("Disc 1 must not match Disc 2 run via matchRuns, got %+v", ch7)
+	}
+
+	// 7. Disc 1 with an extended 1390s premiere and alternating [1325,1320,1325,1320,1325]
+	// against catalog [1320,1325,1320,1325,1320,1325]: matchRuns must map titles 2..6 to
+	// E02..E06 (position-consistent suffix), NEVER a shifted run (title 6 -> E04).
+	extPremiereTitles := []model.Title{
+		{Number: 1, Seconds: 1390, Chapters: 6, Source: "01"},
+		{Number: 2, Seconds: 1325, Chapters: 5, Source: "02"},
+		{Number: 3, Seconds: 1320, Chapters: 5, Source: "03"},
+		{Number: 4, Seconds: 1325, Chapters: 5, Source: "04"},
+		{Number: 5, Seconds: 1320, Chapters: 5, Source: "05"},
+		{Number: 6, Seconds: 1325, Chapters: 5, Source: "06"},
+		{Number: 7, Seconds: 8005, Chapters: 31, Source: "07"},
+	}
+	extPremiereNodes := []MediaNode{{
+		Title: "Six Ep Show",
+		Releases: []ReleaseNode{{Discs: []DiscNode{{
+			Name: "Disc 1",
+			Titles: []EntryNode{
+				{Duration: "0:22:00", Item: &ItemNode{Type: "Episode", Title: "Ep 1", Season: "1", Episode: "1"}},
+				{Duration: "0:22:05", Item: &ItemNode{Type: "Episode", Title: "Ep 2", Season: "1", Episode: "2"}},
+				{Duration: "0:22:00", Item: &ItemNode{Type: "Episode", Title: "Ep 3", Season: "1", Episode: "3"}},
+				{Duration: "0:22:05", Item: &ItemNode{Type: "Episode", Title: "Ep 4", Season: "1", Episode: "4"}},
+				{Duration: "0:22:00", Item: &ItemNode{Type: "Episode", Title: "Ep 5", Season: "1", Episode: "5"}},
+				{Duration: "0:22:05", Item: &ItemNode{Type: "Episode", Title: "Ep 6", Season: "1", Episode: "6"}},
+			},
+		}}}},
+	}}
+	ch8 := MatchCatalogWithOptions(extPremiereNodes, extPremiereTitles, extPremiereTitles[:6], MatchOptions{
+		Season:     1,
+		DiscNumber: 1,
+		PlayAllNum: 7,
+		NativeDVD:  true,
+	})
+	sugs8 := BuildSuggestionsWithOptions(extPremiereTitles, extPremiereTitles[:6], 7, ch8, BuildOptions{
+		Label:         "SIX_EP_SHOW_S1_D1",
+		FallbackMedia: "Six Ep Show",
+		Season:        1,
+		DiscNumber:    1,
+	})
+	for i := 1; i < 6; i++ {
+		wantEp := string(rune('1' + i))
+		if sugs8[i].Episode != wantEp {
+			t.Fatalf("extended-premiere Disc 1 row %d (title #%d): got E%q, want E%s (%+v)", i, sugs8[i].Title.Number, sugs8[i].Episode, wantEp, sugs8[i])
+		}
 	}
 }

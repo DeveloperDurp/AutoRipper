@@ -28,8 +28,8 @@ type Title struct {
 	Source   string   `json:"source,omitempty"`
 	Segments string   `json:"segments,omitempty"`
 	Size     int64    `json:"size,omitempty"`
-	Parts    []uint64 `json:"parts,omitempty"`   // DVD chapter durations in 90 kHz ticks.
-	CellSig  string   `json:"-"`                 // Physical DVD VTS + played cell sector signature for alias proof.
+	Parts    []uint64 `json:"parts,omitempty"` // DVD chapter durations in 90 kHz ticks.
+	CellSig  string   `json:"-"`               // Physical DVD VTS + played cell sector signature for alias proof.
 	Name     string   `json:"name,omitempty"`
 	Aliases  []int    `json:"aliases,omitempty"` // Physical DVD title IDs sharing identical chapter timings.
 }
@@ -104,36 +104,37 @@ func Clean(s string) string {
 
 // DriveProps holds Linux device metadata discovered from udev/blkid/sysfs.
 type DriveProps struct {
-	Device     string `json:"device"`
-	DiskSeq    string `json:"diskSeq,omitempty"`
-	FSUUID     string `json:"fsUuid,omitempty"`
-	FSLabel    string `json:"fsLabel,omitempty"`
-	VolumeSet  string `json:"volumeSet,omitempty"`
-	IsDVD      bool   `json:"isDvd"`
-	IsBluRay   bool   `json:"isBluRay"`
-	HasMedia   bool   `json:"hasMedia"`
+	Device    string `json:"device"`
+	DiskSeq   string `json:"diskSeq,omitempty"`
+	FSUUID    string `json:"fsUuid,omitempty"`
+	FSLabel   string `json:"fsLabel,omitempty"`
+	VolumeSet string `json:"volumeSet,omitempty"`
+	IsDVD     bool   `json:"isDvd"`
+	IsBluRay  bool   `json:"isBluRay"`
+	HasMedia  bool   `json:"hasMedia"`
 }
 
 // Suggestion represents a single title presented to the UI with its suggested Plex mapping.
 type Suggestion struct {
-	Title          Title   `json:"title"`
-	Selected       bool    `json:"selected"`
-	Hidden         bool    `json:"hidden"` // Short (< 8m) unidentified title hidden by default.
-	IsPlayAll      bool    `json:"isPlayAll,omitempty"`
-	PlayAllIndex   int     `json:"playAllIndex,omitempty"` // 1-based position within the Play All sequence.
-	PlayAllCount   int     `json:"playAllCount,omitempty"` // Total titles in the Play All sequence.
-	EpisodeHint    bool    `json:"episodeHint,omitempty"`  // Heuristic likely-episode hint when catalog has no match.
-	Confidence     string  `json:"confidence"`             // "catalog", "likely", "possible", "ambiguous", "disc_label", "unidentified"
-	ConfidenceRank int     `json:"confidenceRank"`
-	StatusLabel    string  `json:"statusLabel"`
-	Ambiguous      []Match `json:"ambiguous,omitempty"`
-	Kind           string  `json:"kind"` // "Episode", "MainMovie", "Extra", ""
-	Media          string  `json:"media"`
-	Season         string  `json:"season"`
-	Episode        string  `json:"episode"`
-	EpisodeTitle   string  `json:"episodeTitle"`
-	PlexPath       string  `json:"plexPath,omitempty"`
-	Exists         bool    `json:"exists"`
+	Title           Title   `json:"title"`
+	Selected        bool    `json:"selected"`
+	Hidden          bool    `json:"hidden"` // Short (< 8m) unidentified title hidden by default.
+	IsPlayAll       bool    `json:"isPlayAll,omitempty"`
+	PlayAllIndex    int     `json:"playAllIndex,omitempty"`    // 1-based position within the Play All sequence.
+	PlayAllCount    int     `json:"playAllCount,omitempty"`    // Total titles in the Play All sequence.
+	EpisodeHint     bool    `json:"episodeHint,omitempty"`     // Heuristic likely-episode hint when catalog has no match.
+	FromDiscHistory bool    `json:"fromDiscHistory,omitempty"` // Restored from confirmed mapping on this physical disc.
+	Confidence      string  `json:"confidence"`                // "catalog", "likely", "possible", "ambiguous", "disc_label", "unidentified"
+	ConfidenceRank  int     `json:"confidenceRank"`
+	StatusLabel     string  `json:"statusLabel"`
+	Ambiguous       []Match `json:"ambiguous,omitempty"`
+	Kind            string  `json:"kind"` // "Episode", "MainMovie", "Extra", ""
+	Media           string  `json:"media"`
+	Season          string  `json:"season"`
+	Episode         string  `json:"episode"`
+	EpisodeTitle    string  `json:"episodeTitle"`
+	PlexPath        string  `json:"plexPath,omitempty"`
+	Exists          bool    `json:"exists"`
 }
 
 // CatalogEpisode represents one episode from TheDiscDB or TVMaze for the UI sequence picker.

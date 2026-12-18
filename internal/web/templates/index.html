@@ -682,6 +682,10 @@ function pad2(v) {
   return v.length === 1 ? "0" + v : v;
 }
 
+function normEp(v) {
+  return String(v || "").trim().split("-").map(p => p.trim().replace(/^0+/, "") || "0").join("-");
+}
+
 function computePlexPath(row) {
   const media = sanitizeComponent(row.media);
   if (!media) return { error: "Enter show or movie name" };
@@ -739,9 +743,18 @@ function syncEditsFromScan(scan) {
         row.serverPlexPath = srvPath;
         row.selected = false;
         if (s.kind === "MainMovie" || s.kind === "Episode") row.kind = s.kind;
-        if (s.media) row.media = s.media;
-        if (s.season) row.season = s.season;
-        if (s.episode) row.episode = s.episode;
+        if (s.media) {
+          row.media = s.media;
+          row.serverMedia = s.media;
+        }
+        if (s.season) {
+          row.season = s.season;
+          row.serverSeason = s.season;
+        }
+        if (s.episode) {
+          row.episode = s.episode;
+          row.serverEpisode = s.episode;
+        }
         if (s.episodeTitle) row.episodeTitle = s.episodeTitle;
       }
     }
@@ -761,7 +774,11 @@ function syncEditsFromScan(scan) {
       episodeTitle: s.episodeTitle || "",
       exists: !!s.exists,
       serverExists: !!s.exists,
+      serverMedia: s.media || defaultMedia,
+      serverSeason: s.season || (scan.season ? String(scan.season) : ""),
+      serverEpisode: s.episode || "",
       serverPlexPath: s.plexPath || "",
+      fromDiscHistory: !!s.fromDiscHistory || !!(s.statusLabel && s.statusLabel.includes("[previous mapping on this disc]")),
     };
   }
   document.getElementById("lookupTitle").value = scan.queryTitle || "";
@@ -968,6 +985,32 @@ function sequenceTargetInfo(sc) {
   return { label: "selected titles", numbers: [] };
 }
 
+function inferSequenceStart(eps, targetNumbers, confirmedOnly) {
+  let inferred = -1;
+  let hasMatchingRows = false;
+  let consistent = true;
+  for (let k = 0; k < targetNumbers.length; k++) {
+    const row = edits[targetNumbers[k]];
+    if (!row || !row.episode) continue;
+    if (confirmedOnly && !row.fromDiscHistory) continue;
+    hasMatchingRows = true;
+    const rowEp = normEp(row.episode);
+    const epIdx = eps.findIndex(ep => normEp(ep.episode) === rowEp && (!row.season || pad2(ep.season) === pad2(row.season)));
+    if (epIdx < 0) {
+      if (confirmedOnly) { consistent = false; break; }
+      continue;
+    }
+    const candidateStart = epIdx - k;
+    if (candidateStart < 0 || candidateStart + targetNumbers.length > eps.length) {
+      consistent = false;
+      break;
+    }
+    if (inferred < 0) inferred = candidateStart;
+    else if (inferred !== candidateStart) { consistent = false; break; }
+  }
+  return { idx: (consistent && inferred >= 0) ? inferred : -1, hasRows: hasMatchingRows };
+}
+
 function renderSequenceBar(sc, busy) {
   const bar = document.getElementById("seqBar");
   if (!bar) return;
@@ -986,19 +1029,52 @@ function renderSequenceBar(sc, busy) {
   const target = sequenceTargetInfo(sc);
   if (eps.length > 0) {
     let defaultIdx = -1;
+    let placeholderLabel = "";
+    const disc1Ep1Idx = sc.discNumber === 1
+      ? eps.findIndex(ep => {
+          const span = parseEpisodeSpanJS(ep.episode);
+          return span && span.start === 1 && (!sc.season || pad2(ep.season) === pad2(sc.season));
+        })
+      : -1;
     if (target.numbers.length > 0) {
-      const firstEdit = edits[target.numbers[0]];
-      if (firstEdit && firstEdit.episode) {
-        const firstEp = String(firstEdit.episode).trim();
-        defaultIdx = eps.findIndex(ep => ep.episode === firstEp && (!firstEdit.season || pad2(ep.season) === pad2(firstEdit.season)));
+      // Confirmed disc history mappings take priority over library-derived guesses.
+      // If confirmed history exists but cannot fit into the loaded guide (e.g. missing E01),
+      // require explicit selection instead of falling through to a later unripped window.
+      const confirmed = inferSequenceStart(eps, target.numbers, true);
+      if (confirmed.idx >= 0) {
+        defaultIdx = confirmed.idx;
+      } else if (confirmed.hasRows) {
+        placeholderLabel = "Choose starting episode (history does not fit guide)";
       }
     }
-    if (defaultIdx < 0) {
+    if (defaultIdx < 0 && !placeholderLabel && sc.discNumber === 1 && disc1Ep1Idx < 0) {
+      // Enforce missing-E01 safeguard for Disc 1 before accepting non-history inferred defaults.
+      placeholderLabel = "Choose starting episode (E01 not in catalog)";
+    }
+    if (defaultIdx < 0 && !placeholderLabel && target.numbers.length > 0) {
+      defaultIdx = inferSequenceStart(eps, target.numbers, false).idx;
+    }
+    if (defaultIdx < 0 && !placeholderLabel && sc.discNumber === 1 && disc1Ep1Idx >= 0) {
+      defaultIdx = disc1Ep1Idx;
+    }
+    if (defaultIdx < 0 && !placeholderLabel && target.numbers.length > 1) {
+      for (let i = 0; i + target.numbers.length <= eps.length; i++) {
+        let allUnripped = true;
+        for (let k = 0; k < target.numbers.length; k++) {
+          if (eps[i + k].exists) { allUnripped = false; break; }
+        }
+        if (allUnripped) { defaultIdx = i; break; }
+      }
+    }
+    if (defaultIdx < 0 && !placeholderLabel) {
       defaultIdx = eps.findIndex(ep => !ep.exists);
     }
-    if (defaultIdx < 0) defaultIdx = 0;
+    if (defaultIdx < 0 && !placeholderLabel) defaultIdx = 0;
 
     let options = "";
+    if (placeholderLabel) {
+      options += `<option value="" selected>${esc(placeholderLabel)}</option>`;
+    }
     for (let i = 0; i < eps.length; i++) {
       const ep = eps[i];
       const code = `S${pad2(ep.season)}E${pad2(ep.episode)}`;
@@ -1016,12 +1092,24 @@ function renderSequenceBar(sc, busy) {
   }
 
   // Zero-DB Play All sequential numbering helper.
-  let startNum = 1;
-  const firstEdit = edits[sc.orderNumbers[0]];
-  if (firstEdit && /^\d+$/.test(String(firstEdit.episode || "").trim())) {
-    const parsed = parseInt(firstEdit.episode, 10);
-    if (parsed > 0) startNum = parsed;
-  }
+  const inferNumericStart = confirmedOnly => {
+    let inferredStart = -1;
+    let consistentStart = true;
+    for (let k = 0; k < sc.orderNumbers.length; k++) {
+      const row = edits[sc.orderNumbers[k]];
+      if (!row || !/^\d+$/.test(String(row.episode || "").trim())) continue;
+      if (confirmedOnly && !row.fromDiscHistory) continue;
+      const parsed = parseInt(row.episode, 10);
+      const candidate = parsed - k;
+      if (candidate < 1) { consistentStart = false; break; }
+      if (inferredStart < 0) inferredStart = candidate;
+      else if (inferredStart !== candidate) { consistentStart = false; break; }
+    }
+    return (consistentStart && inferredStart > 0) ? inferredStart : -1;
+  };
+  let startNum = inferNumericStart(true);
+  if (startNum < 1) startNum = inferNumericStart(false);
+  if (startNum < 1) startNum = 1;
   bar.innerHTML = `
     <span class="seq-bar-label">Number ${esc(target.label)} starting at Ep:</span>
     <input id="seqStartNum" type="number" inputmode="numeric" min="1" max="9999" value="${startNum}" aria-label="Starting episode number" ${busy ? "disabled" : ""}>
@@ -1045,6 +1133,10 @@ function applyEpisodeSequence() {
   if (!sc || !sc.seasonEpisodes || sc.seasonEpisodes.length === 0) return;
   const sel = document.getElementById("seqStartEp");
   if (!sel) return;
+  if (sel.value === "") {
+    showAlert("Choose a starting episode explicitly or edit rows individually before applying a sequence.", "warn", true);
+    return;
+  }
   const startIdx = parseInt(sel.value, 10);
   if (isNaN(startIdx) || startIdx < 0 || startIdx >= sc.seasonEpisodes.length) return;
   const target = sequenceTargetInfo(sc);
@@ -1103,10 +1195,20 @@ function applyNumericSequence() {
   for (let i = 0; i < sc.orderNumbers.length; i++) {
     const tNum = sc.orderNumbers[i];
     if (!edits[tNum]) continue;
+    const epStr = String(startNum + i);
+    const nextSeason = edits[tNum].season || (sc.season ? String(sc.season) : "");
+    const sameAsExisting = !!(
+      edits[tNum].serverExists &&
+      edits[tNum].serverEpisode &&
+      normEp(edits[tNum].serverEpisode) === normEp(epStr) &&
+      pad2(edits[tNum].serverSeason) === pad2(nextSeason) &&
+      sanitizeComponent(edits[tNum].serverMedia).toLowerCase() === sanitizeComponent(edits[tNum].media).toLowerCase()
+    );
     edits[tNum].kind = "Episode";
     if (!edits[tNum].season && sc.season) edits[tNum].season = String(sc.season);
-    edits[tNum].episode = String(startNum + i);
-    edits[tNum].selected = true;
+    edits[tNum].episode = epStr;
+    edits[tNum].exists = sameAsExisting;
+    edits[tNum].selected = !sameAsExisting;
   }
   renderTable(true);
 }

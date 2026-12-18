@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -21,7 +22,26 @@ import (
 	"gitlab.durp.info/durfy/apps/autoripper/internal/version"
 )
 
-const notifyTimeout = 10 * time.Second
+const (
+	notifyTimeout      = 10 * time.Second
+	maxDiscHistoryKeys = 64
+)
+
+type confirmedTitle struct {
+	item      model.ExtractItem
+	nativeDVD bool
+	source    string
+	seconds   int
+}
+
+// discRipHistory remembers episodes extracted from a specific physical disc so
+// rescanning (or cleaning and reinserting) the same disc after a partial failure
+// never treats this disc's own completed files as a prior disc and increments
+// suggested episode numbers.
+type discRipHistory struct {
+	rippedByShow     map[string]map[int]bool
+	confirmedByTitle map[int]confirmedTitle
+}
 
 // Config configures the Autoripper service.
 type Config struct {
@@ -62,6 +82,7 @@ type Service struct {
 	activeCancel  context.CancelFunc
 	subscribers   map[chan model.AppState]struct{}
 	dvdAliases    map[string][]int
+	discHistory   map[string]*discRipHistory
 }
 
 func (s *Service) nextScanIDLocked() string {
@@ -98,6 +119,7 @@ func New(cfg Config, dm drive.Manager, mk makemkv.Runner, cat catalog.Client, ve
 		baseCancel:  baseCancel,
 		instanceID:  instID,
 		subscribers: make(map[chan model.AppState]struct{}),
+		discHistory: make(map[string]*discRipHistory),
 		state: model.AppState{
 			Version:    cfg.Version,
 			InstanceID: instID,
@@ -708,12 +730,15 @@ func (s *Service) applyCatalog(ctx context.Context, scan *model.DiscScan, overri
 		}
 	}
 
+	hist := s.snapshotDiscHistory(scan)
+
 	canonicalMedia := catalog.CanonicalMediaTitle(nodes)
 	fallbackMedia := canonicalMedia
 	if fallbackMedia == "" {
 		fallbackMedia = scan.QueryTitle
 	}
-	existingEps := scanExistingForMedia(s.cfg.OutputDir, fallbackMedia, scan.QueryTitle, season)
+	rawExisting := scanExistingForMedia(s.cfg.OutputDir, fallbackMedia, scan.QueryTitle, season)
+	existingEps, confirmedStartEp := filterExistingEpisodesForDisc(rawExisting, hist, scan, order, fallbackMedia, scan.QueryTitle, season)
 
 	matchOpts := catalog.MatchOptions{
 		Season:           season,
@@ -722,15 +747,17 @@ func (s *Service) applyCatalog(ctx context.Context, scan *model.DiscScan, overri
 		PlayAllNum:       scan.PlayAllNumber,
 		NativeDVD:        scan.NativeDVD,
 		ExistingEpisodes: existingEps,
+		ConfirmedStartEp: confirmedStartEp,
 	}
 	choices := catalog.MatchCatalogWithOptions(nodes, scan.Titles, order, matchOpts)
 	pickerSeason := season
-	if !hasPrimaryMatch(choices) && season > 0 && seasonOverride <= 0 && len(nodes) > 0 {
+	if !hasPrimaryMatch(choices) && season > 0 && seasonOverride <= 0 && confirmedStartEp == 0 && len(nodes) > 0 {
 		// Run primary-catalog all-season recovery BEFORE invoking metadata-only fallback
 		// so a mislabeled disc (e.g. S2 on an S3 disc) recovers real catalog matches first.
 		retryOpts := matchOpts
 		retryOpts.Season = 0
 		retryOpts.ExistingEpisodes = nil
+		retryOpts.ConfirmedStartEp = 0
 		retryChoices := catalog.MatchCatalogWithOptions(nodes, scan.Titles, order, retryOpts)
 		if hasPrimaryMatch(retryChoices) {
 			choices = retryChoices
@@ -764,8 +791,10 @@ func (s *Service) applyCatalog(ctx context.Context, scan *model.DiscScan, overri
 				if fallbackMedia == "" {
 					fallbackMedia = scan.QueryTitle
 				}
-				existingEps = scanExistingForMedia(s.cfg.OutputDir, fallbackMedia, scan.QueryTitle, season)
+				rawExisting = scanExistingForMedia(s.cfg.OutputDir, fallbackMedia, scan.QueryTitle, season)
+				existingEps, confirmedStartEp = filterExistingEpisodesForDisc(rawExisting, hist, scan, order, fallbackMedia, scan.QueryTitle, season)
 				matchOpts.ExistingEpisodes = existingEps
+				matchOpts.ConfirmedStartEp = confirmedStartEp
 				choices = catalog.MatchCatalogWithOptions(nodes, scan.Titles, order, matchOpts)
 			} else if tvErr != nil {
 				s.addLog("Warning: episode fallback lookup failed: %v", tvErr)
@@ -804,6 +833,404 @@ func (s *Service) applyCatalog(ctx context.Context, scan *model.DiscScan, overri
 			ExistingEpisodes: existingEps,
 		},
 	)
+	applyDiscHistoryToSuggestions(scan, hist, s.cfg.OutputDir, overrideTitle, seasonOverride)
+}
+
+func strongDiscKey(scan *model.DiscScan) string {
+	if scan == nil {
+		return ""
+	}
+	if gid := strings.ToUpper(strings.TrimSpace(scan.GlobalDiscID)); gid != "" {
+		return "gid:" + gid
+	}
+	if uuid := strings.TrimSpace(scan.FSUUID); uuid != "" && !isDegenerateUUID(uuid) {
+		return fmt.Sprintf("uuid:%s|%s|%s", uuid, scan.Label, scan.AltLabel)
+	}
+	return ""
+}
+
+func isDegenerateUUID(u string) bool {
+	for _, r := range u {
+		if r != '0' && r != '-' && r != '_' && r != ' ' {
+			return false
+		}
+	}
+	return true
+}
+
+func insertionDiscKey(scan *model.DiscScan) string {
+	if scan == nil || scan.Device == "" || scan.DiskSeq == "" {
+		return ""
+	}
+	return fmt.Sprintf("seq:%s|%s|%s", scan.Device, scan.DiskSeq, scan.Label)
+}
+
+func discHistoryKeys(scan *model.DiscScan) []string {
+	if scan == nil {
+		return nil
+	}
+	var keys []string
+	if k := strongDiscKey(scan); k != "" {
+		keys = append(keys, k)
+	}
+	if k := insertionDiscKey(scan); k != "" {
+		keys = append(keys, k)
+	}
+	return keys
+}
+
+func normalizeMediaKey(media string) string {
+	if comp, err := plex.Component(media); err == nil {
+		return strings.ToLower(comp)
+	}
+	return strings.ToLower(strings.TrimSpace(media))
+}
+
+func showSeasonKey(media string, season int) string {
+	m := normalizeMediaKey(media)
+	if m == "" || season < 0 {
+		return ""
+	}
+	return fmt.Sprintf("%s|%d", m, season)
+}
+
+func parseSeasonString(raw string) (int, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, false
+	}
+	norm := strings.TrimLeft(raw, "0")
+	if norm == "" {
+		return 0, true
+	}
+	n, err := strconv.Atoi(norm)
+	if err != nil || n < 0 {
+		return 0, false
+	}
+	return n, true
+}
+
+func (h *discRipHistory) rippedFor(primary, query string, season int) map[int]bool {
+	if h == nil || len(h.rippedByShow) == 0 || season <= 0 {
+		return nil
+	}
+	var out map[int]bool
+	for _, media := range []string{primary, query} {
+		k := showSeasonKey(media, season)
+		if k == "" {
+			continue
+		}
+		for ep := range h.rippedByShow[k] {
+			if out == nil {
+				out = make(map[int]bool)
+			}
+			out[ep] = true
+		}
+	}
+	return out
+}
+
+func filterExistingEpisodesForDisc(existing map[int]bool, h *discRipHistory, scan *model.DiscScan, order []model.Title, primary, query string, season int) (map[int]bool, int) {
+	if h == nil || season <= 0 {
+		return existing, 0
+	}
+	exclude := h.rippedFor(primary, query, season)
+	minImpliedStart := 0
+	consistentStart := 0
+	startConflict := false
+	if scan != nil && len(h.confirmedByTitle) > 0 {
+		wantPrimary := normalizeMediaKey(primary)
+		wantQuery := normalizeMediaKey(query)
+		matchesTarget := func(it model.ExtractItem) bool {
+			if it.Kind != "Episode" {
+				return false
+			}
+			sn, ok := parseSeasonString(it.Season)
+			if !ok || sn != season {
+				return false
+			}
+			m := normalizeMediaKey(it.Media)
+			return m != "" && (m == wantPrimary || (wantQuery != "" && m == wantQuery))
+		}
+		addRange := func(start, end int) {
+			if start < 1 {
+				start = 1
+			}
+			if end < start {
+				return
+			}
+			if exclude == nil {
+				exclude = make(map[int]bool)
+			}
+			for ep := start; ep <= end; ep++ {
+				exclude[ep] = true
+			}
+		}
+
+		// If a confirmed Play All mapping exists on this disc (e.g. an E04-only retry on
+		// Disc 1 even when E07-12 already exist on disk), cap library advancement strictly
+		// below this disc's implied starting episode and anchor fuzzy runtime matching to
+		// the consistent confirmed start so incomplete catalogs (e.g. E13-18) never override it.
+		if len(order) >= 2 {
+			for k, t := range order {
+				rec, ok := h.confirmedByTitle[t.Number]
+				if !ok || !confirmedMatchesTitle(rec, scan.NativeDVD, t) || !matchesTarget(rec.item) {
+					continue
+				}
+				epStart, epEnd, ok := catalog.ParseEpisodeSpan(rec.item.Episode)
+				if !ok {
+					continue
+				}
+				impliedStart := epStart - k
+				impliedEnd := epEnd + (len(order) - 1 - k)
+				if impliedStart >= 1 {
+					if minImpliedStart == 0 || impliedStart < minImpliedStart {
+						minImpliedStart = impliedStart
+					}
+					if consistentStart == 0 {
+						consistentStart = impliedStart
+					} else if consistentStart != impliedStart {
+						startConflict = true
+					}
+					addRange(impliedStart, impliedEnd)
+				}
+			}
+		}
+		// Also exclude any confirmed title's own episode span directly.
+		byNum := make(map[int]model.Title, len(scan.Titles))
+		for _, t := range scan.Titles {
+			byNum[t.Number] = t
+		}
+		for tNum, rec := range h.confirmedByTitle {
+			t, exists := byNum[tNum]
+			if !exists || !confirmedMatchesTitle(rec, scan.NativeDVD, t) || !matchesTarget(rec.item) {
+				continue
+			}
+			if epStart, epEnd, ok := catalog.ParseEpisodeSpan(rec.item.Episode); ok {
+				addRange(epStart, epEnd)
+			}
+		}
+	}
+
+	confirmedStartEp := 0
+	if consistentStart > 0 && !startConflict {
+		confirmedStartEp = consistentStart
+	}
+	if len(existing) == 0 || (len(exclude) == 0 && minImpliedStart == 0) {
+		return existing, confirmedStartEp
+	}
+	out := make(map[int]bool, len(existing))
+	for ep := range existing {
+		if exclude[ep] {
+			continue
+		}
+		if minImpliedStart > 0 && ep >= minImpliedStart {
+			continue
+		}
+		out[ep] = true
+	}
+	if len(out) == 0 {
+		return nil, confirmedStartEp
+	}
+	return out, confirmedStartEp
+}
+
+func confirmedMatchesTitle(rec confirmedTitle, nativeDVD bool, t model.Title) bool {
+	if rec.nativeDVD != nativeDVD {
+		return false
+	}
+	if rec.source != "" && t.Source != "" && rec.source != t.Source {
+		return false
+	}
+	if rec.seconds > 0 && t.Seconds > 0 && absIntDiff(rec.seconds, t.Seconds) > model.ToleranceSeconds {
+		return false
+	}
+	return true
+}
+
+func (s *Service) snapshotDiscHistory(scan *model.DiscScan) *discRipHistory {
+	keys := discHistoryKeys(scan)
+	if len(keys) == 0 {
+		return nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var snap *discRipHistory
+	for _, k := range keys {
+		h := s.discHistory[k]
+		if h == nil {
+			continue
+		}
+		if snap == nil {
+			snap = &discRipHistory{
+				rippedByShow:     make(map[string]map[int]bool),
+				confirmedByTitle: make(map[int]confirmedTitle),
+			}
+		}
+		for sk, eps := range h.rippedByShow {
+			if snap.rippedByShow[sk] == nil {
+				snap.rippedByShow[sk] = make(map[int]bool, len(eps))
+			}
+			for ep := range eps {
+				snap.rippedByShow[sk][ep] = true
+			}
+		}
+		for tNum, rec := range h.confirmedByTitle {
+			if _, exists := snap.confirmedByTitle[tNum]; !exists {
+				snap.confirmedByTitle[tNum] = rec
+			}
+		}
+	}
+	return snap
+}
+
+func (s *Service) recordDiscEntriesLocked(scan *model.DiscScan, skipped []confirmedTitle, current *confirmedTitle, completed bool) {
+	keys := discHistoryKeys(scan)
+	if len(keys) == 0 {
+		return
+	}
+	if s.discHistory == nil {
+		s.discHistory = make(map[string]*discRipHistory)
+	}
+	if len(s.discHistory) >= maxDiscHistoryKeys {
+		// Evict entries that don't belong to the active disc to keep memory bounded.
+		keep := make(map[string]bool, len(keys))
+		for _, k := range keys {
+			keep[k] = true
+		}
+		for k := range s.discHistory {
+			if !keep[k] {
+				delete(s.discHistory, k)
+			}
+		}
+	}
+
+	recordOne := func(h *discRipHistory, rec confirmedTitle, addRipped bool) {
+		it := rec.item
+		h.confirmedByTitle[it.TitleNumber] = rec
+		if !addRipped || it.Kind != "Episode" {
+			return
+		}
+		sn, ok := parseSeasonString(it.Season)
+		if !ok || sn <= 0 {
+			return
+		}
+		epStart, epEnd, ok := catalog.ParseEpisodeSpan(it.Episode)
+		if !ok {
+			return
+		}
+		sk := showSeasonKey(it.Media, sn)
+		if sk == "" {
+			return
+		}
+		if h.rippedByShow[sk] == nil {
+			h.rippedByShow[sk] = make(map[int]bool)
+		}
+		for ep := epStart; ep <= epEnd; ep++ {
+			h.rippedByShow[sk][ep] = true
+		}
+	}
+
+	for _, k := range keys {
+		h := s.discHistory[k]
+		if h == nil {
+			h = &discRipHistory{
+				rippedByShow:     make(map[string]map[int]bool),
+				confirmedByTitle: make(map[int]confirmedTitle),
+			}
+			s.discHistory[k] = h
+		}
+		for _, skRec := range skipped {
+			recordOne(h, skRec, true)
+		}
+		if current != nil {
+			recordOne(h, *current, completed)
+		}
+	}
+}
+
+func absIntDiff(a, b int) int {
+	if a > b {
+		return a - b
+	}
+	return b - a
+}
+
+func applyDiscHistoryToSuggestions(scan *model.DiscScan, hist *discRipHistory, outputDir, overrideTitle string, seasonOverride int) {
+	if scan == nil || hist == nil || len(hist.confirmedByTitle) == 0 {
+		return
+	}
+	wantMedia := normalizeMediaKey(overrideTitle)
+	wantCatalogMedia := normalizeMediaKey(scan.CatalogMedia)
+	for i := range scan.Suggestions {
+		sg := &scan.Suggestions[i]
+		if sg.IsPlayAll || sg.Confidence == "catalog" || sg.Confidence == "likely" {
+			continue
+		}
+		rec, ok := hist.confirmedByTitle[sg.Title.Number]
+		if !ok || !confirmedMatchesTitle(rec, scan.NativeDVD, sg.Title) {
+			continue
+		}
+		item := rec.item
+		if wantMedia != "" {
+			itemMedia := normalizeMediaKey(item.Media)
+			if itemMedia != wantMedia && (wantCatalogMedia == "" || itemMedia != wantCatalogMedia) {
+				continue
+			}
+		}
+		if seasonOverride > 0 {
+			sn, ok := parseSeasonString(item.Season)
+			if !ok || sn != seasonOverride {
+				continue
+			}
+		}
+		sameMapping := sg.Kind == item.Kind &&
+			normalizeMediaKey(sg.Media) == normalizeMediaKey(item.Media) &&
+			sameEpisodeSeason(sg.Season, item.Season) &&
+			sameEpisodeCode(sg.Episode, item.Episode) &&
+			strings.EqualFold(strings.TrimSpace(sg.EpisodeTitle), strings.TrimSpace(item.EpisodeTitle))
+
+		sg.Kind = item.Kind
+		sg.Media = item.Media
+		sg.Season = item.Season
+		sg.Episode = item.Episode
+		sg.EpisodeTitle = item.EpisodeTitle
+		sg.Hidden = false
+		sg.Selected = false
+		sg.Exists = false
+		sg.PlexPath = ""
+		sg.FromDiscHistory = true
+		if rel, err := plex.RelativePath(item.Kind, item.Media, item.Season, item.Episode, item.EpisodeTitle); err == nil {
+			sg.PlexPath = rel
+			if outputDir != "" {
+				_, statErr := os.Lstat(filepath.Join(outputDir, rel))
+				sg.Exists = statErr == nil
+			}
+		}
+		if !sameMapping {
+			sg.Confidence = "possible"
+			m := model.Match{
+				Kind:    item.Kind,
+				Media:   item.Media,
+				Title:   item.EpisodeTitle,
+				Season:  item.Season,
+				Episode: item.Episode,
+			}
+			sg.StatusLabel = m.Describe(model.RankFlatCorroborated) + " [previous mapping on this disc]"
+		}
+	}
+}
+
+func sameEpisodeSeason(a, b string) bool {
+	sa, oka := parseSeasonString(a)
+	sb, okb := parseSeasonString(b)
+	return oka && okb && sa == sb
+}
+
+func sameEpisodeCode(a, b string) bool {
+	sa, ea, oka := catalog.ParseEpisodeSpan(a)
+	sb, eb, okb := catalog.ParseEpisodeSpan(b)
+	return oka && okb && sa == sb && ea == eb
 }
 
 func scanExistingForMedia(outputDir, primary, query string, season int) map[int]bool {
@@ -998,8 +1425,32 @@ func (s *Service) Extract(ctx context.Context, req model.ExtractRequest) error {
 		}()
 
 		var dvdScan []model.Title
+		var skippedItems []confirmedTitle
+		hadOutcome := false
 		failures := 0
 		curSeq := scan.DiskSeq
+
+		makeConfirmed := func(job extractJob) confirmedTitle {
+			return confirmedTitle{
+				item:      job.item,
+				nativeDVD: scan.NativeDVD,
+				source:    job.title.Source,
+				seconds:   job.title.Seconds,
+			}
+		}
+
+		recordFailure := func(job extractJob, err error) {
+			failures++
+			hadOutcome = true
+			rec := makeConfirmed(job)
+			s.addLog("ERROR %s: %v", job.rel, err)
+			s.mu.Lock()
+			s.state.Progress.Failed = append(s.state.Progress.Failed, fmt.Sprintf("%s: %v", job.rel, err))
+			s.recordDiscEntriesLocked(scan, skippedItems, &rec, false)
+			skippedItems = nil
+			s.broadcastLocked()
+			s.mu.Unlock()
+		}
 
 		for idx, job := range jobs {
 			if extCtx.Err() != nil {
@@ -1008,6 +1459,7 @@ func (s *Service) Extract(ctx context.Context, req model.ExtractRequest) error {
 			}
 			if _, err := os.Lstat(job.dest); err == nil {
 				s.addLog("Skipping already existing file: %s", job.rel)
+				skippedItems = append(skippedItems, makeConfirmed(job))
 				s.mu.Lock()
 				s.state.Progress.Skipped = append(s.state.Progress.Skipped, job.rel)
 				s.state.Progress.CurrentIndex = idx + 1
@@ -1031,6 +1483,7 @@ func (s *Service) Extract(ctx context.Context, req model.ExtractRequest) error {
 				return
 			} else if fresh != nil {
 				curSeq = fresh.DiskSeq
+				scan.DiskSeq = fresh.DiskSeq
 				dvdScan = nil
 			}
 
@@ -1051,22 +1504,19 @@ func (s *Service) Extract(ctx context.Context, req model.ExtractRequest) error {
 				}
 				mapped, err := makemkv.MapDVDSource(job.title, aliasIDs, dvdScan)
 				if err != nil {
-					failures++
-					s.recordJobFailure(job.rel, err)
+					recordFailure(job, err)
 					continue
 				}
 				mkvIndex = mapped.Number
 			}
 
 			if err := os.MkdirAll(s.cfg.StagingDir, 0o755); err != nil {
-				failures++
-				s.recordJobFailure(job.rel, err)
+				recordFailure(job, err)
 				continue
 			}
 			staging, err := os.MkdirTemp(s.cfg.StagingDir, ".disc-rip-*")
 			if err != nil {
-				failures++
-				s.recordJobFailure(job.rel, err)
+				recordFailure(job, err)
 				continue
 			}
 
@@ -1090,6 +1540,7 @@ func (s *Service) Extract(ctx context.Context, req model.ExtractRequest) error {
 				return
 			} else if fresh != nil {
 				curSeq = fresh.DiskSeq
+				scan.DiskSeq = fresh.DiskSeq
 			}
 
 			if err != nil {
@@ -1098,22 +1549,19 @@ func (s *Service) Extract(ctx context.Context, req model.ExtractRequest) error {
 					s.failState(opID, "Extraction cancelled.")
 					return
 				}
-				failures++
-				s.recordJobFailure(job.rel, err)
+				recordFailure(job, err)
 				continue
 			}
 			if err := makemkv.ValidateExtractionOutput(out); err != nil {
 				os.RemoveAll(staging)
-				failures++
-				s.recordJobFailure(job.rel, err)
+				recordFailure(job, err)
 				continue
 			}
 
 			mkvFile, err := findSingleMKV(staging)
 			if err != nil {
 				os.RemoveAll(staging)
-				failures++
-				s.recordJobFailure(job.rel, err)
+				recordFailure(job, err)
 				continue
 			}
 			if s.verifier != nil {
@@ -1123,8 +1571,7 @@ func (s *Service) Extract(ctx context.Context, req model.ExtractRequest) error {
 						s.failState(opID, "Extraction cancelled.")
 						return
 					}
-					failures++
-					s.recordJobFailure(job.rel, fmt.Errorf("verification failed: %w", err))
+					recordFailure(job, fmt.Errorf("verification failed: %w", err))
 					continue
 				}
 			}
@@ -1139,17 +1586,36 @@ func (s *Service) Extract(ctx context.Context, req model.ExtractRequest) error {
 					s.failState(opID, "Extraction cancelled.")
 					return
 				}
-				failures++
-				s.recordJobFailure(job.rel, err)
+				recordFailure(job, err)
 				continue
 			}
 			os.RemoveAll(staging)
 
 			s.addLog("Saved %s", job.dest)
+			hadOutcome = true
+			rec := makeConfirmed(job)
+			var seasonExisting map[int]bool
+			var hasSeasonNum bool
+			if job.item.Kind == "Episode" {
+				if sn, ok := parseSeasonString(job.item.Season); ok && sn >= 0 {
+					hasSeasonNum = true
+					seasonExisting = catalog.ScanExistingSeason(s.cfg.OutputDir, job.item.Media, sn)
+					if epStart, epEnd, ok := catalog.ParseEpisodeSpan(job.item.Episode); ok {
+						if seasonExisting == nil {
+							seasonExisting = make(map[int]bool)
+						}
+						for ep := epStart; ep <= epEnd; ep++ {
+							seasonExisting[ep] = true
+						}
+					}
+				}
+			}
 			s.mu.Lock()
 			s.state.Progress.Completed = append(s.state.Progress.Completed, job.rel)
 			s.state.Progress.TitlePercent = 100
 			s.state.Progress.TotalPercent = float64(idx+1) * 100.0 / float64(len(jobs))
+			s.recordDiscEntriesLocked(scan, skippedItems, &rec, true)
+			skippedItems = nil
 			// Update suggestion with the actually confirmed naming and destination path.
 			if s.state.Scan != nil {
 				for si := range s.state.Scan.Suggestions {
@@ -1167,6 +1633,34 @@ func (s *Service) Extract(ctx context.Context, req model.ExtractRequest) error {
 						s.state.Scan.Suggestions[si].Selected = false
 					}
 				}
+				if job.item.Kind == "Episode" && hasSeasonNum && len(s.state.Scan.SeasonEpisodes) > 0 {
+					itemMedia := normalizeMediaKey(job.item.Media)
+					scanMedia := normalizeMediaKey(s.state.Scan.CatalogMedia)
+					if scanMedia == "" {
+						scanMedia = normalizeMediaKey(s.state.Scan.QueryTitle)
+					}
+					if itemMedia != "" && itemMedia == scanMedia {
+						for ei := range s.state.Scan.SeasonEpisodes {
+							if !sameEpisodeSeason(s.state.Scan.SeasonEpisodes[ei].Season, job.item.Season) {
+								continue
+							}
+							epStart, epEnd, ok := catalog.ParseEpisodeSpan(s.state.Scan.SeasonEpisodes[ei].Episode)
+							if !ok {
+								continue
+							}
+							allCovered := true
+							for ep := epStart; ep <= epEnd; ep++ {
+								if !seasonExisting[ep] {
+									allCovered = false
+									break
+								}
+							}
+							if allCovered {
+								s.state.Scan.SeasonEpisodes[ei].Exists = true
+							}
+						}
+					}
+				}
 			}
 			s.broadcastLocked()
 			s.mu.Unlock()
@@ -1175,6 +1669,13 @@ func (s *Service) Extract(ctx context.Context, req model.ExtractRequest) error {
 		if extCtx.Err() != nil {
 			s.failState(opID, "Extraction cancelled.")
 			return
+		}
+
+		if hadOutcome && len(skippedItems) > 0 {
+			s.mu.Lock()
+			s.recordDiscEntriesLocked(scan, skippedItems, nil, false)
+			s.mu.Unlock()
+			skippedItems = nil
 		}
 
 		if failures > 0 {
@@ -1309,14 +1810,6 @@ func (s *Service) notifyExtractionOutcome(ev notify.Event) {
 		return
 	}
 	s.addLog("Sent Gotify notification.")
-}
-
-func (s *Service) recordJobFailure(rel string, err error) {
-	s.addLog("ERROR %s: %v", rel, err)
-	s.mu.Lock()
-	s.state.Progress.Failed = append(s.state.Progress.Failed, fmt.Sprintf("%s: %v", rel, err))
-	s.broadcastLocked()
-	s.mu.Unlock()
 }
 
 func (s *Service) failState(opID uint64, format string, args ...any) {
