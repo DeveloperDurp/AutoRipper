@@ -94,6 +94,7 @@ container-build:
         --build-arg "GO_IMAGE=${GO_IMAGE}" \
         --build-arg "DEBIAN_IMAGE=${DEBIAN_IMAGE}" \
         --build-arg "APP_VERSION=${APP_VERSION}" \
+        --build-arg "APT_PROXY=${APT_PROXY:-}" \
         -t "${IMAGE_TAG}" \
         .
       sh scripts/smoke-test-image.sh "${IMAGE_TAG}" "${APP_VERSION}"

@@ -21,8 +21,15 @@ FROM ${DEBIAN_IMAGE} AS makemkv-builder
 
 ARG MAKEMKV_OSS_VERSION=2.1.1
 ARG MAKEMKV_BIN_VERSION=2.1.0
+ARG APT_PROXY=""
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN set -e; \
+    set -- -o Acquire::http::Timeout=30 -o Acquire::Retries=3; \
+    if [ -n "${APT_PROXY}" ]; then \
+        set -- "$@" -o "Acquire::http::Proxy=${APT_PROXY}"; \
+    fi; \
+    apt-get "$@" update && \
+    apt-get "$@" install -y --no-install-recommends \
         build-essential ca-certificates curl pkg-config \
         libavcodec-dev libexpat1-dev libssl-dev zlib1g-dev && \
     rm -rf /var/lib/apt/lists/*
@@ -45,7 +52,15 @@ RUN cd "makemkv-bin-${MAKEMKV_BIN_VERSION}" && \
 # Stage 3: Minimal runtime image
 FROM ${DEBIAN_IMAGE}
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+ARG APT_PROXY=""
+
+RUN set -e; \
+    set -- -o Acquire::http::Timeout=30 -o Acquire::Retries=3; \
+    if [ -n "${APT_PROXY}" ]; then \
+        set -- "$@" -o "Acquire::http::Proxy=${APT_PROXY}"; \
+    fi; \
+    apt-get "$@" update && \
+    apt-get "$@" install -y --no-install-recommends \
         ca-certificates curl eject ffmpeg \
         libavcodec59 libavutil57 libexpat1 libssl3 zlib1g \
         udev util-linux && \
