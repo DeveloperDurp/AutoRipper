@@ -96,3 +96,7 @@ go test -race -v ./...
   }
 }
 ```
+
+## License
+
+This project is licensed under the [MIT License](LICENSE).
