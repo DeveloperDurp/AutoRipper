@@ -29,10 +29,13 @@ const (
 )
 
 var (
-	ErrNoDisc       = errors.New("no disc detected")
-	ErrMultipleDisc = errors.New("multiple optical drives have discs; specify a drive")
-	ErrDriveBusy    = errors.New("optical drive is busy")
-	ErrDiscChanged  = errors.New("disc changed during operation")
+	ErrNoDisc         = errors.New("no disc detected")
+	ErrTrayOpen       = errors.New("optical drive tray is open")
+	ErrDriveNotReady  = errors.New("optical drive is not ready")
+	ErrDiscUnreadable = errors.New("disc present, but filesystem could not be read")
+	ErrMultipleDisc   = errors.New("multiple optical drives have discs; specify a drive")
+	ErrDriveBusy      = errors.New("optical drive is busy")
+	ErrDiscChanged    = errors.New("disc changed during operation")
 )
 
 // Manager abstracts Linux optical drive probing, safety checks, and ejection.
@@ -47,7 +50,11 @@ type Manager interface {
 
 // LinuxManager implements Manager using /dev/sr*, udevadm, blkid, sysfs, and ioctl.
 type LinuxManager struct {
-	Sleep func(time.Duration)
+	Sleep       func(time.Duration)
+	globDevs    func() ([]string, error)
+	driveStatus func(string) (int, error)
+	udevPropsFn func(context.Context, string) map[string]string
+	blkidFn     func(context.Context, string, map[string]string) map[string]string
 }
 
 func NewLinuxManager() *LinuxManager {
@@ -132,6 +139,9 @@ func (m *LinuxManager) CheckBusy(dev string) error {
 }
 
 func (m *LinuxManager) Detect(ctx context.Context, requested string) (model.DriveProps, error) {
+	if err := ctx.Err(); err != nil {
+		return model.DriveProps{}, err
+	}
 	var devs []string
 	if requested != "" {
 		resolved, err := filepath.EvalSymlinks(requested)
@@ -140,21 +150,66 @@ func (m *LinuxManager) Detect(ctx context.Context, requested string) (model.Driv
 		}
 		devs = []string{resolved}
 	} else {
-		matches, _ := filepath.Glob("/dev/sr[0-9]*")
+		glob := m.globDevs
+		if glob == nil {
+			glob = func() ([]string, error) { return filepath.Glob("/dev/sr[0-9]*") }
+		}
+		matches, _ := glob()
 		sort.Strings(matches)
 		devs = matches
 	}
 
 	var found []model.DriveProps
+	var openTrays []string
+	var notReady []string
+	var unreadable []string
 	for _, dev := range devs {
-		props := m.probeDevice(ctx, dev)
+		if err := ctx.Err(); err != nil {
+			return model.DriveProps{}, err
+		}
+		props, status, statusErr := m.probeDevice(ctx, dev)
 		if props.HasMedia {
 			found = append(found, props)
+			continue
 		}
+		if statusErr == nil {
+			switch status {
+			case StatusTrayOpen:
+				openTrays = append(openTrays, dev)
+			case StatusNotReady:
+				notReady = append(notReady, dev)
+			case StatusDiscOK:
+				unreadable = append(unreadable, dev)
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return model.DriveProps{}, err
 	}
 	if len(found) == 0 {
 		if requested != "" {
+			if len(openTrays) > 0 {
+				return model.DriveProps{}, fmt.Errorf("%w (%s)", ErrTrayOpen, requested)
+			}
+			if len(notReady) > 0 {
+				return model.DriveProps{}, fmt.Errorf("%w (%s)", ErrDriveNotReady, requested)
+			}
+			if len(unreadable) > 0 {
+				return model.DriveProps{}, fmt.Errorf("%w (%s)", ErrDiscUnreadable, requested)
+			}
 			return model.DriveProps{}, fmt.Errorf("%w in %s", ErrNoDisc, requested)
+		}
+		if len(devs) == 0 {
+			return model.DriveProps{}, fmt.Errorf("%w (no optical drives found)", ErrNoDisc)
+		}
+		if len(notReady) > 0 {
+			return model.DriveProps{}, fmt.Errorf("%w (%s)", ErrDriveNotReady, strings.Join(notReady, ", "))
+		}
+		if len(openTrays) > 0 {
+			return model.DriveProps{}, fmt.Errorf("%w (%s)", ErrTrayOpen, strings.Join(openTrays, ", "))
+		}
+		if len(unreadable) > 0 {
+			return model.DriveProps{}, fmt.Errorf("%w (%s)", ErrDiscUnreadable, strings.Join(unreadable, ", "))
 		}
 		return model.DriveProps{}, fmt.Errorf("%w in any optical drive", ErrNoDisc)
 	}
@@ -168,11 +223,26 @@ func (m *LinuxManager) Detect(ctx context.Context, requested string) (model.Driv
 	return found[0], nil
 }
 
-func (m *LinuxManager) probeDevice(ctx context.Context, dev string) model.DriveProps {
-	info := udevProps(ctx, dev)
+func (m *LinuxManager) probeDevice(ctx context.Context, dev string) (model.DriveProps, int, error) {
+	udevFn := m.udevPropsFn
+	if udevFn == nil {
+		udevFn = udevProps
+	}
+	info := udevFn(ctx, dev)
+	status := StatusNoInfo
+	var statusErr error
 	if info["ID_CDROM_MEDIA"] != "1" {
-		if st, err := m.DriveStatus(dev); err == nil && st == StatusDiscOK {
-			info = mergeBlkid(ctx, dev, info)
+		statusFn := m.driveStatus
+		if statusFn == nil {
+			statusFn = m.DriveStatus
+		}
+		status, statusErr = statusFn(dev)
+		if statusErr == nil && status == StatusDiscOK {
+			blkid := m.blkidFn
+			if blkid == nil {
+				blkid = mergeBlkid
+			}
+			info = blkid(ctx, dev, info)
 		}
 	}
 	props := PropsFromMap(dev, info)
@@ -186,7 +256,7 @@ func (m *LinuxManager) probeDevice(ctx context.Context, dev string) model.DriveP
 			props.VolumeSet = vs
 		}
 	}
-	return props
+	return props, status, statusErr
 }
 
 // PropsFromMap converts udev/blkid key-value pairs into DriveProps.

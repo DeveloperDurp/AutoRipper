@@ -3,6 +3,7 @@ package drive
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -57,4 +58,155 @@ func TestEjectRespectsCanceledContext(t *testing.T) {
 	if err := dm.Eject(ctx, "/dev/nonexistent-sr99"); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled from Eject, got %v", err)
 	}
+}
+
+func TestDetectReportsDriveStates(t *testing.T) {
+	noUdev := func(context.Context, string) map[string]string { return map[string]string{} }
+	noBlkid := func(_ context.Context, _ string, info map[string]string) map[string]string { return info }
+
+	t.Run("auto-detect single drive tray open", func(t *testing.T) {
+		dm := &LinuxManager{
+			globDevs:    func() ([]string, error) { return []string{"/dev/sr1"}, nil },
+			udevPropsFn: noUdev,
+			driveStatus: func(string) (int, error) { return StatusTrayOpen, nil },
+			blkidFn:     noBlkid,
+		}
+		_, err := dm.Detect(context.Background(), "")
+		if !errors.Is(err, ErrTrayOpen) {
+			t.Fatalf("expected ErrTrayOpen, got %v", err)
+		}
+		if !strings.Contains(err.Error(), "/dev/sr1") {
+			t.Fatalf("expected /dev/sr1 in error, got %q", err.Error())
+		}
+	})
+
+	t.Run("requested drive tray open", func(t *testing.T) {
+		dm := &LinuxManager{
+			udevPropsFn: noUdev,
+			driveStatus: func(string) (int, error) { return StatusTrayOpen, nil },
+			blkidFn:     noBlkid,
+		}
+		_, err := dm.Detect(context.Background(), "/dev/sr1")
+		if !errors.Is(err, ErrTrayOpen) {
+			t.Fatalf("expected ErrTrayOpen, got %v", err)
+		}
+		if !strings.Contains(err.Error(), "/dev/sr1") {
+			t.Fatalf("expected /dev/sr1 in error, got %q", err.Error())
+		}
+	})
+
+	t.Run("drive not ready", func(t *testing.T) {
+		dm := &LinuxManager{
+			globDevs:    func() ([]string, error) { return []string{"/dev/sr1"}, nil },
+			udevPropsFn: noUdev,
+			driveStatus: func(string) (int, error) { return StatusNotReady, nil },
+			blkidFn:     noBlkid,
+		}
+		_, err := dm.Detect(context.Background(), "")
+		if !errors.Is(err, ErrDriveNotReady) {
+			t.Fatalf("expected ErrDriveNotReady, got %v", err)
+		}
+	})
+
+	t.Run("disc ok but blkid unreadable", func(t *testing.T) {
+		dm := &LinuxManager{
+			globDevs:    func() ([]string, error) { return []string{"/dev/sr1"}, nil },
+			udevPropsFn: noUdev,
+			driveStatus: func(string) (int, error) { return StatusDiscOK, nil },
+			blkidFn:     noBlkid,
+		}
+		_, err := dm.Detect(context.Background(), "")
+		if !errors.Is(err, ErrDiscUnreadable) {
+			t.Fatalf("expected ErrDiscUnreadable, got %v", err)
+		}
+		if !strings.Contains(err.Error(), "/dev/sr1") {
+			t.Fatalf("expected /dev/sr1 in error, got %q", err.Error())
+		}
+	})
+
+	t.Run("closed empty drive", func(t *testing.T) {
+		dm := &LinuxManager{
+			globDevs:    func() ([]string, error) { return []string{"/dev/sr1"}, nil },
+			udevPropsFn: noUdev,
+			driveStatus: func(string) (int, error) { return StatusNoDisc, nil },
+			blkidFn:     noBlkid,
+		}
+		_, err := dm.Detect(context.Background(), "")
+		if !errors.Is(err, ErrNoDisc) {
+			t.Fatalf("expected ErrNoDisc, got %v", err)
+		}
+		if err.Error() != "no disc detected in any optical drive" {
+			t.Fatalf("unexpected error: %q", err.Error())
+		}
+	})
+
+	t.Run("no optical drives attached", func(t *testing.T) {
+		dm := &LinuxManager{
+			globDevs: func() ([]string, error) { return nil, nil },
+		}
+		_, err := dm.Detect(context.Background(), "")
+		if !errors.Is(err, ErrNoDisc) {
+			t.Fatalf("expected ErrNoDisc, got %v", err)
+		}
+		if !strings.Contains(err.Error(), "no optical drives found") {
+			t.Fatalf("expected no optical drives found, got %q", err.Error())
+		}
+	})
+
+	t.Run("two drives one empty one open reports open drive", func(t *testing.T) {
+		dm := &LinuxManager{
+			globDevs:    func() ([]string, error) { return []string{"/dev/sr0", "/dev/sr1"}, nil },
+			udevPropsFn: noUdev,
+			driveStatus: func(dev string) (int, error) {
+				if dev == "/dev/sr1" {
+					return StatusTrayOpen, nil
+				}
+				return StatusNoDisc, nil
+			},
+			blkidFn: noBlkid,
+		}
+		_, err := dm.Detect(context.Background(), "")
+		if !errors.Is(err, ErrTrayOpen) || !strings.Contains(err.Error(), "/dev/sr1") || strings.Contains(err.Error(), "/dev/sr0") {
+			t.Fatalf("expected ErrTrayOpen naming only /dev/sr1, got %v", err)
+		}
+	})
+
+	t.Run("two drives one open one has media succeeds", func(t *testing.T) {
+		dm := &LinuxManager{
+			globDevs: func() ([]string, error) { return []string{"/dev/sr0", "/dev/sr1"}, nil },
+			udevPropsFn: func(_ context.Context, dev string) map[string]string {
+				if dev == "/dev/sr0" {
+					return map[string]string{
+						"ID_CDROM_MEDIA":    "1",
+						"ID_CDROM_MEDIA_BD": "1",
+						"ID_FS_LABEL":       "TEST_DISC",
+						"ID_FS_UUID":        "uuid-1",
+						"DISKSEQ":           "42",
+					}
+				}
+				return map[string]string{}
+			},
+			driveStatus: func(string) (int, error) { return StatusTrayOpen, nil },
+			blkidFn:     noBlkid,
+		}
+		props, err := dm.Detect(context.Background(), "")
+		if err != nil {
+			t.Fatalf("expected media on /dev/sr0 to succeed, got %v", err)
+		}
+		if props.Device != "/dev/sr0" || props.FSLabel != "TEST_DISC" {
+			t.Fatalf("unexpected props: %+v", props)
+		}
+	})
+
+	t.Run("canceled context", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		dm := &LinuxManager{
+			globDevs: func() ([]string, error) { return []string{"/dev/sr1"}, nil },
+		}
+		_, err := dm.Detect(ctx, "")
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+	})
 }

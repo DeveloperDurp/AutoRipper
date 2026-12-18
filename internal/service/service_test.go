@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"gitlab.durp.info/durfy/apps/autoripper/internal/catalog"
+	"gitlab.durp.info/durfy/apps/autoripper/internal/drive"
 	"gitlab.durp.info/durfy/apps/autoripper/internal/makemkv"
 	"gitlab.durp.info/durfy/apps/autoripper/internal/model"
 	"gitlab.durp.info/durfy/apps/autoripper/internal/notify"
@@ -2682,6 +2683,89 @@ func TestRescanAfterPartialFailureDoesNotIncrementEpisodeNumbers(t *testing.T) {
 		st3b := waitUntilIdleOrDoneOrError(t, svc3)
 		if !st3b.Scan.SeasonEpisodes[0].Exists {
 			t.Fatalf("combined S00E01-02 must become Exists=true once both S00E01 and S00E02 are published: %+v", st3b.Scan.SeasonEpisodes)
+		}
+	})
+}
+
+func TestScanReportsOpenTrayAndNotReadyMessages(t *testing.T) {
+	t.Run("tray open", func(t *testing.T) {
+		dm := &blockingEjectDrive{
+			detectErr: fmt.Errorf("%w (/dev/sr1)", drive.ErrTrayOpen),
+		}
+		svc := New(Config{OutputDir: t.TempDir()}, dm, &fakeMKV{}, &fakeCatalog{}, fakeVerifier{})
+		defer svc.Shutdown()
+
+		err := svc.Scan(context.Background(), "")
+		if !errors.Is(err, drive.ErrTrayOpen) {
+			t.Fatalf("expected ErrTrayOpen, got %v", err)
+		}
+		st := svc.State()
+		if st.Phase != "error" {
+			t.Fatalf("expected error phase, got %q", st.Phase)
+		}
+		want := "Optical drive tray is open (/dev/sr1). Close the tray and try again."
+		if st.Message != want {
+			t.Fatalf("got message %q, want %q", st.Message, want)
+		}
+	})
+
+	t.Run("drive not ready", func(t *testing.T) {
+		dm := &blockingEjectDrive{
+			detectErr: fmt.Errorf("%w (/dev/sr1)", drive.ErrDriveNotReady),
+		}
+		svc := New(Config{OutputDir: t.TempDir()}, dm, &fakeMKV{}, &fakeCatalog{}, fakeVerifier{})
+		defer svc.Shutdown()
+
+		err := svc.Scan(context.Background(), "")
+		if !errors.Is(err, drive.ErrDriveNotReady) {
+			t.Fatalf("expected ErrDriveNotReady, got %v", err)
+		}
+		st := svc.State()
+		if st.Phase != "error" {
+			t.Fatalf("expected error phase, got %q", st.Phase)
+		}
+		want := "Optical drive is not ready (/dev/sr1). Wait for the disc to spin up and try again."
+		if st.Message != want {
+			t.Fatalf("got message %q, want %q", st.Message, want)
+		}
+	})
+
+	t.Run("disc unreadable", func(t *testing.T) {
+		dm := &blockingEjectDrive{
+			detectErr: fmt.Errorf("%w (/dev/sr1)", drive.ErrDiscUnreadable),
+		}
+		svc := New(Config{OutputDir: t.TempDir()}, dm, &fakeMKV{}, &fakeCatalog{}, fakeVerifier{})
+		defer svc.Shutdown()
+
+		err := svc.Scan(context.Background(), "")
+		if !errors.Is(err, drive.ErrDiscUnreadable) {
+			t.Fatalf("expected ErrDiscUnreadable, got %v", err)
+		}
+		st := svc.State()
+		if st.Phase != "error" {
+			t.Fatalf("expected error phase, got %q", st.Phase)
+		}
+		want := "Disc present, but filesystem could not be read (/dev/sr1). Clean or reseat the disc and try again."
+		if st.Message != want {
+			t.Fatalf("got message %q, want %q", st.Message, want)
+		}
+	})
+
+	t.Run("generic no disc", func(t *testing.T) {
+		dm := &blockingEjectDrive{
+			detectErr: fmt.Errorf("%w in any optical drive", drive.ErrNoDisc),
+		}
+		svc := New(Config{OutputDir: t.TempDir()}, dm, &fakeMKV{}, &fakeCatalog{}, fakeVerifier{})
+		defer svc.Shutdown()
+
+		err := svc.Scan(context.Background(), "")
+		if !errors.Is(err, drive.ErrNoDisc) {
+			t.Fatalf("expected ErrNoDisc, got %v", err)
+		}
+		st := svc.State()
+		want := "No disc detected: no disc detected in any optical drive"
+		if st.Message != want {
+			t.Fatalf("got message %q, want %q", st.Message, want)
 		}
 	})
 }

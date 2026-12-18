@@ -476,7 +476,16 @@ func (s *Service) runScan(scanCtx context.Context, cancel context.CancelFunc, op
 
 	props, err := s.drives.Detect(scanCtx, s.cfg.RequestedDev)
 	if err != nil {
-		s.failState(opID, "No disc detected: %v", err)
+		switch {
+		case errors.Is(err, drive.ErrTrayOpen):
+			s.failState(opID, "%s. Close the tray and try again.", capitalizeFirst(err.Error()))
+		case errors.Is(err, drive.ErrDriveNotReady):
+			s.failState(opID, "%s. Wait for the disc to spin up and try again.", capitalizeFirst(err.Error()))
+		case errors.Is(err, drive.ErrDiscUnreadable):
+			s.failState(opID, "%s. Clean or reseat the disc and try again.", capitalizeFirst(err.Error()))
+		default:
+			s.failState(opID, "No disc detected: %v", err)
+		}
 		return err
 	}
 	s.addLog("Detected disc in %s (label=%q, uuid=%s)", props.Device, props.FSLabel, props.FSUUID)
@@ -1915,4 +1924,11 @@ func findSingleMKV(dir string) (string, error) {
 		return "", fmt.Errorf("expected 1 extracted MKV in staging, found %d", len(mkvs))
 	}
 	return mkvs[0], nil
+}
+
+func capitalizeFirst(s string) string {
+	if s == "" {
+		return s
+	}
+	return strings.ToUpper(s[:1]) + s[1:]
 }
