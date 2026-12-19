@@ -10,7 +10,9 @@ const (
 	RankMovieRuntime     = 1
 	RankFlatAmbiguous    = 100
 	RankFlatCorroborated = 200
+	RankSubseqPossible   = 250 // Non-flat Play All subsequence runtime match needing verification (250..299).
 	RankFlatLikely       = 450
+	RankSubseqLikely     = 460 // Unambiguous non-flat Play All subsequence runtime match (460..499).
 	RankDiscRuntime      = 500
 	RankDVDSource        = 900
 	RankCatalog          = 1000

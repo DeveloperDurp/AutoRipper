@@ -747,28 +747,37 @@ func (s *Service) applyCatalog(ctx context.Context, scan *model.DiscScan, overri
 		fallbackMedia = scan.QueryTitle
 	}
 	rawExisting := scanExistingForMedia(s.cfg.OutputDir, fallbackMedia, scan.QueryTitle, season)
-	existingEps, confirmedStartEp := filterExistingEpisodesForDisc(rawExisting, hist, scan, order, fallbackMedia, scan.QueryTitle, season)
+	confirmedFilterSeason := 0
+	if seasonOverride > 0 {
+		confirmedFilterSeason = seasonOverride
+	}
+	existingEps, confirmedStartEp, confirmedTitleEps := filterExistingEpisodesForDisc(rawExisting, hist, scan, order, fallbackMedia, scan.QueryTitle, season, confirmedFilterSeason)
 
 	matchOpts := catalog.MatchOptions{
-		Season:           season,
-		DiscNumber:       discNum,
-		GlobalDiscID:     scan.GlobalDiscID,
-		PlayAllNum:       scan.PlayAllNumber,
-		NativeDVD:        scan.NativeDVD,
-		ExistingEpisodes: existingEps,
-		ConfirmedStartEp: confirmedStartEp,
+		Season:                 season,
+		DiscNumber:             discNum,
+		GlobalDiscID:           scan.GlobalDiscID,
+		PlayAllNum:             scan.PlayAllNumber,
+		NativeDVD:              scan.NativeDVD,
+		ExistingEpisodes:       existingEps,
+		ConfirmedStartEp:       confirmedStartEp,
+		ConfirmedTitleEpisodes: confirmedTitleEps,
 	}
 	choices := catalog.MatchCatalogWithOptions(nodes, scan.Titles, order, matchOpts)
 	pickerSeason := season
-	if !hasPrimaryMatch(choices) && season > 0 && seasonOverride <= 0 && confirmedStartEp == 0 && len(nodes) > 0 {
+	noPrimary := !hasPrimaryMatch(choices)
+	onlySubseq := !noPrimary && onlySubsequencePrimaryMatches(choices)
+	if (noPrimary || onlySubseq) && season > 0 && seasonOverride <= 0 && confirmedStartEp == 0 && len(confirmedTitleEps) == 0 && len(nodes) > 0 {
 		// Run primary-catalog all-season recovery BEFORE invoking metadata-only fallback
-		// so a mislabeled disc (e.g. S2 on an S3 disc) recovers real catalog matches first.
+		// so a mislabeled disc (e.g. S2 on an S3 disc) recovers stronger verified catalog matches
+		// or a complete unambiguous Play All run first.
 		retryOpts := matchOpts
 		retryOpts.Season = 0
 		retryOpts.ExistingEpisodes = nil
 		retryOpts.ConfirmedStartEp = 0
 		retryChoices := catalog.MatchCatalogWithOptions(nodes, scan.Titles, order, retryOpts)
-		if hasPrimaryMatch(retryChoices) {
+		if (noPrimary && hasPrimaryMatch(retryChoices)) ||
+			(onlySubseq && (maxPrimaryRank(retryChoices) >= model.RankDiscRuntime || hasCompleteUnambiguousOrderRun(retryChoices, order))) {
 			choices = retryChoices
 			if recovered := singleMatchedEpisodeSeason(choices); recovered > 0 {
 				pickerSeason = recovered
@@ -801,9 +810,10 @@ func (s *Service) applyCatalog(ctx context.Context, scan *model.DiscScan, overri
 					fallbackMedia = scan.QueryTitle
 				}
 				rawExisting = scanExistingForMedia(s.cfg.OutputDir, fallbackMedia, scan.QueryTitle, season)
-				existingEps, confirmedStartEp = filterExistingEpisodesForDisc(rawExisting, hist, scan, order, fallbackMedia, scan.QueryTitle, season)
+				existingEps, confirmedStartEp, confirmedTitleEps = filterExistingEpisodesForDisc(rawExisting, hist, scan, order, fallbackMedia, scan.QueryTitle, season, confirmedFilterSeason)
 				matchOpts.ExistingEpisodes = existingEps
 				matchOpts.ConfirmedStartEp = confirmedStartEp
+				matchOpts.ConfirmedTitleEpisodes = confirmedTitleEps
 				choices = catalog.MatchCatalogWithOptions(nodes, scan.Titles, order, matchOpts)
 			} else if tvErr != nil {
 				s.addLog("Warning: episode fallback lookup failed: %v", tvErr)
@@ -939,28 +949,58 @@ func (h *discRipHistory) rippedFor(primary, query string, season int) map[int]bo
 	return out
 }
 
-func filterExistingEpisodesForDisc(existing map[int]bool, h *discRipHistory, scan *model.DiscScan, order []model.Title, primary, query string, season int) (map[int]bool, int) {
-	if h == nil || season <= 0 {
-		return existing, 0
+func confirmedTitleEpisodesForDisc(h *discRipHistory, scan *model.DiscScan, primary, query string, season int) map[int]catalog.ConfirmedEpisode {
+	if h == nil || scan == nil || len(h.confirmedByTitle) == 0 {
+		return nil
 	}
+	wantPrimary := normalizeMediaKey(primary)
+	wantQuery := normalizeMediaKey(query)
+	byNum := make(map[int]model.Title, len(scan.Titles))
+	for _, t := range scan.Titles {
+		byNum[t.Number] = t
+	}
+	var confirmedTitles map[int]catalog.ConfirmedEpisode
+	for tNum, rec := range h.confirmedByTitle {
+		t, exists := byNum[tNum]
+		if !exists || !confirmedMatchesTitle(rec, scan.NativeDVD, t) || rec.item.Kind != "Episode" {
+			continue
+		}
+		sn, ok := parseSeasonString(rec.item.Season)
+		if !ok || (season > 0 && sn != season) {
+			continue
+		}
+		m := normalizeMediaKey(rec.item.Media)
+		if m == "" || (m != wantPrimary && (wantQuery == "" || m != wantQuery)) {
+			continue
+		}
+		if epStart, epEnd, ok := catalog.ParseEpisodeSpan(rec.item.Episode); ok {
+			if confirmedTitles == nil {
+				confirmedTitles = make(map[int]catalog.ConfirmedEpisode)
+			}
+			confirmedTitles[tNum] = catalog.ConfirmedEpisode{
+				Season:  strconv.Itoa(sn),
+				EpStart: epStart,
+				EpEnd:   epEnd,
+			}
+		}
+	}
+	return confirmedTitles
+}
+
+func filterExistingEpisodesForDisc(existing map[int]bool, h *discRipHistory, scan *model.DiscScan, order []model.Title, primary, query string, season, confirmedFilterSeason int) (map[int]bool, int, map[int]catalog.ConfirmedEpisode) {
+	if h == nil {
+		return existing, 0, nil
+	}
+	confirmedTitles := confirmedTitleEpisodesForDisc(h, scan, primary, query, confirmedFilterSeason)
+	if season <= 0 {
+		return existing, 0, confirmedTitles
+	}
+	seasonStr := strconv.Itoa(season)
 	exclude := h.rippedFor(primary, query, season)
 	minImpliedStart := 0
 	consistentStart := 0
 	startConflict := false
-	if scan != nil && len(h.confirmedByTitle) > 0 {
-		wantPrimary := normalizeMediaKey(primary)
-		wantQuery := normalizeMediaKey(query)
-		matchesTarget := func(it model.ExtractItem) bool {
-			if it.Kind != "Episode" {
-				return false
-			}
-			sn, ok := parseSeasonString(it.Season)
-			if !ok || sn != season {
-				return false
-			}
-			m := normalizeMediaKey(it.Media)
-			return m != "" && (m == wantPrimary || (wantQuery != "" && m == wantQuery))
-		}
+	if len(confirmedTitles) > 0 {
 		addRange := func(start, end int) {
 			if start < 1 {
 				start = 1
@@ -976,22 +1016,18 @@ func filterExistingEpisodesForDisc(existing map[int]bool, h *discRipHistory, sca
 			}
 		}
 
-		// If a confirmed Play All mapping exists on this disc (e.g. an E04-only retry on
-		// Disc 1 even when E07-12 already exist on disk), cap library advancement strictly
-		// below this disc's implied starting episode and anchor fuzzy runtime matching to
+		// If a confirmed Play All mapping exists on this disc for the active season (e.g. an
+		// E04-only retry on Disc 1 even when E07-12 already exist on disk), cap library advancement
+		// strictly below this disc's implied starting episode and anchor fuzzy runtime matching to
 		// the consistent confirmed start so incomplete catalogs (e.g. E13-18) never override it.
 		if len(order) >= 2 {
 			for k, t := range order {
-				rec, ok := h.confirmedByTitle[t.Number]
-				if !ok || !confirmedMatchesTitle(rec, scan.NativeDVD, t) || !matchesTarget(rec.item) {
+				conf, ok := confirmedTitles[t.Number]
+				if !ok || conf.Season != seasonStr {
 					continue
 				}
-				epStart, epEnd, ok := catalog.ParseEpisodeSpan(rec.item.Episode)
-				if !ok {
-					continue
-				}
-				impliedStart := epStart - k
-				impliedEnd := epEnd + (len(order) - 1 - k)
+				impliedStart := conf.EpStart - k
+				impliedEnd := conf.EpEnd + (len(order) - 1 - k)
 				if impliedStart >= 1 {
 					if minImpliedStart == 0 || impliedStart < minImpliedStart {
 						minImpliedStart = impliedStart
@@ -1005,18 +1041,10 @@ func filterExistingEpisodesForDisc(existing map[int]bool, h *discRipHistory, sca
 				}
 			}
 		}
-		// Also exclude any confirmed title's own episode span directly.
-		byNum := make(map[int]model.Title, len(scan.Titles))
-		for _, t := range scan.Titles {
-			byNum[t.Number] = t
-		}
-		for tNum, rec := range h.confirmedByTitle {
-			t, exists := byNum[tNum]
-			if !exists || !confirmedMatchesTitle(rec, scan.NativeDVD, t) || !matchesTarget(rec.item) {
-				continue
-			}
-			if epStart, epEnd, ok := catalog.ParseEpisodeSpan(rec.item.Episode); ok {
-				addRange(epStart, epEnd)
+		// Also exclude any confirmed title's own episode span for the active season directly.
+		for _, conf := range confirmedTitles {
+			if conf.Season == seasonStr {
+				addRange(conf.EpStart, conf.EpEnd)
 			}
 		}
 	}
@@ -1026,7 +1054,7 @@ func filterExistingEpisodesForDisc(existing map[int]bool, h *discRipHistory, sca
 		confirmedStartEp = consistentStart
 	}
 	if len(existing) == 0 || (len(exclude) == 0 && minImpliedStart == 0) {
-		return existing, confirmedStartEp
+		return existing, confirmedStartEp, confirmedTitles
 	}
 	out := make(map[int]bool, len(existing))
 	for ep := range existing {
@@ -1039,9 +1067,9 @@ func filterExistingEpisodesForDisc(existing map[int]bool, h *discRipHistory, sca
 		out[ep] = true
 	}
 	if len(out) == 0 {
-		return nil, confirmedStartEp
+		return nil, confirmedStartEp, confirmedTitles
 	}
-	return out, confirmedStartEp
+	return out, confirmedStartEp, confirmedTitles
 }
 
 func confirmedMatchesTitle(rec confirmedTitle, nativeDVD bool, t model.Title) bool {
@@ -1261,6 +1289,78 @@ func hasPrimaryMatch(choices catalog.Choices) bool {
 		}
 	}
 	return false
+}
+
+func maxPrimaryRank(choices catalog.Choices) int {
+	best := 0
+	for _, ranks := range choices {
+		for r, matches := range ranks {
+			if r <= best {
+				continue
+			}
+			for m := range matches {
+				if m.Kind == "Episode" || m.Kind == "MainMovie" {
+					best = r
+					break
+				}
+			}
+		}
+	}
+	return best
+}
+
+func onlySubsequencePrimaryMatches(choices catalog.Choices) bool {
+	found := false
+	for _, ranks := range choices {
+		for r, matches := range ranks {
+			isSubseqOrAmbig := (r >= model.RankSubseqPossible && r < model.RankFlatLikely) ||
+				(r >= model.RankSubseqLikely && r < model.RankDiscRuntime) ||
+				r == model.RankFlatAmbiguous
+			for m := range matches {
+				if m.Kind != "Episode" && m.Kind != "MainMovie" {
+					continue
+				}
+				found = true
+				if !isSubseqOrAmbig {
+					return false
+				}
+			}
+		}
+	}
+	return found
+}
+
+// hasCompleteUnambiguousOrderRun reports whether every Play All title in order has a single
+// unambiguous Episode match at a complete-sequence rank (contiguous matchRuns covering all of
+// order, RankFlatLikely, or a verified >= RankDiscRuntime tier).
+func hasCompleteUnambiguousOrderRun(choices catalog.Choices, order []model.Title) bool {
+	if len(order) < 2 {
+		return false
+	}
+	for _, t := range order {
+		ranks := choices[t.Number]
+		if len(ranks) == 0 {
+			return false
+		}
+		best := 0
+		for r := range ranks {
+			if r > best {
+				best = r
+			}
+		}
+		isCompleteRank := (best >= len(order) && best < model.RankFlatAmbiguous) ||
+			best == model.RankFlatLikely ||
+			best >= model.RankDiscRuntime
+		if !isCompleteRank || len(ranks[best]) != 1 {
+			return false
+		}
+		for m := range ranks[best] {
+			if m.Kind != "Episode" {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func singleMatchedEpisodeSeason(choices catalog.Choices) int {

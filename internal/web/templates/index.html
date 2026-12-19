@@ -640,6 +640,7 @@
 let appState = null;
 let edits = {}; // keyed by title.number -> {selected, kind, media, season, episode, episodeTitle}
 let lastScanSig = "";
+let seqUserPicked = false;
 let lastTableRenderKey = "";
 let lastPhaseAlertKey = "";
 let lastInstanceId = "";
@@ -761,6 +762,7 @@ function syncEditsFromScan(scan) {
     return;
   }
   lastScanSig = sig;
+  seqUserPicked = false;
   edits = {};
   const defaultMedia = scan.catalogMedia || scan.queryTitle || "";
   for (const s of (scan.suggestions || [])) {
@@ -957,11 +959,19 @@ function onEdit(num, field, value) {
     itemEl.classList.toggle("dim", !row.selected && isHidden);
     itemEl.classList.toggle("is-movie", row.kind !== "Episode");
   }
-  if (field === "selected" && appState && appState.scan && (!appState.scan.orderNumbers || appState.scan.orderNumbers.length < 2)) {
-    const lbl = document.querySelector("#seqBar .seq-bar-label");
-    if (lbl) {
-      const target = sequenceTargetInfo(appState.scan);
-      lbl.textContent = `Assign ${target.label} starting at:`;
+  if (field === "selected" && appState && appState.scan) {
+    const busy = !!(appState.phase === "scanning" || appState.phase === "extracting" || appState.phase === "ejecting");
+    if (!seqUserPicked) {
+      renderSequenceBar(appState.scan, busy);
+    } else {
+      const lbl = document.querySelector("#seqBar .seq-bar-label");
+      if (lbl) {
+        const target = sequenceTargetInfo(appState.scan);
+        const hasEps = !!(appState.scan.seasonEpisodes && appState.scan.seasonEpisodes.length > 0);
+        lbl.textContent = hasEps
+          ? `Assign ${target.label} starting at:`
+          : `Number ${target.label} starting at Ep:`;
+      }
     }
   }
   updateExtractButton();
@@ -969,18 +979,29 @@ function onEdit(num, field, value) {
 
 function sequenceTargetInfo(sc) {
   if (!sc || !sc.suggestions) return { label: "", numbers: [] };
-  if (sc.orderNumbers && sc.orderNumbers.length >= 2) {
+  const checked = sc.suggestions
+    .filter(s => !s.isPlayAll && edits[s.title.number] && edits[s.title.number].selected)
+    .map(s => s.title.number);
+  const hasPlayAll = !!(sc.orderNumbers && sc.orderNumbers.length >= 2);
+  if (checked.length >= 1) {
+    if (hasPlayAll && checked.length === sc.orderNumbers.length && checked.every((n, i) => n === sc.orderNumbers[i])) {
+      return { label: `Play All (${sc.orderNumbers.length} titles)`, numbers: sc.orderNumbers.slice() };
+    }
+    return { label: `selected (${checked.length} title${checked.length === 1 ? "" : "s"})`, numbers: checked };
+  }
+  if (hasPlayAll) {
+    const orderSet = new Set(sc.orderNumbers);
+    const matchedOrder = sc.suggestions
+      .filter(s => orderSet.has(s.title.number) && s.confidenceRank > 0 && s.kind === "Episode" && s.episode)
+      .map(s => s.title.number);
+    if (matchedOrder.length >= 2 && matchedOrder.length < sc.orderNumbers.length) {
+      return { label: `matched Play All (${matchedOrder.length} titles)`, numbers: matchedOrder };
+    }
     return { label: `Play All (${sc.orderNumbers.length} titles)`, numbers: sc.orderNumbers.slice() };
   }
   const hinted = sc.suggestions.filter(s => s.episodeHint).map(s => s.title.number);
   if (hinted.length >= 2) {
     return { label: `likely episodes (${hinted.length} titles)`, numbers: hinted };
-  }
-  const checked = sc.suggestions
-    .filter(s => !s.isPlayAll && edits[s.title.number] && edits[s.title.number].selected)
-    .map(s => s.title.number);
-  if (checked.length >= 1) {
-    return { label: `selected (${checked.length} title${checked.length === 1 ? "" : "s"})`, numbers: checked };
   }
   return { label: "selected titles", numbers: [] };
 }
@@ -1071,6 +1092,17 @@ function renderSequenceBar(sc, busy) {
     }
     if (defaultIdx < 0 && !placeholderLabel) defaultIdx = 0;
 
+    if (seqUserPicked) {
+      const prevSel = document.getElementById("seqStartEp");
+      if (prevSel && prevSel.value !== "") {
+        const pIdx = parseInt(prevSel.value, 10);
+        if (!isNaN(pIdx) && pIdx >= 0 && pIdx < eps.length) {
+          defaultIdx = pIdx;
+          placeholderLabel = "";
+        }
+      }
+    }
+
     let options = "";
     if (placeholderLabel) {
       options += `<option value="" selected>${esc(placeholderLabel)}</option>`;
@@ -1084,7 +1116,7 @@ function renderSequenceBar(sc, busy) {
     }
     bar.innerHTML = `
       <span class="seq-bar-label">Assign ${esc(target.label)} starting at:</span>
-      <select id="seqStartEp" aria-label="Starting episode" ${busy ? "disabled" : ""}>${options}</select>
+      <select id="seqStartEp" aria-label="Starting episode" onchange="seqUserPicked=true" ${busy ? "disabled" : ""}>${options}</select>
       <button type="button" onclick="applyEpisodeSequence()" ${busy ? "disabled" : ""}>Apply Sequence</button>
     `;
     bar.style.display = "flex";
@@ -1092,11 +1124,12 @@ function renderSequenceBar(sc, busy) {
   }
 
   // Zero-DB Play All sequential numbering helper.
+  const numTargets = target.numbers.length > 0 ? target.numbers : sc.orderNumbers;
   const inferNumericStart = confirmedOnly => {
     let inferredStart = -1;
     let consistentStart = true;
-    for (let k = 0; k < sc.orderNumbers.length; k++) {
-      const row = edits[sc.orderNumbers[k]];
+    for (let k = 0; k < numTargets.length; k++) {
+      const row = edits[numTargets[k]];
       if (!row || !/^\d+$/.test(String(row.episode || "").trim())) continue;
       if (confirmedOnly && !row.fromDiscHistory) continue;
       const parsed = parseInt(row.episode, 10);
@@ -1110,9 +1143,16 @@ function renderSequenceBar(sc, busy) {
   let startNum = inferNumericStart(true);
   if (startNum < 1) startNum = inferNumericStart(false);
   if (startNum < 1) startNum = 1;
+  if (seqUserPicked) {
+    const prevInp = document.getElementById("seqStartNum");
+    if (prevInp && /^\d+$/.test(String(prevInp.value || "").trim())) {
+      const pNum = parseInt(prevInp.value, 10);
+      if (pNum >= 1) startNum = pNum;
+    }
+  }
   bar.innerHTML = `
     <span class="seq-bar-label">Number ${esc(target.label)} starting at Ep:</span>
-    <input id="seqStartNum" type="number" inputmode="numeric" min="1" max="9999" value="${startNum}" aria-label="Starting episode number" ${busy ? "disabled" : ""}>
+    <input id="seqStartNum" type="number" inputmode="numeric" min="1" max="9999" value="${startNum}" aria-label="Starting episode number" oninput="seqUserPicked=true" ${busy ? "disabled" : ""}>
     <button type="button" onclick="applyNumericSequence()" ${busy ? "disabled" : ""}>Apply Numbers</button>
   `;
   bar.style.display = "flex";
@@ -1178,6 +1218,7 @@ function applyEpisodeSequence() {
     edits[tNum].exists = !!ep.exists;
     edits[tNum].selected = !ep.exists;
   }
+  seqUserPicked = false;
   renderTable(true);
 }
 
@@ -1191,9 +1232,11 @@ function applyNumericSequence() {
     showAlert("Enter a starting episode number of 1 or higher.", "warn", true);
     return;
   }
+  const target = sequenceTargetInfo(sc);
+  const targets = target.numbers.length > 0 ? target.numbers : sc.orderNumbers;
   showAlert("");
-  for (let i = 0; i < sc.orderNumbers.length; i++) {
-    const tNum = sc.orderNumbers[i];
+  for (let i = 0; i < targets.length; i++) {
+    const tNum = targets[i];
     if (!edits[tNum]) continue;
     const epStr = String(startNum + i);
     const nextSeason = edits[tNum].season || (sc.season ? String(sc.season) : "");
@@ -1210,6 +1253,7 @@ function applyNumericSequence() {
     edits[tNum].exists = sameAsExisting;
     edits[tNum].selected = !sameAsExisting;
   }
+  seqUserPicked = false;
   renderTable(true);
 }
 

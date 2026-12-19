@@ -2769,3 +2769,680 @@ func TestScanReportsOpenTrayAndNotReadyMessages(t *testing.T) {
 		}
 	})
 }
+
+func TestSubsequenceDoesNotSuppressAllSeasonRecoveryOrCollideWithConfirmedHistory(t *testing.T) {
+	t.Run("fuzzy S2 subsequence does not suppress stronger S3 native DVD all-season recovery", func(t *testing.T) {
+		// Mislabeled S2 DVD whose 4 titles match S3E07..E10 by exact native DVD (SourceFile, Duration),
+		// while S2 happens to have a 3-of-4 runtime subsequence match.
+		dvdTitles := []model.Title{
+			{Number: 1, Seconds: 1327, Chapters: 5, Source: "01", Parts: []uint64{100, 101}, CellSig: "vts01:1-2"},
+			{Number: 2, Seconds: 2050, Chapters: 5, Source: "02", Parts: []uint64{200, 201}, CellSig: "vts01:3-4"},
+			{Number: 3, Seconds: 1328, Chapters: 5, Source: "03", Parts: []uint64{300, 301}, CellSig: "vts01:5-6"},
+			{Number: 4, Seconds: 2174, Chapters: 5, Source: "04", Parts: []uint64{400, 401}, CellSig: "vts01:7-8"},
+			{Number: 5, Seconds: 6879, Chapters: 20, Source: "05", Parts: []uint64{100, 101, 200, 201, 300, 301, 400, 401}, CellSig: "vts01:1-8"},
+		}
+		cat := &fakeCatalog{
+			nodes: []catalog.MediaNode{{
+				Title: "Mislabeled Show",
+				Releases: []catalog.ReleaseNode{{
+					Title: "Complete Series DVD",
+					Discs: []catalog.DiscNode{
+						{
+							Name: "Season 2 Disc 2",
+							Titles: []catalog.EntryNode{
+								{SourceFile: "00007.mpls", Duration: "0:22:07", Item: &catalog.ItemNode{Type: "Episode", Title: "S2 Ep 7", Season: "2", Episode: "7"}},
+								{SourceFile: "00008.mpls", Duration: "0:22:08", Item: &catalog.ItemNode{Type: "Episode", Title: "S2 Ep 8", Season: "2", Episode: "8"}},
+								{SourceFile: "00009.mpls", Duration: "0:36:14", Item: &catalog.ItemNode{Type: "Episode", Title: "S2 Ep 9", Season: "2", Episode: "9"}},
+							},
+						},
+						{
+							Name: "Season 3 Disc 2",
+							Titles: []catalog.EntryNode{
+								{SourceFile: "01", Duration: "0:22:07", Item: &catalog.ItemNode{Type: "Episode", Title: "S3 Ep 7", Season: "3", Episode: "7"}},
+								{SourceFile: "02", Duration: "0:34:10", Item: &catalog.ItemNode{Type: "Episode", Title: "S3 Ep 8", Season: "3", Episode: "8"}},
+								{SourceFile: "03", Duration: "0:22:08", Item: &catalog.ItemNode{Type: "Episode", Title: "S3 Ep 9", Season: "3", Episode: "9"}},
+								{SourceFile: "04", Duration: "0:36:14", Item: &catalog.ItemNode{Type: "Episode", Title: "S3 Ep 10", Season: "3", Episode: "10"}},
+							},
+						},
+					},
+				}},
+			}},
+		}
+		dm := &fakeDriveManager{
+			props: model.DriveProps{
+				Device:    "/dev/sr0",
+				DiskSeq:   "71",
+				FSUUID:    "mislabeled-subseq-s2-s3",
+				FSLabel:   "MISLABELED_SHOW",
+				VolumeSet: "S2_D2_R1",
+				IsDVD:     true,
+				HasMedia:  true,
+			},
+		}
+		svc := New(Config{OutputDir: t.TempDir()}, dm, &fakeMKV{}, cat, fakeVerifier{})
+		defer svc.Shutdown()
+		svc.SetDVDReader(func(_ string) ([]model.Title, error) { return dvdTitles, nil })
+
+		if err := svc.Scan(context.Background(), ""); err != nil {
+			t.Fatalf("Scan failed: %v", err)
+		}
+		st := svc.State()
+		if len(st.Scan.Suggestions) < 4 {
+			t.Fatalf("expected >=4 suggestions, got %+v", st.Scan.Suggestions)
+		}
+		for i, wantEp := range []string{"7", "8", "9", "10"} {
+			sg := st.Scan.Suggestions[i]
+			if sg.Season != "3" || sg.Episode != wantEp || !sg.Selected || sg.Confidence != "catalog" {
+				t.Fatalf("row %d: expected S03E%s catalog selected via all-season recovery, got %+v", i, wantEp, sg)
+			}
+		}
+	})
+
+	t.Run("confirmed disc history on skipped Play All title prevents subsequence collision", func(t *testing.T) {
+		dvdTitles := []model.Title{
+			{Number: 4, Seconds: 1327, Chapters: 5, Source: "04", Parts: []uint64{100, 101}, CellSig: "vts01:1-2"},
+			{Number: 5, Seconds: 2050, Chapters: 5, Source: "05", Parts: []uint64{200, 201}, CellSig: "vts01:3-4"},
+			{Number: 6, Seconds: 1328, Chapters: 5, Source: "06", Parts: []uint64{300, 301}, CellSig: "vts01:5-6"},
+			{Number: 7, Seconds: 2174, Chapters: 5, Source: "07", Parts: []uint64{400, 401}, CellSig: "vts01:7-8"},
+			{Number: 1, Seconds: 6879, Chapters: 20, Source: "01", Parts: []uint64{100, 101, 200, 201, 300, 301, 400, 401}, CellSig: "vts01:1-8"},
+		}
+		mkvInfo := makemkv.InfoResult{
+			Label:  "THE_OFFICE_S7_D4",
+			Medium: "DVD",
+			Titles: []model.Title{
+				{Number: 0, Seconds: 1327, Chapters: 5, Source: "04"},
+				{Number: 1, Seconds: 2050, Chapters: 5, Source: "05"},
+				{Number: 2, Seconds: 1328, Chapters: 5, Source: "06"},
+				{Number: 3, Seconds: 2174, Chapters: 5, Source: "07"},
+			},
+		}
+		cat := &fakeCatalog{
+			nodes: []catalog.MediaNode{{
+				Title: "The Office",
+				Releases: []catalog.ReleaseNode{{
+					Title: "Season 7 Blu-ray",
+					Discs: []catalog.DiscNode{{
+						Name: "Disc 4",
+						Titles: []catalog.EntryNode{
+							{SourceFile: "00019.mpls", Duration: "0:22:07", Item: &catalog.ItemNode{Type: "Episode", Title: "Garage Sale", Season: "7", Episode: "19"}},
+							{SourceFile: "00020.mpls", Duration: "0:22:07", Item: &catalog.ItemNode{Type: "Episode", Title: "Training Day", Season: "7", Episode: "20"}},
+							{SourceFile: "00021.mpls", Duration: "0:22:08", Item: &catalog.ItemNode{Type: "Episode", Title: "Michael's Last Dundies", Season: "7", Episode: "21"}},
+							{SourceFile: "00022.mpls", Duration: "0:36:14", Item: &catalog.ItemNode{Type: "Episode", Title: "Goodbye, Michael", Season: "7", Episode: "22"}},
+						},
+					}},
+				}},
+			}},
+		}
+		dm := &fakeDriveManager{
+			props: model.DriveProps{
+				Device:   "/dev/sr0",
+				DiskSeq:  "72",
+				FSUUID:   "office-s7-d4-confirmed-t5",
+				FSLabel:  "THE_OFFICE_S7_D4",
+				IsDVD:    true,
+				HasMedia: true,
+			},
+		}
+		// MakeMKV index 1 corresponds to physical title #5 (source "05"); fail extraction to record confirmed history.
+		mk := &failOnTitleMKV{info: mkvInfo, failTitle: 1}
+		svc := New(Config{OutputDir: t.TempDir(), AutoEject: false}, dm, mk, cat, fakeVerifier{})
+		defer svc.Shutdown()
+		svc.SetDVDReader(func(_ string) ([]model.Title, error) { return dvdTitles, nil })
+
+		if err := svc.Scan(context.Background(), ""); err != nil {
+			t.Fatalf("Scan 1 failed: %v", err)
+		}
+		if err := svc.Extract(context.Background(), model.ExtractRequest{
+			ScanID: svc.State().Scan.ScanID,
+			Items: []model.ExtractItem{{
+				TitleNumber:  5,
+				Kind:         "Episode",
+				Media:        "The Office",
+				Season:       "7",
+				Episode:      "21",
+				EpisodeTitle: "Michael's Last Dundies",
+			}},
+		}); err != nil {
+			t.Fatalf("Extract failed: %v", err)
+		}
+		_ = waitUntilIdleOrDoneOrError(t, svc)
+
+		if err := svc.Scan(context.Background(), ""); err != nil {
+			t.Fatalf("Rescan failed: %v", err)
+		}
+		byNum := make(map[int]model.Suggestion)
+		for _, sg := range svc.State().Scan.Suggestions {
+			byNum[sg.Title.Number] = sg
+		}
+		if s5 := byNum[5]; s5.Episode != "21" || !s5.FromDiscHistory || s5.Selected {
+			t.Fatalf("expected T5 restored from confirmed history as unselected E21, got %+v", s5)
+		}
+		if s6 := byNum[6]; s6.Selected || s6.Episode == "21" {
+			t.Fatalf("T6 must NOT collide with confirmed T5=E21 or auto-select: %+v", s6)
+		}
+	})
+
+	t.Run("multi-title extraction with inconsistent implied starts never lets all-season recovery bypass confirmed history", func(t *testing.T) {
+		dvdTitles := []model.Title{
+			{Number: 4, Seconds: 1327, Chapters: 5, Source: "04", Parts: []uint64{100, 101}, CellSig: "vts01:1-2"},
+			{Number: 5, Seconds: 2050, Chapters: 5, Source: "05", Parts: []uint64{200, 201}, CellSig: "vts01:3-4"},
+			{Number: 6, Seconds: 1328, Chapters: 5, Source: "06", Parts: []uint64{300, 301}, CellSig: "vts01:5-6"},
+			{Number: 7, Seconds: 2174, Chapters: 5, Source: "07", Parts: []uint64{400, 401}, CellSig: "vts01:7-8"},
+			{Number: 1, Seconds: 6879, Chapters: 20, Source: "01", Parts: []uint64{100, 101, 200, 201, 300, 301, 400, 401}, CellSig: "vts01:1-8"},
+			{Number: 11, Seconds: 807, Chapters: 3, Source: "11", Parts: []uint64{500, 501}, CellSig: "vts01:9-10"},
+			{Number: 12, Seconds: 372, Chapters: 2, Source: "12", Parts: []uint64{600, 601}, CellSig: "vts01:11-12"},
+		}
+		mkvInfo := makemkv.InfoResult{
+			Label:  "THE_OFFICE_S7_D4",
+			Medium: "DVD",
+			Titles: []model.Title{
+				{Number: 0, Seconds: 1327, Chapters: 5, Source: "04"},
+				{Number: 1, Seconds: 2050, Chapters: 5, Source: "05"},
+				{Number: 2, Seconds: 1328, Chapters: 5, Source: "06"},
+				{Number: 3, Seconds: 2174, Chapters: 5, Source: "07"},
+			},
+		}
+		cat := &fakeCatalog{
+			nodes: []catalog.MediaNode{{
+				Title: "The Office",
+				Releases: []catalog.ReleaseNode{{
+					Title: "Season 7 Blu-ray",
+					Discs: []catalog.DiscNode{
+						{
+							Name: "Disc 3",
+							Titles: []catalog.EntryNode{
+								{SourceFile: "00019.mpls", Duration: "0:22:07", Item: &catalog.ItemNode{Type: "Episode", Title: "Garage Sale", Season: "7", Episode: "19"}},
+							},
+						},
+						{
+							Name: "Disc 4",
+							Titles: []catalog.EntryNode{
+								{SourceFile: "00020.mpls", Duration: "0:22:07", Item: &catalog.ItemNode{Type: "Episode", Title: "Training Day", Season: "7", Episode: "20"}},
+								{SourceFile: "00021.mpls", Duration: "0:22:08", Item: &catalog.ItemNode{Type: "Episode", Title: "Michael's Last Dundies", Season: "7", Episode: "21"}},
+								{SourceFile: "00022.mpls", Duration: "0:36:14", Item: &catalog.ItemNode{Type: "Episode", Title: "Goodbye, Michael", Season: "7", Episode: "22"}},
+								{SourceFile: "00080.mpls", Duration: "0:13:27", Item: &catalog.ItemNode{Type: "Extra", Title: "Deleted Scenes", Season: "7"}},
+								{SourceFile: "00081.mpls", Duration: "0:06:12", Item: &catalog.ItemNode{Type: "Extra", Title: "Bloopers", Season: "7"}},
+							},
+						},
+					},
+				}},
+			}},
+		}
+		dm := &fakeDriveManager{
+			props: model.DriveProps{
+				Device:   "/dev/sr0",
+				DiskSeq:  "73",
+				FSUUID:   "office-s7-d4-multi-confirmed",
+				FSLabel:  "THE_OFFICE_S7_D4",
+				IsDVD:    true,
+				HasMedia: true,
+			},
+		}
+		// Extract #4=E20 (succeeds), #5=E21 (fails at MakeMKV index 1), #7=E22 (succeeds).
+		// Implied starts conflict (20-0=20 vs 22-3=19), so confirmedStartEp==0 while confirmedTitleEps is populated.
+		mk := &failOnTitleMKV{info: mkvInfo, failTitle: 1}
+		svc := New(Config{OutputDir: t.TempDir(), AutoEject: false}, dm, mk, cat, fakeVerifier{})
+		defer svc.Shutdown()
+		svc.SetDVDReader(func(_ string) ([]model.Title, error) { return dvdTitles, nil })
+
+		if err := svc.Scan(context.Background(), ""); err != nil {
+			t.Fatalf("Scan 1 failed: %v", err)
+		}
+		if err := svc.Extract(context.Background(), model.ExtractRequest{
+			ScanID: svc.State().Scan.ScanID,
+			Items: []model.ExtractItem{
+				{TitleNumber: 4, Kind: "Episode", Media: "The Office", Season: "7", Episode: "20", EpisodeTitle: "Training Day"},
+				{TitleNumber: 5, Kind: "Episode", Media: "The Office", Season: "7", Episode: "21", EpisodeTitle: "Michael's Last Dundies"},
+				{TitleNumber: 7, Kind: "Episode", Media: "The Office", Season: "7", Episode: "22", EpisodeTitle: "Goodbye, Michael"},
+			},
+		}); err != nil {
+			t.Fatalf("Extract failed: %v", err)
+		}
+		_ = waitUntilIdleOrDoneOrError(t, svc)
+
+		if err := svc.Scan(context.Background(), ""); err != nil {
+			t.Fatalf("Rescan failed: %v", err)
+		}
+		byNum := make(map[int]model.Suggestion)
+		for _, sg := range svc.State().Scan.Suggestions {
+			byNum[sg.Title.Number] = sg
+		}
+		if s5 := byNum[5]; s5.Episode != "21" || !s5.FromDiscHistory || s5.Selected {
+			t.Fatalf("expected T5 restored from confirmed history as unselected E21, got %+v", s5)
+		}
+		if s6 := byNum[6]; s6.Selected || s6.Episode == "21" {
+			t.Fatalf("T6 must NOT be auto-selected or collide with confirmed T5=E21 via all-season recovery: %+v", s6)
+		}
+	})
+
+	t.Run("unknown-season scan retains confirmed history and prevents subsequence collision", func(t *testing.T) {
+		dvdTitles := []model.Title{
+			{Number: 4, Seconds: 1327, Chapters: 5, Source: "04", Parts: []uint64{100, 101}, CellSig: "vts01:1-2"},
+			{Number: 5, Seconds: 2050, Chapters: 5, Source: "05", Parts: []uint64{200, 201}, CellSig: "vts01:3-4"},
+			{Number: 6, Seconds: 1328, Chapters: 5, Source: "06", Parts: []uint64{300, 301}, CellSig: "vts01:5-6"},
+			{Number: 7, Seconds: 2174, Chapters: 5, Source: "07", Parts: []uint64{400, 401}, CellSig: "vts01:7-8"},
+			{Number: 1, Seconds: 6879, Chapters: 20, Source: "01", Parts: []uint64{100, 101, 200, 201, 300, 301, 400, 401}, CellSig: "vts01:1-8"},
+			{Number: 11, Seconds: 807, Chapters: 3, Source: "11", Parts: []uint64{500, 501}, CellSig: "vts01:9-10"},
+			{Number: 12, Seconds: 372, Chapters: 2, Source: "12", Parts: []uint64{600, 601}, CellSig: "vts01:11-12"},
+		}
+		mkvInfo := makemkv.InfoResult{
+			Label:  "THE_OFFICE",
+			Medium: "DVD",
+			Titles: []model.Title{
+				{Number: 0, Seconds: 1327, Chapters: 5, Source: "04"},
+				{Number: 1, Seconds: 2050, Chapters: 5, Source: "05"},
+				{Number: 2, Seconds: 1328, Chapters: 5, Source: "06"},
+				{Number: 3, Seconds: 2174, Chapters: 5, Source: "07"},
+			},
+		}
+		cat := &fakeCatalog{
+			nodes: []catalog.MediaNode{{
+				Title: "The Office",
+				Releases: []catalog.ReleaseNode{{
+					Title: "Season 7 Blu-ray",
+					Discs: []catalog.DiscNode{
+						{
+							Name: "Disc 3",
+							Titles: []catalog.EntryNode{
+								{SourceFile: "00019.mpls", Duration: "0:22:07", Item: &catalog.ItemNode{Type: "Episode", Title: "Garage Sale", Season: "7", Episode: "19"}},
+							},
+						},
+						{
+							Name: "Disc 4",
+							Titles: []catalog.EntryNode{
+								{SourceFile: "00020.mpls", Duration: "0:22:07", Item: &catalog.ItemNode{Type: "Episode", Title: "Training Day", Season: "7", Episode: "20"}},
+								{SourceFile: "00021.mpls", Duration: "0:22:08", Item: &catalog.ItemNode{Type: "Episode", Title: "Michael's Last Dundies", Season: "7", Episode: "21"}},
+								{SourceFile: "00022.mpls", Duration: "0:36:14", Item: &catalog.ItemNode{Type: "Episode", Title: "Goodbye, Michael", Season: "7", Episode: "22"}},
+								{SourceFile: "00080.mpls", Duration: "0:13:27", Item: &catalog.ItemNode{Type: "Extra", Title: "Deleted Scenes", Season: "7"}},
+								{SourceFile: "00081.mpls", Duration: "0:06:12", Item: &catalog.ItemNode{Type: "Extra", Title: "Bloopers", Season: "7"}},
+							},
+						},
+					},
+				}},
+			}},
+		}
+		dm := &fakeDriveManager{
+			props: model.DriveProps{
+				Device:   "/dev/sr0",
+				DiskSeq:  "74",
+				FSUUID:   "office-unknown-season-confirmed-t5",
+				FSLabel:  "THE_OFFICE", // No season in label -> season == 0!
+				IsDVD:    true,
+				HasMedia: true,
+			},
+		}
+		mk := &failOnTitleMKV{info: mkvInfo, failTitle: 1}
+		svc := New(Config{OutputDir: t.TempDir(), AutoEject: false}, dm, mk, cat, fakeVerifier{})
+		defer svc.Shutdown()
+		svc.SetDVDReader(func(_ string) ([]model.Title, error) { return dvdTitles, nil })
+
+		if err := svc.Scan(context.Background(), ""); err != nil {
+			t.Fatalf("Scan 1 failed: %v", err)
+		}
+		if err := svc.Extract(context.Background(), model.ExtractRequest{
+			ScanID: svc.State().Scan.ScanID,
+			Items: []model.ExtractItem{{
+				TitleNumber: 5, Kind: "Episode", Media: "The Office", Season: "7", Episode: "21", EpisodeTitle: "Michael's Last Dundies",
+			}},
+		}); err != nil {
+			t.Fatalf("Extract failed: %v", err)
+		}
+		_ = waitUntilIdleOrDoneOrError(t, svc)
+
+		if err := svc.Scan(context.Background(), ""); err != nil {
+			t.Fatalf("Rescan failed: %v", err)
+		}
+		byNum := make(map[int]model.Suggestion)
+		for _, sg := range svc.State().Scan.Suggestions {
+			byNum[sg.Title.Number] = sg
+		}
+		if s5 := byNum[5]; s5.Episode != "21" || !s5.FromDiscHistory || s5.Selected {
+			t.Fatalf("expected T5 restored from confirmed history on unknown-season scan, got %+v", s5)
+		}
+		if s6 := byNum[6]; s6.Selected || s6.Episode == "21" {
+			t.Fatalf("unknown-season scan must NOT auto-select T6 as S07E21 when T5 is confirmed as S07E21: %+v", s6)
+		}
+	})
+
+	t.Run("confirmed title after interleaved gap matches its real slot instead of rejecting E20-E22", func(t *testing.T) {
+		outDir := t.TempDir()
+		s7Dir := filepath.Join(outDir, "The Office", "Season 07")
+		if err := os.MkdirAll(s7Dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range []string{
+			"The Office - S07e17 - Threat Level Midnight.mkv",
+			"The Office - S07e18 - Todd Packer.mkv",
+			"The Office - S07e19 - Garage Sale.mkv",
+		} {
+			if err := os.WriteFile(filepath.Join(s7Dir, f), []byte("ok"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		dvdTitles := []model.Title{
+			{Number: 4, Seconds: 1327, Chapters: 5, Source: "04", Parts: []uint64{100, 101}, CellSig: "vts01:1-2"},
+			{Number: 5, Seconds: 2050, Chapters: 5, Source: "05", Parts: []uint64{200, 201}, CellSig: "vts01:3-4"},
+			{Number: 6, Seconds: 1328, Chapters: 5, Source: "06", Parts: []uint64{300, 301}, CellSig: "vts01:5-6"},
+			{Number: 7, Seconds: 2174, Chapters: 5, Source: "07", Parts: []uint64{400, 401}, CellSig: "vts01:7-8"},
+			{Number: 1, Seconds: 6879, Chapters: 20, Source: "01", Parts: []uint64{100, 101, 200, 201, 300, 301, 400, 401}, CellSig: "vts01:1-8"},
+		}
+		mkvInfo := makemkv.InfoResult{
+			Label:  "THE_OFFICE_S7_D4",
+			Medium: "DVD",
+			Titles: []model.Title{
+				{Number: 0, Seconds: 1327, Chapters: 5, Source: "04"},
+				{Number: 1, Seconds: 2050, Chapters: 5, Source: "05"},
+				{Number: 2, Seconds: 1328, Chapters: 5, Source: "06"},
+				{Number: 3, Seconds: 2174, Chapters: 5, Source: "07"},
+			},
+		}
+		cat := &fakeCatalog{
+			nodes: []catalog.MediaNode{{
+				Title: "The Office",
+				Releases: []catalog.ReleaseNode{{
+					Title: "Season 7 Blu-ray",
+					Discs: []catalog.DiscNode{{
+						Name: "Disc 4",
+						Titles: []catalog.EntryNode{
+							{SourceFile: "00019.mpls", Duration: "0:22:07", Item: &catalog.ItemNode{Type: "Episode", Title: "Garage Sale", Season: "7", Episode: "19"}},
+							{SourceFile: "00020.mpls", Duration: "0:22:07", Item: &catalog.ItemNode{Type: "Episode", Title: "Training Day", Season: "7", Episode: "20"}},
+							{SourceFile: "00021.mpls", Duration: "0:22:08", Item: &catalog.ItemNode{Type: "Episode", Title: "Michael's Last Dundies", Season: "7", Episode: "21"}},
+							{SourceFile: "00022.mpls", Duration: "0:36:14", Item: &catalog.ItemNode{Type: "Episode", Title: "Goodbye, Michael", Season: "7", Episode: "22"}},
+						},
+					}},
+				}},
+			}},
+		}
+		dm := &fakeDriveManager{
+			props: model.DriveProps{
+				Device:   "/dev/sr0",
+				DiskSeq:  "75",
+				FSUUID:   "office-s7-d4-confirmed-t6-after-gap",
+				FSLabel:  "THE_OFFICE_S7_D4",
+				IsDVD:    true,
+				HasMedia: true,
+			},
+		}
+		// Fail MakeMKV index 2 (physical title #6 = E21, after skipped #5).
+		mk := &failOnTitleMKV{info: mkvInfo, failTitle: 2}
+		svc := New(Config{OutputDir: outDir, AutoEject: false}, dm, mk, cat, fakeVerifier{})
+		defer svc.Shutdown()
+		svc.SetDVDReader(func(_ string) ([]model.Title, error) { return dvdTitles, nil })
+
+		if err := svc.Scan(context.Background(), ""); err != nil {
+			t.Fatalf("Scan 1 failed: %v", err)
+		}
+		if err := svc.Extract(context.Background(), model.ExtractRequest{
+			ScanID: svc.State().Scan.ScanID,
+			Items: []model.ExtractItem{{
+				TitleNumber: 6, Kind: "Episode", Media: "The Office", Season: "7", Episode: "21", EpisodeTitle: "Michael's Last Dundies",
+			}},
+		}); err != nil {
+			t.Fatalf("Extract failed: %v", err)
+		}
+		_ = waitUntilIdleOrDoneOrError(t, svc)
+
+		if err := svc.Scan(context.Background(), ""); err != nil {
+			t.Fatalf("Rescan failed: %v", err)
+		}
+		byNum := make(map[int]model.Suggestion)
+		for _, sg := range svc.State().Scan.Suggestions {
+			byNum[sg.Title.Number] = sg
+		}
+		if byNum[4].Episode != "20" || byNum[6].Episode != "21" || byNum[7].Episode != "22" {
+			t.Fatalf("expected E20/E21/E22 preserved after confirming T6=E21 past skipped T5, got T4=%+v T6=%+v T7=%+v", byNum[4], byNum[6], byNum[7])
+		}
+		if byNum[5].Episode != "" || byNum[5].Selected {
+			t.Fatalf("skipped T5 must stay blank and unselected (must not get fallback E20), got %+v", byNum[5])
+		}
+	})
+
+	t.Run("mislabeled S2 DVD prefers complete Blu-ray-sourced S3 ordered run over partial S2 subsequence", func(t *testing.T) {
+		dvdTitles := []model.Title{
+			{Number: 1, Seconds: 1327, Chapters: 5, Source: "01", Parts: []uint64{100, 101}, CellSig: "vts01:1-2"},
+			{Number: 2, Seconds: 2050, Chapters: 5, Source: "02", Parts: []uint64{200, 201}, CellSig: "vts01:3-4"},
+			{Number: 3, Seconds: 1328, Chapters: 5, Source: "03", Parts: []uint64{300, 301}, CellSig: "vts01:5-6"},
+			{Number: 4, Seconds: 2174, Chapters: 5, Source: "04", Parts: []uint64{400, 401}, CellSig: "vts01:7-8"},
+			{Number: 5, Seconds: 6879, Chapters: 20, Source: "05", Parts: []uint64{100, 101, 200, 201, 300, 301, 400, 401}, CellSig: "vts01:1-8"},
+		}
+		cat := &fakeCatalog{
+			nodes: []catalog.MediaNode{{
+				Title: "Mislabeled Show",
+				Releases: []catalog.ReleaseNode{{
+					Title: "Complete Series Blu-ray",
+					Discs: []catalog.DiscNode{
+						{
+							Name: "Season 2 Disc 2",
+							Titles: []catalog.EntryNode{
+								{SourceFile: "00007.mpls", Duration: "0:22:07", Item: &catalog.ItemNode{Type: "Episode", Title: "S2 Ep 7", Season: "2", Episode: "7"}},
+								{SourceFile: "00008.mpls", Duration: "0:22:08", Item: &catalog.ItemNode{Type: "Episode", Title: "S2 Ep 8", Season: "2", Episode: "8"}},
+								{SourceFile: "00009.mpls", Duration: "0:36:14", Item: &catalog.ItemNode{Type: "Episode", Title: "S2 Ep 9", Season: "2", Episode: "9"}},
+							},
+						},
+						{
+							Name: "Season 3 Disc 2",
+							Titles: []catalog.EntryNode{
+								{SourceFile: "00017.mpls", Duration: "0:22:07", Item: &catalog.ItemNode{Type: "Episode", Title: "S3 Ep 7", Season: "3", Episode: "7"}},
+								{SourceFile: "00018.mpls", Duration: "0:34:10", Item: &catalog.ItemNode{Type: "Episode", Title: "S3 Ep 8", Season: "3", Episode: "8"}},
+								{SourceFile: "00019.mpls", Duration: "0:22:08", Item: &catalog.ItemNode{Type: "Episode", Title: "S3 Ep 9", Season: "3", Episode: "9"}},
+								{SourceFile: "00020.mpls", Duration: "0:36:14", Item: &catalog.ItemNode{Type: "Episode", Title: "S3 Ep 10", Season: "3", Episode: "10"}},
+							},
+						},
+					},
+				}},
+			}},
+		}
+		dm := &fakeDriveManager{
+			props: model.DriveProps{
+				Device:    "/dev/sr0",
+				DiskSeq:   "76",
+				FSUUID:    "mislabeled-bluray-s2-s3",
+				FSLabel:   "MISLABELED_SHOW",
+				VolumeSet: "S2_D2_R1",
+				IsDVD:     true,
+				HasMedia:  true,
+			},
+		}
+		svc := New(Config{OutputDir: t.TempDir()}, dm, &fakeMKV{}, cat, fakeVerifier{})
+		defer svc.Shutdown()
+		svc.SetDVDReader(func(_ string) ([]model.Title, error) { return dvdTitles, nil })
+
+		if err := svc.Scan(context.Background(), ""); err != nil {
+			t.Fatalf("Scan failed: %v", err)
+		}
+		st := svc.State()
+		for i, wantEp := range []string{"7", "8", "9", "10"} {
+			sg := st.Scan.Suggestions[i]
+			if sg.Season != "3" || sg.Episode != wantEp || !sg.Selected {
+				t.Fatalf("row %d: expected complete S03E%s run selected over partial S2 subsequence, got %+v", i, wantEp, sg)
+			}
+		}
+	})
+
+	t.Run("mislabeled S2/Blu-ray S3 retry never overrides confirmed T2=S03E09 history", func(t *testing.T) {
+		dvdTitles := []model.Title{
+			{Number: 1, Seconds: 1327, Chapters: 5, Source: "01", Parts: []uint64{100, 101}, CellSig: "vts01:1-2"},
+			{Number: 2, Seconds: 2050, Chapters: 5, Source: "02", Parts: []uint64{200, 201}, CellSig: "vts01:3-4"},
+			{Number: 3, Seconds: 1328, Chapters: 5, Source: "03", Parts: []uint64{300, 301}, CellSig: "vts01:5-6"},
+			{Number: 4, Seconds: 2174, Chapters: 5, Source: "04", Parts: []uint64{400, 401}, CellSig: "vts01:7-8"},
+			{Number: 5, Seconds: 6879, Chapters: 20, Source: "05", Parts: []uint64{100, 101, 200, 201, 300, 301, 400, 401}, CellSig: "vts01:1-8"},
+		}
+		mkvInfo := makemkv.InfoResult{
+			Label:  "MISLABELED_SHOW",
+			Medium: "DVD",
+			Titles: []model.Title{
+				{Number: 0, Seconds: 1327, Chapters: 5, Source: "01"},
+				{Number: 1, Seconds: 2050, Chapters: 5, Source: "02"},
+				{Number: 2, Seconds: 1328, Chapters: 5, Source: "03"},
+				{Number: 3, Seconds: 2174, Chapters: 5, Source: "04"},
+			},
+		}
+		cat := &fakeCatalog{
+			nodes: []catalog.MediaNode{{
+				Title: "Mislabeled Show",
+				Releases: []catalog.ReleaseNode{{
+					Title: "Complete Series Blu-ray",
+					Discs: []catalog.DiscNode{
+						{
+							Name: "Season 2 Disc 2",
+							Titles: []catalog.EntryNode{
+								{SourceFile: "00007.mpls", Duration: "0:22:07", Item: &catalog.ItemNode{Type: "Episode", Title: "S2 Ep 7", Season: "2", Episode: "7"}},
+								{SourceFile: "00008.mpls", Duration: "0:22:08", Item: &catalog.ItemNode{Type: "Episode", Title: "S2 Ep 8", Season: "2", Episode: "8"}},
+								{SourceFile: "00009.mpls", Duration: "0:36:14", Item: &catalog.ItemNode{Type: "Episode", Title: "S2 Ep 9", Season: "2", Episode: "9"}},
+							},
+						},
+						{
+							Name: "Season 3 Disc 2",
+							Titles: []catalog.EntryNode{
+								{SourceFile: "00017.mpls", Duration: "0:22:07", Item: &catalog.ItemNode{Type: "Episode", Title: "S3 Ep 7", Season: "3", Episode: "7"}},
+								{SourceFile: "00018.mpls", Duration: "0:34:10", Item: &catalog.ItemNode{Type: "Episode", Title: "S3 Ep 8", Season: "3", Episode: "8"}},
+								{SourceFile: "00019.mpls", Duration: "0:22:08", Item: &catalog.ItemNode{Type: "Episode", Title: "S3 Ep 9", Season: "3", Episode: "9"}},
+								{SourceFile: "00020.mpls", Duration: "0:36:14", Item: &catalog.ItemNode{Type: "Episode", Title: "S3 Ep 10", Season: "3", Episode: "10"}},
+							},
+						},
+					},
+				}},
+			}},
+		}
+		dm := &fakeDriveManager{
+			props: model.DriveProps{
+				Device:    "/dev/sr0",
+				DiskSeq:   "77",
+				FSUUID:    "mislabeled-bluray-s2-s3-confirmed-t2",
+				FSLabel:   "MISLABELED_SHOW",
+				VolumeSet: "S2_D2_R1",
+				IsDVD:     true,
+				HasMedia:  true,
+			},
+		}
+		mk := &failOnTitleMKV{info: mkvInfo, failTitle: 1}
+		svc := New(Config{OutputDir: t.TempDir(), AutoEject: false}, dm, mk, cat, fakeVerifier{})
+		defer svc.Shutdown()
+		svc.SetDVDReader(func(_ string) ([]model.Title, error) { return dvdTitles, nil })
+
+		if err := svc.Scan(context.Background(), ""); err != nil {
+			t.Fatalf("Scan 1 failed: %v", err)
+		}
+		if err := svc.Extract(context.Background(), model.ExtractRequest{
+			ScanID: svc.State().Scan.ScanID,
+			Items: []model.ExtractItem{{
+				TitleNumber: 2, Kind: "Episode", Media: "Mislabeled Show", Season: "3", Episode: "9", EpisodeTitle: "S3 Ep 9",
+			}},
+		}); err != nil {
+			t.Fatalf("Extract failed: %v", err)
+		}
+		_ = waitUntilIdleOrDoneOrError(t, svc)
+
+		if err := svc.Scan(context.Background(), ""); err != nil {
+			t.Fatalf("Rescan failed: %v", err)
+		}
+		byNum := make(map[int]model.Suggestion)
+		for _, sg := range svc.State().Scan.Suggestions {
+			byNum[sg.Title.Number] = sg
+		}
+		if s2 := byNum[2]; s2.Season != "3" || s2.Episode != "9" || !s2.FromDiscHistory || s2.Selected {
+			t.Fatalf("expected T2 restored from confirmed history as unselected S03E09, got %+v", s2)
+		}
+		for _, num := range []int{1, 3, 4} {
+			if sg := byNum[num]; sg.Selected {
+				t.Fatalf("conflicting T%d must NOT be auto-selected when T2 is confirmed as S03E09: %+v", num, sg)
+			}
+		}
+	})
+
+	t.Run("weak S2 contiguous run never replaces confirmed T3=S03E09 on mislabeled 5-title disc", func(t *testing.T) {
+		dvdTitles := []model.Title{
+			{Number: 1, Seconds: 1327, Chapters: 5, Source: "01", Parts: []uint64{100, 101}, CellSig: "vts01:1-2"},
+			{Number: 2, Seconds: 2050, Chapters: 5, Source: "02", Parts: []uint64{200, 201}, CellSig: "vts01:3-4"},
+			{Number: 3, Seconds: 1328, Chapters: 5, Source: "03", Parts: []uint64{300, 301}, CellSig: "vts01:5-6"},
+			{Number: 4, Seconds: 2174, Chapters: 5, Source: "04", Parts: []uint64{400, 401}, CellSig: "vts01:7-8"},
+			{Number: 5, Seconds: 1326, Chapters: 5, Source: "05", Parts: []uint64{500, 501}, CellSig: "vts01:9-10"},
+			{Number: 6, Seconds: 8205, Chapters: 25, Source: "06", Parts: []uint64{100, 101, 200, 201, 300, 301, 400, 401, 500, 501}, CellSig: "vts01:1-10"},
+		}
+		mkvInfo := makemkv.InfoResult{
+			Label:  "MISLABELED_SHOW",
+			Medium: "DVD",
+			Titles: []model.Title{
+				{Number: 0, Seconds: 1327, Chapters: 5, Source: "01"},
+				{Number: 1, Seconds: 2050, Chapters: 5, Source: "02"},
+				{Number: 2, Seconds: 1328, Chapters: 5, Source: "03"},
+				{Number: 3, Seconds: 2174, Chapters: 5, Source: "04"},
+				{Number: 4, Seconds: 1326, Chapters: 5, Source: "05"},
+			},
+		}
+		cat := &fakeCatalog{
+			nodes: []catalog.MediaNode{{
+				Title: "Mislabeled Show",
+				Releases: []catalog.ReleaseNode{{
+					Title: "Complete Series Blu-ray",
+					Discs: []catalog.DiscNode{
+						{
+							Name: "Season 2 Disc 2",
+							Titles: []catalog.EntryNode{
+								{SourceFile: "00007.mpls", Duration: "0:22:07", Item: &catalog.ItemNode{Type: "Episode", Title: "S2 Ep 7", Season: "2", Episode: "7"}},
+								{SourceFile: "00008.mpls", Duration: "0:22:08", Item: &catalog.ItemNode{Type: "Episode", Title: "S2 Ep 8", Season: "2", Episode: "8"}},
+								{SourceFile: "00009.mpls", Duration: "0:36:14", Item: &catalog.ItemNode{Type: "Episode", Title: "S2 Ep 9", Season: "2", Episode: "9"}},
+								{SourceFile: "00010.mpls", Duration: "0:22:06", Item: &catalog.ItemNode{Type: "Episode", Title: "S2 Ep 10", Season: "2", Episode: "10"}},
+							},
+						},
+						{
+							Name: "Season 3 Disc 2",
+							Titles: []catalog.EntryNode{
+								{SourceFile: "00017.mpls", Duration: "0:22:07", Item: &catalog.ItemNode{Type: "Episode", Title: "S3 Ep 7", Season: "3", Episode: "7"}},
+								{SourceFile: "00018.mpls", Duration: "0:34:10", Item: &catalog.ItemNode{Type: "Episode", Title: "S3 Ep 8", Season: "3", Episode: "8"}},
+								{SourceFile: "00019.mpls", Duration: "0:22:08", Item: &catalog.ItemNode{Type: "Episode", Title: "S3 Ep 9", Season: "3", Episode: "9"}},
+								{SourceFile: "00020.mpls", Duration: "0:36:14", Item: &catalog.ItemNode{Type: "Episode", Title: "S3 Ep 10", Season: "3", Episode: "10"}},
+								{SourceFile: "00021.mpls", Duration: "0:22:06", Item: &catalog.ItemNode{Type: "Episode", Title: "S3 Ep 11", Season: "3", Episode: "11"}},
+							},
+						},
+					},
+				}},
+			}},
+		}
+		dm := &fakeDriveManager{
+			props: model.DriveProps{
+				Device:    "/dev/sr0",
+				DiskSeq:   "78",
+				FSUUID:    "mislabeled-5title-confirmed-t3",
+				FSLabel:   "MISLABELED_SHOW",
+				VolumeSet: "S2_D2_R1",
+				IsDVD:     true,
+				HasMedia:  true,
+			},
+		}
+		// MakeMKV index 2 corresponds to physical title #3; fail extraction of T3=S03E09.
+		mk := &failOnTitleMKV{info: mkvInfo, failTitle: 2}
+		svc := New(Config{OutputDir: t.TempDir(), AutoEject: false}, dm, mk, cat, fakeVerifier{})
+		defer svc.Shutdown()
+		svc.SetDVDReader(func(_ string) ([]model.Title, error) { return dvdTitles, nil })
+
+		if err := svc.Scan(context.Background(), ""); err != nil {
+			t.Fatalf("Scan 1 failed: %v", err)
+		}
+		if err := svc.Extract(context.Background(), model.ExtractRequest{
+			ScanID: svc.State().Scan.ScanID,
+			Items: []model.ExtractItem{{
+				TitleNumber: 3, Kind: "Episode", Media: "Mislabeled Show", Season: "3", Episode: "9", EpisodeTitle: "S3 Ep 9",
+			}},
+		}); err != nil {
+			t.Fatalf("Extract failed: %v", err)
+		}
+		_ = waitUntilIdleOrDoneOrError(t, svc)
+
+		if err := svc.Scan(context.Background(), ""); err != nil {
+			t.Fatalf("Rescan failed: %v", err)
+		}
+		byNum := make(map[int]model.Suggestion)
+		for _, sg := range svc.State().Scan.Suggestions {
+			byNum[sg.Title.Number] = sg
+		}
+		if s3 := byNum[3]; s3.Season != "3" || s3.Episode != "9" || !s3.FromDiscHistory || s3.Selected {
+			t.Fatalf("expected T3 restored from confirmed history as unselected S03E09, got %+v", s3)
+		}
+		for _, num := range []int{1, 2, 4, 5} {
+			if sg := byNum[num]; sg.Selected {
+				t.Fatalf("conflicting T%d must NOT be preselected for S02 when T3 is confirmed as S03E09: %+v", num, sg)
+			}
+		}
+	})
+}

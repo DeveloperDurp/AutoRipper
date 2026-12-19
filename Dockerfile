@@ -24,7 +24,7 @@ ARG MAKEMKV_BIN_VERSION=2.1.0
 ARG APT_PROXY=""
 
 RUN set -e; \
-    set -- -o Acquire::http::Timeout=30 -o Acquire::Retries=3; \
+    set -- -o Acquire::http::Timeout=30 -o Acquire::Retries=3 -o Acquire::http::Pipeline-Depth=0; \
     if [ -n "${APT_PROXY}" ]; then \
         set -- "$@" -o "Acquire::http::Proxy=${APT_PROXY}"; \
     fi; \
@@ -52,10 +52,16 @@ RUN cd "makemkv-bin-${MAKEMKV_BIN_VERSION}" && \
 # Stage 3: Minimal runtime image
 FROM ${DEBIAN_IMAGE}
 
+# Copy MakeMKV artifacts before running apt-get so BuildKit serializes Stage 2 and
+# Stage 3 apt traffic and avoids concurrent apt-cacher-ng cache-lock stalls.
+COPY --from=makemkv-builder /rootfs/usr/bin/makemkvcon /usr/bin/makemkvcon
+COPY --from=makemkv-builder /rootfs/usr/lib/ /usr/lib/
+COPY --from=makemkv-builder /rootfs/usr/share/MakeMKV /usr/share/MakeMKV
+
 ARG APT_PROXY=""
 
 RUN set -e; \
-    set -- -o Acquire::http::Timeout=30 -o Acquire::Retries=3; \
+    set -- -o Acquire::http::Timeout=30 -o Acquire::Retries=3 -o Acquire::http::Pipeline-Depth=0; \
     if [ -n "${APT_PROXY}" ]; then \
         set -- "$@" -o "Acquire::http::Proxy=${APT_PROXY}"; \
     fi; \
@@ -66,9 +72,6 @@ RUN set -e; \
         udev util-linux && \
     rm -rf /var/lib/apt/lists/*
 
-COPY --from=makemkv-builder /rootfs/usr/bin/makemkvcon /usr/bin/makemkvcon
-COPY --from=makemkv-builder /rootfs/usr/lib/ /usr/lib/
-COPY --from=makemkv-builder /rootfs/usr/share/MakeMKV /usr/share/MakeMKV
 COPY --from=go-builder /out/autoripper /usr/local/bin/autoripper
 
 RUN ldconfig && mkdir -p /output /config/.MakeMKV /state/cache

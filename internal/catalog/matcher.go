@@ -37,15 +37,23 @@ var (
 	plexEpisodeRe   = regexp.MustCompile(`(?i)\bS(\d{1,4})E(\d{1,4})(?:-E(\d{1,4}))?\b`)
 )
 
+// ConfirmedEpisode records a user-confirmed episode mapping for a specific title on the active disc.
+type ConfirmedEpisode struct {
+	Season  string
+	EpStart int
+	EpEnd   int
+}
+
 // MatchOptions provides extra disc and library context for catalog matching.
 type MatchOptions struct {
-	Season           int
-	DiscNumber       int
-	GlobalDiscID     string
-	PlayAllNum       int
-	NativeDVD        bool
-	ExistingEpisodes map[int]bool
-	ConfirmedStartEp int
+	Season                 int
+	DiscNumber             int
+	GlobalDiscID           string
+	PlayAllNum             int
+	NativeDVD              bool
+	ExistingEpisodes       map[int]bool
+	ConfirmedStartEp       int
+	ConfirmedTitleEpisodes map[int]ConfirmedEpisode // title.Number -> confirmed episode mapping on this physical disc.
 }
 
 // BuildOptions provides extra metadata for suggestion construction and zero-DB heuristics.
@@ -464,6 +472,14 @@ type dvdDiscMatch struct {
 	extraHits []dvdTitleHit
 }
 
+type releaseExtrasMatch struct {
+	seasons          map[string][]epEntry
+	seasonDiscCounts map[string]int
+	matchedDisc      int // index into release.Discs with best extras corroboration (-1 if none)
+	extraScore       int
+	extraMatches     map[int]model.Match
+}
+
 // MatchCatalog cross-references scanned titles against TheDiscDB nodes across all confidence tiers.
 func MatchCatalog(nodes []MediaNode, titles []model.Title, order []model.Title, season int, gid string, playAllNum int) Choices {
 	return MatchCatalogWithOptions(nodes, titles, order, MatchOptions{
@@ -492,13 +508,6 @@ func MatchCatalogWithOptions(nodes []MediaNode, titles []model.Title, order []mo
 		orderSet[t.Number] = true
 	}
 
-	type releaseExtrasMatch struct {
-		seasons          map[string][]epEntry
-		seasonDiscCounts map[string]int
-		matchedDisc      int // index into release.Discs with best extras corroboration (-1 if none)
-		extraScore       int
-		extraMatches     map[int]model.Match
-	}
 	var releaseSummaries []releaseExtrasMatch
 	var dvdDiscMatches []dvdDiscMatch
 
@@ -663,7 +672,7 @@ func MatchCatalogWithOptions(nodes []MediaNode, titles []model.Title, order []mo
 				dedupedSeasons[sn] = dedupeSeasonEpisodes(eps)
 			}
 
-			matchRuns(choices, observed, len(order) > 0, dedupedSeasons, opts.DiscNumber, opts.ConfirmedStartEp)
+			matchRuns(choices, observed, len(order) > 0, dedupedSeasons, opts.DiscNumber, opts.ConfirmedStartEp, opts.ConfirmedTitleEpisodes)
 
 			if bestExtraTied {
 				bestExtraDisc = -1
@@ -681,6 +690,10 @@ func MatchCatalogWithOptions(nodes []MediaNode, titles []model.Title, order []mo
 	// Resolve whole-disc native DVD matches before adding choices so two overlapping equal-ranked
 	// catalog discs (e.g. matching 01/02 vs 02/03) cannot auto-select titles from different discs.
 	dvdTied := applyDVDDiscMatches(choices, dvdDiscMatches)
+
+	// Drop weaker runtime-only runs (< RankFlatAmbiguous) that conflict with retained stronger
+	// episode matches (e.g. a non-Play-All Producer's Cut matched by matchDiscRuntimes).
+	pruneConflictingWeakRuns(choices)
 
 	// Surface strongly corroborated extras (>= 2 distinct extra matches on a single catalog disc)
 	// and collect the extras-anchored episode set across releases so a release lacking extras cannot
@@ -716,6 +729,14 @@ func MatchCatalogWithOptions(nodes []MediaNode, titles []model.Title, order []mo
 		}
 	}
 
+	// Non-flat Play All subsequence runtime matching:
+	// Handles discs whose Play All compilation interleaves an extra or alternate-cut title
+	// among real episodes (breaking strict contiguous runs in matchRuns / matchFlatPlayAll).
+	// Evaluated jointly across all releases so conflicting editions never auto-select both cuts.
+	if !dvdTied && len(order) >= 3 && len(order) <= 24 {
+		matchSubsequenceRuns(choices, order, releaseSummaries, globalExtrasAnchored, opts)
+	}
+
 	// Flat-runtime / 2-episode / metadata-only Play All matching:
 	// Only runs when Play All order is known (len(order) >= 2), native DVD whole-disc matching
 	// did not tie across multiple catalog discs, and standard tiers produced no episode matches
@@ -729,8 +750,9 @@ func MatchCatalogWithOptions(nodes []MediaNode, titles []model.Title, order []mo
 			}
 		}
 		if !anyMatched {
+			retainedStrong := collectRetainedStrongEpisodeMatches(choices)
 			for _, rs := range releaseSummaries {
-				matchFlatPlayAll(choices, order, rs.seasons, rs.seasonDiscCounts, rs.matchedDisc, rs.extraScore, globalExtrasAnchored, opts)
+				matchFlatPlayAll(choices, order, rs.seasons, rs.seasonDiscCounts, rs.matchedDisc, rs.extraScore, globalExtrasAnchored, retainedStrong, opts)
 			}
 		}
 	}
@@ -999,9 +1021,14 @@ func matchFlatPlayAll(
 	matchedExtraDisc int,
 	extraScore int,
 	globalExtrasAnchored map[string]map[int]bool,
+	retainedStrong map[int]map[model.Match]struct{},
 	opts MatchOptions,
 ) {
 	n := len(order)
+	fullIndices := make([]int, n)
+	for i := range fullIndices {
+		fullIndices[i] = i
+	}
 	for sn, eps := range seasons {
 		if len(eps) < n {
 			continue
@@ -1025,9 +1052,14 @@ func matchFlatPlayAll(
 					break
 				}
 			}
-			if ok {
-				windows = append(windows, flatWindow{startIdx: j, eps: slice, hasDurs: allHasDurs})
+			if !ok {
+				continue
 			}
+			if !subseqCompatibleWithRetainedMatches(order, fullIndices, sn, slice, retainedStrong) ||
+				!subseqCompatibleWithConfirmedTitles(order, fullIndices, sn, slice, opts.ConfirmedTitleEpisodes) {
+				continue
+			}
+			windows = append(windows, flatWindow{startIdx: j, eps: slice, hasDurs: allHasDurs})
 		}
 		if len(windows) == 0 {
 			continue
@@ -1255,6 +1287,736 @@ func addWindow(choices Choices, order []model.Title, w flatWindow, rank int) {
 	}
 }
 
+type subseqCandidate struct {
+	season          string
+	eps             []epEntry
+	indices         []int
+	hasSlotConflict bool
+	extrasAnchored  bool
+}
+
+type subseqGroup struct {
+	rep             subseqCandidate
+	matchesPerSlot  []map[model.Match]struct{}
+	hasSlotConflict bool
+	extrasAnchored  bool
+}
+
+// matchSubsequenceRuns matches an order-preserving majority subsequence of Play All titles
+// against contiguous non-flat catalog episode windows when an extra or alternate-cut title
+// is interleaved in the DVD's Play All compilation. Candidates are reconciled across all
+// releases and against retained stronger matches, weaker contiguous runs, and confirmed
+// per-title disc history before promotion.
+func matchSubsequenceRuns(
+	choices Choices,
+	order []model.Title,
+	releaseSummaries []releaseExtrasMatch,
+	globalExtrasAnchored map[string]map[int]bool,
+	opts MatchOptions,
+) {
+	m := len(order)
+	matchedInOrder := 0
+	prevRunMatches := make(map[int]map[model.Match]struct{})
+	for _, t := range order {
+		if choices.hasEpisodeMatch(t.Number) {
+			matchedInOrder++
+		}
+		for r, ms := range choices[t.Number] {
+			if r >= model.RankFlatAmbiguous {
+				continue
+			}
+			for mItem := range ms {
+				if mItem.Kind == "Episode" {
+					if prevRunMatches[t.Number] == nil {
+						prevRunMatches[t.Number] = make(map[model.Match]struct{})
+					}
+					prevRunMatches[t.Number][mItem] = struct{}{}
+				}
+			}
+		}
+	}
+	retainedStrongMatches := collectRetainedStrongEpisodeMatches(choices)
+	if matchedInOrder >= m {
+		return
+	}
+
+	// Only use positional ConfirmedStartEp when per-title confirmed spans are absent;
+	// when per-title ConfirmedTitleEpisodes exist, validate confirmed titles directly
+	// against their matched slots instead of assuming zero skipped titles before them.
+	wantStart := 0
+	if opts.DiscNumber == 1 {
+		wantStart = 1
+	} else if opts.ConfirmedStartEp > 0 && len(opts.ConfirmedTitleEpisodes) == 0 {
+		wantStart = opts.ConfirmedStartEp
+	}
+
+	// Search longest strict majority subsequence length L down to 2 (strictly exceeding any
+	// contiguous matches already found in order).
+	for l := m - 1; l >= 2; l-- {
+		if l <= matchedInOrder || l*2 <= m {
+			break
+		}
+
+		var cands []subseqCandidate
+		hasAmbiguousAtL := false
+
+		for _, rs := range releaseSummaries {
+			for sn, eps := range rs.seasons {
+				if len(eps) < l {
+					continue
+				}
+
+				// Compute extras-anchored episode set for this season (same cross-release rule as matchFlatPlayAll).
+				var anchoredEps map[int]bool
+				if rs.matchedDisc >= 0 && rs.extraScore >= 2 {
+					for _, e := range eps {
+						if e.discIdx == rs.matchedDisc {
+							if anchoredEps == nil {
+								anchoredEps = make(map[int]bool)
+							}
+							for ep := e.epNum; ep <= e.epEnd; ep++ {
+								anchoredEps[ep] = true
+							}
+						}
+					}
+				}
+				if len(anchoredEps) == 0 && len(globalExtrasAnchored[sn]) > 0 {
+					anchoredEps = globalExtrasAnchored[sn]
+				}
+				extrasConstraintActive := len(anchoredEps) > 0
+
+				for j := 0; j+l <= len(eps); j++ {
+					w := eps[j : j+l]
+					if wantStart > 0 && w[0].epNum != wantStart {
+						continue
+					}
+					valid := true
+					minDur, maxDur := w[0].duration, w[0].duration
+					for k := 0; k < l; k++ {
+						if k > 0 && w[k].epNum != w[k-1].epEnd+1 {
+							valid = false
+							break
+						}
+						if w[k].duration <= 0 {
+							valid = false
+							break
+						}
+						if w[k].duration < minDur {
+							minDur = w[k].duration
+						}
+						if w[k].duration > maxDur {
+							maxDur = w[k].duration
+						}
+						if extrasConstraintActive {
+							for ep := w[k].epNum; ep <= w[k].epEnd; ep++ {
+								if !anchoredEps[ep] {
+									valid = false
+									break
+								}
+							}
+							if !valid {
+								break
+							}
+						}
+					}
+					if !valid || maxDur-minDur <= model.ToleranceSeconds {
+						continue
+					}
+
+					indices, count := uniqueRuntimeSubsequence(order, w, wantStart > 0)
+					if count == 0 {
+						continue
+					}
+					if count >= 2 {
+						hasAmbiguousAtL = true
+						continue
+					}
+					// Verify non-flat runtimes on the matched disc titles as well.
+					minSec, maxSec := order[indices[0]].Seconds, order[indices[0]].Seconds
+					for _, idx := range indices[1:] {
+						if order[idx].Seconds < minSec {
+							minSec = order[idx].Seconds
+						}
+						if order[idx].Seconds > maxSec {
+							maxSec = order[idx].Seconds
+						}
+					}
+					if maxSec-minSec <= model.ToleranceSeconds {
+						continue
+					}
+					// Contiguous runs of length >= 3 are already handled by matchRuns.
+					if l >= 3 && indices[l-1]-indices[0]+1 == l {
+						continue
+					}
+					// Validate against retained stronger matches (>= RankFlatAmbiguous) on order titles.
+					if !subseqCompatibleWithRetainedMatches(order, indices, sn, w, retainedStrongMatches) {
+						continue
+					}
+					// Validate against confirmed per-title disc history (including skipped titles and season).
+					if !subseqCompatibleWithConfirmedTitles(order, indices, sn, w, opts.ConfirmedTitleEpisodes) {
+						continue
+					}
+
+					slotConflict := hasSlotReplacementConflict(order, indices, eps, j, anchoredEps, wantStart > 0, opts.ConfirmedTitleEpisodes)
+					cands = append(cands, subseqCandidate{
+						season:          sn,
+						eps:             w,
+						indices:         indices,
+						hasSlotConflict: slotConflict,
+						extrasAnchored:  extrasConstraintActive,
+					})
+				}
+			}
+		}
+
+		if len(cands) == 0 {
+			if hasAmbiguousAtL {
+				// Plausible competing alignments already exist at length L; do not drop to shorter L.
+				break
+			}
+			continue
+		}
+
+		// Group candidates across releases by exact (season, title-index -> episode-span) assignment.
+		// Preserve slot conflicts across releases so an incomplete release missing a neighboring
+		// episode never erases a full release's slot-replacement conflict.
+		groupsByKey := make(map[string]*subseqGroup, len(cands))
+		var groupKeys []string
+		for _, c := range cands {
+			key := subseqAssignmentKey(c)
+			g, exists := groupsByKey[key]
+			if !exists {
+				slots := make([]map[model.Match]struct{}, l)
+				for k := 0; k < l; k++ {
+					slots[k] = map[model.Match]struct{}{c.eps[k].match: {}}
+				}
+				g = &subseqGroup{
+					rep:             c,
+					matchesPerSlot:  slots,
+					hasSlotConflict: c.hasSlotConflict,
+					extrasAnchored:  c.extrasAnchored,
+				}
+				groupsByKey[key] = g
+				groupKeys = append(groupKeys, key)
+				continue
+			}
+			for k := 0; k < l; k++ {
+				g.matchesPerSlot[k][c.eps[k].match] = struct{}{}
+			}
+			if c.hasSlotConflict {
+				g.hasSlotConflict = true
+			}
+			if c.extrasAnchored {
+				g.extrasAnchored = true
+			}
+		}
+		sort.Strings(groupKeys)
+		groups := make([]*subseqGroup, 0, len(groupKeys))
+		for _, k := range groupKeys {
+			groups = append(groups, groupsByKey[k])
+		}
+
+		likelyRank := model.RankSubseqLikely + l
+		possibleRank := model.RankSubseqPossible + l
+
+		if len(groups) == 1 {
+			g := groups[0]
+			clearWeakerOrderRuns(choices, order)
+			if hasAmbiguousAtL {
+				addSubseqGroup(choices, order, g, model.RankFlatAmbiguous)
+				break
+			}
+			runConflict := conflictsWithPrevRuns(order, g.rep, prevRunMatches)
+			rank := possibleRank
+			if l >= 3 && !g.hasSlotConflict && !runConflict {
+				rank = likelyRank
+			}
+			addSubseqGroup(choices, order, g, rank)
+			break
+		}
+
+		// Multiple distinct assignments matched at the best length L across seasons or releases:
+		// narrow using ExistingEpisodes only when there are no competing ambiguous alignments,
+		// otherwise withhold promotion and mark all candidates ambiguous.
+		clearWeakerOrderRuns(choices, order)
+		if !hasAmbiguousAtL && len(opts.ExistingEpisodes) > 0 {
+			maxExisting := 0
+			for ep := range opts.ExistingEpisodes {
+				if ep > maxExisting {
+					maxExisting = ep
+				}
+			}
+			var unripped, nextAfter []*subseqGroup
+			for _, g := range groups {
+				anyExists := false
+				for _, e := range g.rep.eps {
+					for ep := e.epNum; ep <= e.epEnd; ep++ {
+						if opts.ExistingEpisodes[ep] {
+							anyExists = true
+							break
+						}
+					}
+					if anyExists {
+						break
+					}
+				}
+				if !anyExists {
+					unripped = append(unripped, g)
+					if maxExisting > 0 && g.rep.eps[0].epNum == maxExisting+1 {
+						nextAfter = append(nextAfter, g)
+					}
+				}
+			}
+			if len(unripped) == 1 {
+				g := unripped[0]
+				otherExtrasAnchored := false
+				for _, og := range groups {
+					if og != g && og.extrasAnchored {
+						otherExtrasAnchored = true
+						break
+					}
+				}
+				runConflict := conflictsWithPrevRuns(order, g.rep, prevRunMatches)
+				rank := possibleRank
+				if g.extrasAnchored && !otherExtrasAnchored && l >= 3 && !g.hasSlotConflict && !runConflict {
+					rank = likelyRank
+				}
+				addSubseqGroup(choices, order, g, rank)
+				break
+			}
+			if len(nextAfter) == 1 {
+				addSubseqGroup(choices, order, nextAfter[0], possibleRank)
+				break
+			}
+		}
+		for _, g := range groups {
+			addSubseqGroup(choices, order, g, model.RankFlatAmbiguous)
+		}
+		break
+	}
+}
+
+func subseqAssignmentKey(c subseqCandidate) string {
+	var b strings.Builder
+	b.WriteString(c.season)
+	b.WriteByte('|')
+	for k, idx := range c.indices {
+		if k > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, "%d:%d-%d", idx, c.eps[k].epNum, c.eps[k].epEnd)
+	}
+	return b.String()
+}
+
+func addSubseqGroup(choices Choices, order []model.Title, g *subseqGroup, rank int) {
+	for k, idx := range g.rep.indices {
+		tNum := order[idx].Number
+		for m := range g.matchesPerSlot[k] {
+			choices.add(tNum, rank, m)
+		}
+	}
+}
+
+func collectRetainedStrongEpisodeMatches(choices Choices) map[int]map[model.Match]struct{} {
+	var retained map[int]map[model.Match]struct{}
+	for tNum, ranks := range choices {
+		for r, ms := range ranks {
+			if r < model.RankFlatAmbiguous {
+				continue
+			}
+			for mItem := range ms {
+				if mItem.Kind != "Episode" {
+					continue
+				}
+				if retained == nil {
+					retained = make(map[int]map[model.Match]struct{})
+				}
+				if retained[tNum] == nil {
+					retained[tNum] = make(map[model.Match]struct{})
+				}
+				retained[tNum][mItem] = struct{}{}
+			}
+		}
+	}
+	return retained
+}
+
+func normalizeSeasonStr(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	norm := strings.TrimLeft(raw, "0")
+	if norm == "" {
+		return "0"
+	}
+	return norm
+}
+
+func subseqCompatibleWithRetainedMatches(order []model.Title, indices []int, sn string, w []epEntry, retained map[int]map[model.Match]struct{}) bool {
+	if len(retained) == 0 {
+		return true
+	}
+	titleToSlot := make(map[int]int, len(indices))
+	for slot, idx := range indices {
+		titleToSlot[order[idx].Number] = slot
+	}
+	for tNum, ms := range retained {
+		if len(ms) == 0 {
+			continue
+		}
+		slot, matched := titleToSlot[tNum]
+		for pm := range ms {
+			pmSeason := normalizeSeasonStr(pm.Season)
+			pmStart, pmEnd, pmOK := parseEpisodeSpan(pm.Episode)
+			if matched {
+				if pmSeason != sn || !pmOK || pmStart != w[slot].epNum || pmEnd != w[slot].epEnd {
+					return false
+				}
+				continue
+			}
+			// Another title (skipped Play All title or non-Play-All title) owns a retained
+			// stronger match: reject if it claims an overlapping episode span in the same season.
+			if pmSeason == sn && pmOK {
+				for _, e := range w {
+					if e.epNum <= pmEnd && e.epEnd >= pmStart {
+						return false
+					}
+				}
+			}
+		}
+	}
+	return true
+}
+
+func subseqCompatibleWithConfirmedTitles(order []model.Title, indices []int, sn string, w []epEntry, confirmed map[int]ConfirmedEpisode) bool {
+	if len(confirmed) == 0 {
+		return true
+	}
+	idxToSlot := make(map[int]int, len(indices))
+	for slot, idx := range indices {
+		idxToSlot[idx] = slot
+	}
+	for idx, t := range order {
+		conf, ok := confirmed[t.Number]
+		if !ok {
+			continue
+		}
+		slot, matched := idxToSlot[idx]
+		if !matched {
+			// A title explicitly confirmed as an episode on this disc must not be skipped.
+			return false
+		}
+		if normalizeSeasonStr(conf.Season) != sn || w[slot].epNum != conf.EpStart || w[slot].epEnd != conf.EpEnd {
+			return false
+		}
+	}
+	// Reject if any matched episode overlaps an episode span confirmed to a different title in the same season.
+	for slot, idx := range indices {
+		tNum := order[idx].Number
+		e := w[slot]
+		for confTitle, conf := range confirmed {
+			if confTitle == tNum || normalizeSeasonStr(conf.Season) != sn {
+				continue
+			}
+			if e.epNum <= conf.EpEnd && e.epEnd >= conf.EpStart {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func conflictsWithPrevRuns(order []model.Title, c subseqCandidate, prevRunMatches map[int]map[model.Match]struct{}) bool {
+	if len(prevRunMatches) == 0 {
+		return false
+	}
+	idxToSlot := make(map[int]int, len(c.indices))
+	for slot, idx := range c.indices {
+		idxToSlot[idx] = slot
+	}
+	for idx, t := range order {
+		prev := prevRunMatches[t.Number]
+		if len(prev) == 0 {
+			continue
+		}
+		slot, matched := idxToSlot[idx]
+		if !matched {
+			return true
+		}
+		want := c.eps[slot].match
+		for pm := range prev {
+			if pm.Season != want.Season || pm.Episode != want.Episode {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func clearWeakerOrderRuns(choices Choices, order []model.Title) {
+	for _, t := range order {
+		ranks := choices[t.Number]
+		if len(ranks) == 0 {
+			continue
+		}
+		for r := range ranks {
+			if r < model.RankFlatAmbiguous {
+				delete(ranks, r)
+			}
+		}
+		if len(ranks) == 0 {
+			delete(choices, t.Number)
+		}
+	}
+}
+
+// pruneConflictingWeakRuns removes weaker runtime-only episode matches (< RankFlatAmbiguous)
+// in any season where a weak match contradicts a retained stronger episode match (>= RankFlatAmbiguous)
+// on the same title or claims an overlapping episode span already owned by another title.
+func pruneConflictingWeakRuns(choices Choices) {
+	type strongOwner struct {
+		titleNum int
+		season   string
+		epStart  int
+		epEnd    int
+	}
+	var strong []strongOwner
+	for tNum, ranks := range choices {
+		for r, ms := range ranks {
+			if r < model.RankFlatAmbiguous {
+				continue
+			}
+			for m := range ms {
+				if m.Kind != "Episode" {
+					continue
+				}
+				sn := normalizeSeasonStr(m.Season)
+				epStart, epEnd, ok := parseEpisodeSpan(m.Episode)
+				if sn == "" || !ok {
+					continue
+				}
+				strong = append(strong, strongOwner{titleNum: tNum, season: sn, epStart: epStart, epEnd: epEnd})
+			}
+		}
+	}
+	if len(strong) == 0 {
+		return
+	}
+
+	conflictSeasons := make(map[string]bool)
+	for tNum, ranks := range choices {
+		for r, ms := range ranks {
+			if r >= model.RankFlatAmbiguous {
+				continue
+			}
+			for m := range ms {
+				if m.Kind != "Episode" {
+					continue
+				}
+				sn := normalizeSeasonStr(m.Season)
+				epStart, epEnd, ok := parseEpisodeSpan(m.Episode)
+				if sn == "" || !ok {
+					continue
+				}
+				for _, owner := range strong {
+					if owner.titleNum == tNum {
+						if owner.season != sn || owner.epStart != epStart || owner.epEnd != epEnd {
+							conflictSeasons[sn] = true
+						}
+					} else if owner.season == sn && epStart <= owner.epEnd && epEnd >= owner.epStart {
+						conflictSeasons[sn] = true
+					}
+				}
+			}
+		}
+	}
+	if len(conflictSeasons) == 0 {
+		return
+	}
+
+	for tNum, ranks := range choices {
+		for r, ms := range ranks {
+			if r >= model.RankFlatAmbiguous {
+				continue
+			}
+			for m := range ms {
+				if m.Kind == "Episode" && conflictSeasons[normalizeSeasonStr(m.Season)] {
+					delete(ms, m)
+				}
+			}
+			if len(ms) == 0 {
+				delete(ranks, r)
+			}
+		}
+		if len(ranks) == 0 {
+			delete(choices, tNum)
+		}
+	}
+}
+
+// uniqueRuntimeSubsequence counts order-preserving index subsequences of order whose runtimes
+// match w within ToleranceSeconds, returning (indices, 1) when unique, (nil, 0) when none match,
+// or (nil, 2) when two or more subsequences match.
+// When pinFirst is true, order[0] must match w[0] (enforcing Disc 1 / ConfirmedStartEp alignment).
+func uniqueRuntimeSubsequence(order []model.Title, w []epEntry, pinFirst bool) ([]int, int) {
+	m := len(order)
+	l := len(w)
+	if l == 0 || m < l {
+		return nil, 0
+	}
+	if pinFirst {
+		if absInt(order[0].Seconds-w[0].duration) > model.ToleranceSeconds {
+			return nil, 0
+		}
+		if l == 1 {
+			return []int{0}, 1
+		}
+		rest, cnt := uniqueRuntimeSubsequence(order[1:], w[1:], false)
+		if cnt != 1 {
+			return nil, cnt
+		}
+		out := make([]int, l)
+		out[0] = 0
+		for i, idx := range rest {
+			out[i+1] = idx + 1
+		}
+		return out, 1
+	}
+
+	// dp[i][k] = number of subsequences of order[:i] matching w[:k], capped at 2.
+	dp := make([][]int, m+1)
+	for i := range dp {
+		dp[i] = make([]int, l+1)
+		dp[i][0] = 1
+	}
+	for i := 1; i <= m; i++ {
+		for k := 1; k <= l; k++ {
+			cnt := dp[i-1][k]
+			if absInt(order[i-1].Seconds-w[k-1].duration) <= model.ToleranceSeconds {
+				cnt += dp[i-1][k-1]
+				if cnt > 2 {
+					cnt = 2
+				}
+			}
+			dp[i][k] = cnt
+		}
+	}
+	if dp[m][l] != 1 {
+		return nil, dp[m][l]
+	}
+
+	// Backtrack the unique matching subsequence.
+	indices := make([]int, l)
+	i, k := m, l
+	for k > 0 {
+		if i > 0 && absInt(order[i-1].Seconds-w[k-1].duration) <= model.ToleranceSeconds && dp[i-1][k-1] == 1 {
+			indices[k-1] = i - 1
+			i--
+			k--
+		} else {
+			i--
+		}
+	}
+	return indices, 1
+}
+
+// hasSlotReplacementConflict reports whether an internally skipped Play All title could
+// alternatively be an extended/alternate cut replacing a broadcast episode (shifting either
+// the prefix left or suffix right onto runtime-compatible neighboring catalog episodes).
+func hasSlotReplacementConflict(order []model.Title, indices []int, eps []epEntry, j int, anchoredEps map[int]bool, pinFirst bool, confirmed map[int]ConfirmedEpisode) bool {
+	l := len(indices)
+	totalInternalGap := 0
+	gapPos := -1
+	for p := 1; p < l; p++ {
+		gap := indices[p] - indices[p-1] - 1
+		if gap > 0 {
+			totalInternalGap += gap
+			gapPos = p
+		}
+	}
+	if totalInternalGap == 0 {
+		return false
+	}
+	if totalInternalGap > 1 {
+		return true
+	}
+
+	prefixConfirmed := false
+	suffixConfirmed := false
+	if len(confirmed) > 0 {
+		for k := 0; k < gapPos; k++ {
+			if _, ok := confirmed[order[indices[k]].Number]; ok {
+				prefixConfirmed = true
+				break
+			}
+		}
+		for k := gapPos; k < l; k++ {
+			if _, ok := confirmed[order[indices[k]].Number]; ok {
+				suffixConfirmed = true
+				break
+			}
+		}
+	}
+
+	// Single internal gap at gapPos: check if left-shifting prefix [0..gapPos-1] by 1 episode
+	// (treating the skipped title as an extended cut of eps[j+gapPos-1]) is runtime-compatible.
+	if !pinFirst && !prefixConfirmed && j >= 1 && eps[j].epNum == eps[j-1].epEnd+1 {
+		leftMatches := true
+		for k := 0; k < gapPos; k++ {
+			e := eps[j-1+k]
+			if e.duration <= 0 || absInt(order[indices[k]].Seconds-e.duration) > model.ToleranceSeconds {
+				leftMatches = false
+				break
+			}
+		}
+		if leftMatches {
+			ruledOutByExtras := false
+			if len(anchoredEps) > 0 {
+				for ep := eps[j-1].epNum; ep <= eps[j-1].epEnd; ep++ {
+					if !anchoredEps[ep] {
+						ruledOutByExtras = true
+						break
+					}
+				}
+			}
+			if !ruledOutByExtras {
+				return true
+			}
+		}
+	}
+
+	// Check if right-shifting suffix [gapPos..l-1] by 1 episode (treating the skipped title
+	// as an extended cut of eps[j+gapPos]) is runtime-compatible.
+	if !suffixConfirmed && j+l < len(eps) && eps[j+l].epNum == eps[j+l-1].epEnd+1 {
+		rightMatches := true
+		for k := gapPos; k < l; k++ {
+			e := eps[j+k+1]
+			if e.duration <= 0 || absInt(order[indices[k]].Seconds-e.duration) > model.ToleranceSeconds {
+				rightMatches = false
+				break
+			}
+		}
+		if rightMatches {
+			ruledOutByExtras := false
+			if len(anchoredEps) > 0 {
+				for ep := eps[j+l].epNum; ep <= eps[j+l].epEnd; ep++ {
+					if !anchoredEps[ep] {
+						ruledOutByExtras = true
+						break
+					}
+				}
+			}
+			if !ruledOutByExtras {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
 // matchDiscRuntimes matches a full catalog disc across editions (e.g. 1080p vs 4K)
 // when all episodes on that disc have pairwise-distinct runtimes and match cleanly.
 func matchDiscRuntimes(choices Choices, titles []model.Title, discName string, discEps, discExtras []durEntry, playAllNum, discNumber, confirmedStartEp int) {
@@ -1368,12 +2130,24 @@ func matchDiscRuntimes(choices Choices, titles []model.Title, discName string, d
 	}
 }
 
-func matchRuns(choices Choices, observed []model.Title, hasOrder bool, seasons map[string][]epEntry, discNumber, confirmedStartEp int) {
+func matchRuns(choices Choices, observed []model.Title, hasOrder bool, seasons map[string][]epEntry, discNumber, confirmedStartEp int, confirmed map[int]ConfirmedEpisode) {
 	wantStart := confirmedStartEp
 	if wantStart <= 0 && discNumber == 1 {
 		wantStart = 1
 	}
-	for _, eps := range seasons {
+	for sn, eps := range seasons {
+		if len(confirmed) > 0 {
+			seasonConflict := false
+			for _, conf := range confirmed {
+				if normalizeSeasonStr(conf.Season) != sn {
+					seasonConflict = true
+					break
+				}
+			}
+			if seasonConflict {
+				continue
+			}
+		}
 		sort.Slice(eps, func(i, j int) bool { return eps[i].epNum < eps[j].epNum })
 		baseIdx := -1
 		if wantStart > 0 {
@@ -1405,8 +2179,10 @@ func matchRuns(choices Choices, observed []model.Title, hasOrder bool, seasons m
 					continue
 				}
 				type pair struct {
-					t model.Title
-					m model.Match
+					t     model.Title
+					epNum int
+					epEnd int
+					m     model.Match
 				}
 				var run []pair
 				minLen, maxLen := first.Seconds, first.Seconds
@@ -1425,10 +2201,36 @@ func matchRuns(choices Choices, observed []model.Title, hasOrder bool, seasons m
 					if t.Seconds > maxLen {
 						maxLen = t.Seconds
 					}
-					run = append(run, pair{t: t, m: e.match})
+					run = append(run, pair{t: t, epNum: e.epNum, epEnd: e.epEnd, m: e.match})
 				}
 				if len(run) < 3 || maxLen-minLen <= model.ToleranceSeconds {
 					continue
+				}
+				if len(confirmed) > 0 {
+					conflict := false
+					for _, p := range run {
+						if conf, ok := confirmed[p.t.Number]; ok {
+							if p.epNum != conf.EpStart || p.epEnd != conf.EpEnd {
+								conflict = true
+								break
+							}
+						}
+						for confTitle, conf := range confirmed {
+							if confTitle == p.t.Number {
+								continue
+							}
+							if p.epNum <= conf.EpEnd && p.epEnd >= conf.EpStart {
+								conflict = true
+								break
+							}
+						}
+						if conflict {
+							break
+						}
+					}
+					if conflict {
+						continue
+					}
 				}
 				for _, p := range run {
 					choices.add(p.t.Number, len(run), p.m)
@@ -1497,6 +2299,48 @@ func BuildSuggestionsWithOptions(titles, order []model.Title, playAllNum int, ch
 	var zeroDBOnDiskEps map[int]bool
 	if zeroDBStartEp > 0 && opts.OutputDir != "" && opts.Season > 0 && opts.FallbackMedia != "" {
 		zeroDBOnDiskEps = ScanExistingEpisodes(opts.OutputDir, opts.FallbackMedia, opts.Season)
+	}
+
+	// Track whether Play All titles already have catalog episode matches so an unmatched
+	// extra/alternate-cut title inside Play All is not assigned a colliding zero-DB episode number.
+	matchedOrderCount := 0
+	matchedOrderEps := make(map[int]bool)
+	matchedOrderPosAligned := true
+	for idx, t := range order {
+		ranks := choices[t.Number]
+		if len(ranks) == 0 {
+			continue
+		}
+		bestRank := 0
+		for r := range ranks {
+			if r > bestRank {
+				bestRank = r
+			}
+		}
+		var epMatches []model.Match
+		for m := range ranks[bestRank] {
+			if m.Kind == "Episode" {
+				epMatches = append(epMatches, m)
+			}
+		}
+		if len(epMatches) == 0 {
+			continue
+		}
+		matchedOrderCount++
+		if len(epMatches) == 1 {
+			if epStart, epEnd, ok := parseEpisodeSpan(epMatches[0].Episode); ok {
+				for ep := epStart; ep <= epEnd; ep++ {
+					matchedOrderEps[ep] = true
+				}
+				if zeroDBStartEp > 0 && epStart != zeroDBStartEp+idx {
+					matchedOrderPosAligned = false
+				}
+			} else {
+				matchedOrderPosAligned = false
+			}
+		} else {
+			matchedOrderPosAligned = false
+		}
 	}
 
 	// First pass: evaluate best rank per title and detect multi-title ties for the same Plex path.
@@ -1586,9 +2430,16 @@ func BuildSuggestionsWithOptions(titles, order []model.Title, playAllNum int, ch
 				case bestRank >= model.RankDiscRuntime:
 					s.Confidence = "likely"
 					s.StatusLabel = m.Describe(bestRank) + " [likely by runtime]"
+				case bestRank >= model.RankSubseqLikely:
+					s.Confidence = "likely"
+					s.StatusLabel = m.Describe(bestRank) + " [likely by runtime]"
 				case bestRank == model.RankFlatLikely:
 					s.Confidence = "likely"
 					s.StatusLabel = m.Describe(bestRank) + " [likely by runtime & library]"
+				case bestRank >= model.RankSubseqPossible:
+					s.Confidence = "possible"
+					s.StatusLabel = m.Describe(bestRank) + " [possible by runtime — verify]"
+					autoSelectEligible = false
 				case bestRank == model.RankFlatCorroborated:
 					s.Confidence = "possible"
 					if m.Kind == "Extra" || m.Kind == "DeletedScene" {
@@ -1635,20 +2486,26 @@ func BuildSuggestionsWithOptions(titles, order []model.Title, playAllNum int, ch
 			s.Confidence = "disc_label"
 			s.StatusLabel = t.Name + " [disc label]"
 		} else if pos := inOrder[t.Number]; pos > 0 {
-			s.Confidence = "possible"
 			s.Kind = "Episode"
 			if opts.Season > 0 {
 				s.Season = strconv.Itoa(opts.Season)
 			}
-			if zeroDBStartEp > 0 {
-				epNum := zeroDBStartEp + pos - 1
-				s.Episode = strconv.Itoa(epNum)
-				if zeroDBOnDiskEps[epNum] || opts.ExistingEpisodes[epNum] {
-					s.Exists = true
-				}
-				s.StatusLabel = fmt.Sprintf("Play All episode %d of %d [suggested ep %s — verify]", pos, len(order), s.Episode)
+			canSuggestZeroDB := zeroDBStartEp > 0 && (matchedOrderCount == 0 || (matchedOrderPosAligned && !matchedOrderEps[zeroDBStartEp+pos-1]))
+			if matchedOrderCount > 0 && !canSuggestZeroDB {
+				s.Confidence = "unidentified"
+				s.StatusLabel = fmt.Sprintf("Play All title %d of %d (runtime unmatched — extra or alternate cut?)", pos, len(order))
 			} else {
-				s.StatusLabel = fmt.Sprintf("Play All episode %d of %d", pos, len(order))
+				s.Confidence = "possible"
+				if canSuggestZeroDB {
+					epNum := zeroDBStartEp + pos - 1
+					s.Episode = strconv.Itoa(epNum)
+					if zeroDBOnDiskEps[epNum] || opts.ExistingEpisodes[epNum] {
+						s.Exists = true
+					}
+					s.StatusLabel = fmt.Sprintf("Play All episode %d of %d [suggested ep %s — verify]", pos, len(order), s.Episode)
+				} else {
+					s.StatusLabel = fmt.Sprintf("Play All episode %d of %d", pos, len(order))
+				}
 			}
 		} else if likelyEpCluster[t.Number] {
 			s.Confidence = "possible"
