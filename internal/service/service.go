@@ -787,12 +787,18 @@ func (s *Service) applyCatalog(ctx context.Context, scan *model.DiscScan, overri
 		}
 	}
 
-	// Fall back to episode metadata lookup (e.g. TVMaze) for TV-like discs only when the primary
-	// catalog produced no primary matches and lacks usable episode entries for the target season.
-	needEpisodeFallback := !hasPrimaryMatch(choices) && (len(nodes) == 0 || !catalog.HasSeasonEpisodes(nodes, pickerSeason))
+	// Fall back to episode metadata lookup (e.g. TVMaze) for TV-like discs when the primary
+	// catalog produced no primary episode/movie matches (whether TheDiscDB had zero entries,
+	// only non-TV entries, only short placeholder stubs, or an incomplete season).
+	queriedEpisodeFallback := false
+	needEpisodeFallback := !hasPrimaryMatch(choices)
 	if needEpisodeFallback && s.catalog != nil && hint != "" && isTVContext(season, order, scan.Titles, scan.PlayAllNumber) {
 		if epLookup, ok := s.catalog.(catalog.EpisodeLookup); ok {
-			tvNodes, tvSrc, tvErr := epLookup.LookupEpisodes(ctx, hint, season)
+			queriedEpisodeFallback = true
+			tvNodes, tvSrc, tvErr := epLookup.LookupEpisodes(ctx, hint, pickerSeason)
+			if tvErr == nil {
+				tvNodes = filterCompatibleFallbackNodes(nodes, tvNodes, pickerSeason)
+			}
 			if tvErr == nil && len(tvNodes) > 0 {
 				if len(nodes) == 0 {
 					nodes = tvNodes
@@ -802,7 +808,7 @@ func (s *Service) applyCatalog(ctx context.Context, scan *model.DiscScan, overri
 				} else {
 					nodes = append(nodes, tvNodes...)
 					scan.CatalogSource = tvSrc
-					s.addLog("Supplemented catalog with %s episode list for Season %d.", tvSrc, season)
+					s.addLog("Supplemented catalog with %s episode list for Season %d.", tvSrc, pickerSeason)
 				}
 				canonicalMedia = catalog.CanonicalMediaTitle(nodes)
 				fallbackMedia = canonicalMedia
@@ -840,6 +846,30 @@ func (s *Service) applyCatalog(ctx context.Context, scan *model.DiscScan, overri
 	}
 	scan.CatalogMatches = matchedCount
 	_, scan.SeasonEpisodes = catalog.ExtractSeasonEpisodes(nodes, pickerSeason, s.cfg.OutputDir)
+
+	// If primary matches succeeded but the extracted season picker still has a gap or missing
+	// head/tail episodes, supplement SeasonEpisodes from TVMaze without altering primary matches.
+	if !queriedEpisodeFallback && seasonEpisodesNeedSupplement(scan.SeasonEpisodes, pickerSeason, discNum, existingEps) &&
+		s.catalog != nil && hint != "" && isTVContext(season, order, scan.Titles, scan.PlayAllNumber) {
+		if epLookup, ok := s.catalog.(catalog.EpisodeLookup); ok {
+			tvNodes, tvSrc, tvErr := epLookup.LookupEpisodes(ctx, hint, pickerSeason)
+			if tvErr == nil {
+				tvNodes = filterCompatibleFallbackNodes(nodes, tvNodes, pickerSeason)
+			}
+			if tvErr == nil && len(tvNodes) > 0 {
+				combined := make([]catalog.MediaNode, 0, len(nodes)+len(tvNodes))
+				combined = append(combined, nodes...)
+				combined = append(combined, tvNodes...)
+				_, supplemented := catalog.ExtractSeasonEpisodes(combined, pickerSeason, s.cfg.OutputDir)
+				if len(supplemented) > len(scan.SeasonEpisodes) {
+					scan.SeasonEpisodes = supplemented
+					s.addLog("Supplemented Season %d episode list with %s (%d episodes).", pickerSeason, tvSrc, len(supplemented))
+				}
+			} else if tvErr != nil {
+				s.addLog("Warning: episode supplement lookup failed: %v", tvErr)
+			}
+		}
+	}
 
 	scan.Suggestions = catalog.BuildSuggestionsWithOptions(
 		scan.Titles, order, scan.PlayAllNumber, choices, catalog.BuildOptions{
@@ -1286,6 +1316,122 @@ func hasPrimaryMatch(choices catalog.Choices) bool {
 					return true
 				}
 			}
+		}
+	}
+	return false
+}
+
+func filterCompatibleFallbackNodes(primary, fallback []catalog.MediaNode, season int) []catalog.MediaNode {
+	if len(primary) == 0 || len(fallback) == 0 {
+		return fallback
+	}
+	wantSeason := ""
+	if season > 0 {
+		wantSeason = strconv.Itoa(season)
+	}
+	seasonYears := make(map[int]bool)
+	anyTVYears := make(map[int]bool)
+	stubSeasonYears := make(map[int]bool)
+	stubAnyTVYears := make(map[int]bool)
+	for _, media := range primary {
+		if media.Year <= 0 {
+			continue
+		}
+		single := []catalog.MediaNode{media}
+		if season > 0 && catalog.HasSeasonEpisodes(single, season) {
+			seasonYears[media.Year] = true
+		}
+		if catalog.HasSeasonEpisodes(single, 0) {
+			anyTVYears[media.Year] = true
+		}
+		for _, rel := range media.Releases {
+			for _, disc := range rel.Discs {
+				for _, entry := range disc.Titles {
+					if entry.Item == nil || entry.Item.Type != "Episode" {
+						continue
+					}
+					stubAnyTVYears[media.Year] = true
+					if wantSeason != "" {
+						sn := strings.TrimLeft(strings.TrimSpace(entry.Item.Season), "0")
+						if sn == "" && strings.TrimSpace(entry.Item.Season) != "" {
+							sn = "0"
+						}
+						if sn == wantSeason {
+							stubSeasonYears[media.Year] = true
+						}
+					}
+				}
+			}
+		}
+	}
+	allowedYears := seasonYears
+	if len(allowedYears) == 0 {
+		allowedYears = anyTVYears
+	}
+	if len(allowedYears) == 0 {
+		// When no usable TV episodes exist yet (e.g. a disc-ID lookup whose season only has a
+		// 7-second stub), retain a unique primary TV year while still allowing movie-only fallback
+		// (where stubSeasonYears and stubAnyTVYears are both empty).
+		if len(stubSeasonYears) == 1 {
+			allowedYears = stubSeasonYears
+		} else if len(stubSeasonYears) == 0 && len(stubAnyTVYears) == 1 {
+			allowedYears = stubAnyTVYears
+		}
+	}
+	if len(allowedYears) == 0 {
+		return fallback
+	}
+	// If primary catalog has multiple distinct usable TV years for this context (e.g. both
+	// UK 2001 and US 2005 with valid Season 1 episodes), reject ambiguous TVMaze rematching
+	// rather than injecting the wrong namesake show.
+	if len(allowedYears) > 1 {
+		return nil
+	}
+	out := make([]catalog.MediaNode, 0, len(fallback))
+	for _, n := range fallback {
+		if n.Year == 0 || allowedYears[n.Year] {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+func seasonEpisodesNeedSupplement(eps []model.CatalogEpisode, season, discNum int, existingEps map[int]bool) bool {
+	if len(eps) == 0 {
+		return true
+	}
+	if catalog.HasEpisodeGap(eps) {
+		return true
+	}
+	if season <= 0 {
+		return false
+	}
+	hasEp1 := false
+	maxCatalogEp := 0
+	for _, ep := range eps {
+		start, end, ok := catalog.ParseEpisodeSpan(ep.Episode)
+		if !ok {
+			continue
+		}
+		if start == 1 {
+			hasEp1 = true
+		}
+		if end > maxCatalogEp {
+			maxCatalogEp = end
+		}
+	}
+	if discNum == 1 && !hasEp1 {
+		return true
+	}
+	if discNum != 1 && len(existingEps) > 0 && maxCatalogEp > 0 {
+		maxExisting := 0
+		for ep := range existingEps {
+			if ep > maxExisting {
+				maxExisting = ep
+			}
+		}
+		if maxExisting >= maxCatalogEp {
+			return true
 		}
 	}
 	return false

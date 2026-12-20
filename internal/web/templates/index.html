@@ -1006,30 +1006,86 @@ function sequenceTargetInfo(sc) {
   return { label: "selected titles", numbers: [] };
 }
 
+function buildEpisodeSequencePlan(eps, startIdx, count) {
+  if (!eps || startIdx < 0 || startIdx >= eps.length || count <= 0) {
+    return { error: "Choose a starting episode explicitly or edit rows individually before applying a sequence." };
+  }
+  const startEp = eps[startIdx];
+  const startSpan = parseEpisodeSpanJS(startEp.episode);
+  if (!startSpan) {
+    return { error: "Catalog episode numbering is invalid for sequential assignment; edit rows individually." };
+  }
+  const startSeasonKey = pad2(startEp.season);
+  const byStart = new Map();
+  const covered = new Set();
+  let maxSeasonEp = startSpan.end;
+  for (const ep of eps) {
+    if (pad2(ep.season) !== startSeasonKey) continue;
+    const span = parseEpisodeSpanJS(ep.episode);
+    if (!span) continue;
+    if (!byStart.has(span.start)) byStart.set(span.start, { ep, span });
+    for (let n = span.start; n <= span.end; n++) covered.add(n);
+    if (span.end > maxSeasonEp) maxSeasonEp = span.end;
+  }
+
+  const plan = [];
+  let nextEpNum = startSpan.start;
+  for (let i = 0; i < count; i++) {
+    if (i === 0) {
+      plan.push({ ep: startEp, missing: false });
+      nextEpNum = startSpan.end + 1;
+      continue;
+    }
+    if (nextEpNum > maxSeasonEp) {
+      return {
+        error: `Not enough episodes remaining in S${startSeasonKey} from S${startSeasonKey}E${pad2(startEp.episode)} (${i} available for ${count} titles). Choose an earlier starting episode or edit rows individually.`
+      };
+    }
+    const hit = byStart.get(nextEpNum);
+    if (hit) {
+      plan.push({ ep: hit.ep, missing: false });
+      nextEpNum = hit.span.end + 1;
+    } else if (covered.has(nextEpNum)) {
+      return { error: "Catalog episode numbering has overlapping spans for sequential assignment; edit rows individually." };
+    } else {
+      const epStr = String(nextEpNum);
+      plan.push({ ep: { season: startEp.season, episode: epStr, title: "", exists: false }, missing: true });
+      nextEpNum = nextEpNum + 1;
+    }
+  }
+  return { plan, startEp, startSeasonKey };
+}
+
 function inferSequenceStart(eps, targetNumbers, confirmedOnly) {
-  let inferred = -1;
-  let hasMatchingRows = false;
-  let consistent = true;
+  const constraints = [];
   for (let k = 0; k < targetNumbers.length; k++) {
     const row = edits[targetNumbers[k]];
     if (!row || !row.episode) continue;
     if (confirmedOnly && !row.fromDiscHistory) continue;
-    hasMatchingRows = true;
-    const rowEp = normEp(row.episode);
-    const epIdx = eps.findIndex(ep => normEp(ep.episode) === rowEp && (!row.season || pad2(ep.season) === pad2(row.season)));
-    if (epIdx < 0) {
-      if (confirmedOnly) { consistent = false; break; }
-      continue;
-    }
-    const candidateStart = epIdx - k;
-    if (candidateStart < 0 || candidateStart + targetNumbers.length > eps.length) {
-      consistent = false;
-      break;
-    }
-    if (inferred < 0) inferred = candidateStart;
-    else if (inferred !== candidateStart) { consistent = false; break; }
+    constraints.push({ k, ep: normEp(row.episode), season: row.season ? pad2(row.season) : "" });
   }
-  return { idx: (consistent && inferred >= 0) ? inferred : -1, hasRows: hasMatchingRows };
+  if (constraints.length === 0) {
+    return { idx: -1, hasRows: false };
+  }
+  let matchedIdx = -1;
+  for (let startIdx = 0; startIdx < eps.length; startIdx++) {
+    const res = buildEpisodeSequencePlan(eps, startIdx, targetNumbers.length);
+    if (res.error) continue;
+    let allMatch = true;
+    for (const c of constraints) {
+      const planned = res.plan[c.k].ep;
+      if (normEp(planned.episode) !== c.ep || (c.season && pad2(planned.season) !== c.season)) {
+        allMatch = false;
+        break;
+      }
+    }
+    if (!allMatch) continue;
+    if (matchedIdx >= 0) {
+      return { idx: -1, hasRows: true };
+    }
+    matchedIdx = startIdx;
+  }
+  return { idx: matchedIdx, hasRows: true };
 }
 
 function renderSequenceBar(sc, busy) {
@@ -1079,12 +1135,10 @@ function renderSequenceBar(sc, busy) {
       defaultIdx = disc1Ep1Idx;
     }
     if (defaultIdx < 0 && !placeholderLabel && target.numbers.length > 1) {
-      for (let i = 0; i + target.numbers.length <= eps.length; i++) {
-        let allUnripped = true;
-        for (let k = 0; k < target.numbers.length; k++) {
-          if (eps[i + k].exists) { allUnripped = false; break; }
-        }
-        if (allUnripped) { defaultIdx = i; break; }
+      for (let i = 0; i < eps.length; i++) {
+        const res = buildEpisodeSequencePlan(eps, i, target.numbers.length);
+        if (res.error) continue;
+        if (res.plan.every(item => !item.ep.exists)) { defaultIdx = i; break; }
       }
     }
     if (defaultIdx < 0 && !placeholderLabel) {
@@ -1168,6 +1222,16 @@ function parseEpisodeSpanJS(epStr) {
   return { start, end };
 }
 
+function isSameServerEpisode(row, season, epStr) {
+  return !!(
+    row.serverExists &&
+    row.serverEpisode &&
+    normEp(row.serverEpisode) === normEp(epStr) &&
+    pad2(row.serverSeason) === pad2(season) &&
+    sanitizeComponent(row.serverMedia).toLowerCase() === sanitizeComponent(row.media).toLowerCase()
+  );
+}
+
 function applyEpisodeSequence() {
   const sc = appState && appState.scan;
   if (!sc || !sc.seasonEpisodes || sc.seasonEpisodes.length === 0) return;
@@ -1184,39 +1248,48 @@ function applyEpisodeSequence() {
     showAlert("Check one or more titles first, then click Apply Sequence.", "warn", true);
     return;
   }
-  if (startIdx + target.numbers.length > sc.seasonEpisodes.length) {
-    const remaining = sc.seasonEpisodes.length - startIdx;
-    showAlert(`Not enough episodes remaining from that starting point (${remaining} left for ${target.numbers.length} titles). Choose an earlier starting episode or edit rows individually.`, "warn", true);
+  const res = buildEpisodeSequencePlan(sc.seasonEpisodes, startIdx, target.numbers.length);
+  if (res.error) {
+    showAlert(res.error, "warn", true);
     return;
   }
-  const slice = sc.seasonEpisodes.slice(startIdx, startIdx + target.numbers.length);
-  for (let i = 0; i < slice.length; i++) {
-    const curSpan = parseEpisodeSpanJS(slice[i].episode);
-    if (!curSpan) {
-      showAlert("Catalog episode numbering is invalid for sequential assignment; edit rows individually.", "warn", true);
-      return;
-    }
-    if (i > 0) {
-      const prevSpan = parseEpisodeSpanJS(slice[i - 1].episode);
-      if (pad2(slice[i].season) !== pad2(slice[i - 1].season) || curSpan.start !== prevSpan.end + 1) {
-        showAlert(`Catalog episode list has a gap or season change between S${pad2(slice[i - 1].season)}E${pad2(slice[i - 1].episode)} and S${pad2(slice[i].season)}E${pad2(slice[i].episode)}. Edit rows individually instead.`, "warn", true);
-        return;
+  const { plan, startEp, startSeasonKey } = res;
+
+  const mediaName = sc.catalogMedia || sc.queryTitle || "";
+  const blankMissingCodes = [];
+  for (let i = 0; i < target.numbers.length; i++) {
+    const tNum = target.numbers[i];
+    const item = plan[i];
+    if (!edits[tNum]) continue;
+    const row = edits[tNum];
+    const preserveHistoryTitle = item.missing &&
+      row.fromDiscHistory &&
+      row.episodeTitle &&
+      row.episodeTitle.trim() !== "" &&
+      normEp(row.episode) === normEp(item.ep.episode) &&
+      pad2(row.season) === pad2(item.ep.season) &&
+      (!mediaName || !row.media || sanitizeComponent(row.media).toLowerCase() === sanitizeComponent(mediaName).toLowerCase());
+    row.kind = "Episode";
+    if (mediaName) row.media = mediaName;
+    row.season = item.ep.season;
+    row.episode = item.ep.episode;
+    row.episodeTitle = preserveHistoryTitle ? row.episodeTitle : item.ep.title;
+    if (item.missing) {
+      if (!row.episodeTitle || row.episodeTitle.trim() === "") {
+        blankMissingCodes.push(`S${startSeasonKey}E${pad2(item.ep.episode)}`);
       }
+      const sameAsExisting = isSameServerEpisode(row, item.ep.season, item.ep.episode);
+      row.exists = sameAsExisting;
+      row.selected = !sameAsExisting;
+    } else {
+      row.exists = !!item.ep.exists;
+      row.selected = !item.ep.exists;
     }
   }
-  showAlert("");
-  const mediaName = sc.catalogMedia || sc.queryTitle || "";
-  for (let i = 0; i < target.numbers.length && startIdx + i < sc.seasonEpisodes.length; i++) {
-    const tNum = target.numbers[i];
-    const ep = sc.seasonEpisodes[startIdx + i];
-    if (!edits[tNum]) continue;
-    edits[tNum].kind = "Episode";
-    if (mediaName) edits[tNum].media = mediaName;
-    edits[tNum].season = ep.season;
-    edits[tNum].episode = ep.episode;
-    edits[tNum].episodeTitle = ep.title;
-    edits[tNum].exists = !!ep.exists;
-    edits[tNum].selected = !ep.exists;
+  if (blankMissingCodes.length > 0) {
+    showAlert(`Assigned sequence starting at S${startSeasonKey}E${pad2(startEp.episode)}; ${blankMissingCodes.join(", ")} missing from catalog (title left blank — fill in before ripping).`, "warn", true);
+  } else {
+    showAlert("");
   }
   seqUserPicked = false;
   renderTable(true);
@@ -1240,13 +1313,7 @@ function applyNumericSequence() {
     if (!edits[tNum]) continue;
     const epStr = String(startNum + i);
     const nextSeason = edits[tNum].season || (sc.season ? String(sc.season) : "");
-    const sameAsExisting = !!(
-      edits[tNum].serverExists &&
-      edits[tNum].serverEpisode &&
-      normEp(edits[tNum].serverEpisode) === normEp(epStr) &&
-      pad2(edits[tNum].serverSeason) === pad2(nextSeason) &&
-      sanitizeComponent(edits[tNum].serverMedia).toLowerCase() === sanitizeComponent(edits[tNum].media).toLowerCase()
-    );
+    const sameAsExisting = isSameServerEpisode(edits[tNum], nextSeason, epStr);
     edits[tNum].kind = "Episode";
     if (!edits[tNum].season && sc.season) edits[tNum].season = String(sc.season);
     edits[tNum].episode = epStr;

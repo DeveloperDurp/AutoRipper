@@ -2029,3 +2029,940 @@ func TestPlayAllSubsequenceSafetyAgainstAmbiguityAndSlotReplacement(t *testing.T
 		t.Fatalf("matchFlatPlayAll must NOT select T3 as standard E8 when non-Play-All T8 owns E8: %+v", byFlatRet[3])
 	}
 }
+
+func TestHasEpisodeGap(t *testing.T) {
+	if HasEpisodeGap([]model.CatalogEpisode{
+		{Season: "8", Episode: "1"},
+		{Season: "8", Episode: "2"},
+		{Season: "8", Episode: "3-4"},
+		{Season: "8", Episode: "5"},
+	}) {
+		t.Fatal("expected contiguous season with combined span to report no gap")
+	}
+	if HasEpisodeGap([]model.CatalogEpisode{
+		{Season: "1", Episode: "10"},
+		{Season: "2", Episode: "1"},
+	}) {
+		t.Fatal("expected season transition S01E10 -> S02E01 to report no gap")
+	}
+	if !HasEpisodeGap([]model.CatalogEpisode{
+		{Season: "8", Episode: "5"},
+		{Season: "8", Episode: "7"},
+	}) {
+		t.Fatal("expected gap between S08E05 and S08E07 to be detected")
+	}
+}
+
+func TestOfficeSeason8Disc1ShortDurationAndSiblingReleaseRecovery(t *testing.T) {
+	nodes := []MediaNode{
+		{
+			Title: "The Office",
+			Year:  2005,
+			Releases: []ReleaseNode{
+				{
+					Title: "2020 Complete Series Blu-ray",
+					Discs: []DiscNode{
+						{
+							Name: "Season Eight Disc One",
+							Titles: []EntryNode{
+								{SourceFile: "00800.mpls", Duration: "0:22:08", Item: &ItemNode{Type: "Episode", Title: "The List", Season: "8", Episode: "1"}},
+								{SourceFile: "00801.mpls", Duration: "0:22:09", Item: &ItemNode{Type: "Episode", Title: "The Incentive", Season: "8", Episode: "2"}},
+								{SourceFile: "00802.mpls", Duration: "0:22:07", Item: &ItemNode{Type: "Episode", Title: "Lotto", Season: "8", Episode: "3"}},
+								{SourceFile: "00803.mpls", Duration: "0:22:06", Item: &ItemNode{Type: "Episode", Title: "Garden Party", Season: "8", Episode: "4"}},
+								{SourceFile: "00804.mpls", Duration: "0:22:07", Item: &ItemNode{Type: "Episode", Title: "Spooked", Season: "8", Episode: "5"}},
+								{SourceFile: "00257.mpls", Duration: "0:00:07", Item: &ItemNode{Type: "Episode", Title: "Doomsday", Season: "8", Episode: "6"}},
+								{SourceFile: "00300.mpls", Duration: "0:30:41", Item: &ItemNode{Type: "DeletedScene", Title: "Deleted Scenes", Season: "8"}},
+								{SourceFile: "00304.m2ts", Duration: "0:05:56", Item: &ItemNode{Type: "DeletedScene", Title: "The Incentive", Season: "8", Episode: "2"}},
+								{SourceFile: "00306.m2ts", Duration: "0:04:01", Item: &ItemNode{Type: "DeletedScene", Title: "Lotto Deleted Scenes", Season: "8", Episode: "3"}},
+								{SourceFile: "00308.m2ts", Duration: "0:04:46", Item: &ItemNode{Type: "DeletedScene", Title: "Garden Party Deleted Scenes", Season: "8", Episode: "4"}},
+							},
+						},
+						{
+							Name: "Season Eight Disc Two",
+							Titles: []EntryNode{
+								{SourceFile: "00800.mpls", Duration: "0:22:09", Item: &ItemNode{Type: "Episode", Title: "Pam's Replacement", Season: "8", Episode: "7"}},
+								{SourceFile: "00801.mpls", Duration: "0:22:08", Item: &ItemNode{Type: "Episode", Title: "Gettysburg", Season: "8", Episode: "8"}},
+							},
+						},
+					},
+				},
+				{
+					Title: "The Complete Series - Superfan Extended Episodes",
+					Discs: []DiscNode{{
+						Name: "Season 8 Disc 1",
+						Titles: []EntryNode{
+							{SourceFile: "00007.mpls", Duration: "0:29:44", Item: &ItemNode{Type: "Episode", Title: "The List", Season: "8", Episode: "1"}},
+							{SourceFile: "00012.mpls", Duration: "0:33:04", Item: &ItemNode{Type: "Episode", Title: "Doomsday", Season: "8", Episode: "6"}},
+							{SourceFile: "00013.mpls", Duration: "0:30:16", Item: &ItemNode{Type: "Episode", Title: "Fundraiser", Season: "8", Episode: "9"}},
+						},
+					}},
+				},
+			},
+		},
+		{
+			// Different-year namesake show must never be merged into The Office (2005).
+			Title: "The Office",
+			Year:  2001,
+			Releases: []ReleaseNode{{
+				Title: "UK Complete Series",
+				Discs: []DiscNode{{
+					Titles: []EntryNode{
+						{SourceFile: "00001.mpls", Duration: "0:29:00", Item: &ItemNode{Type: "Episode", Title: "Wrong UK Episode", Season: "8", Episode: "10"}},
+					},
+				}},
+			}},
+		},
+	}
+
+	media, eps := ExtractSeasonEpisodes(nodes, 8, "")
+	if media != "The Office" {
+		t.Fatalf("expected media 'The Office', got %q", media)
+	}
+	if HasEpisodeGap(eps) {
+		t.Fatalf("expected no gap after recovery, got %+v", eps)
+	}
+	if len(eps) != 9 {
+		t.Fatalf("expected 9 episodes (1..9, excluding 2001 UK ep 10), got %d: %+v", len(eps), eps)
+	}
+	if eps[0].Episode != "1" || eps[0].Seconds != 1328 {
+		t.Fatalf("expected S08E01 to keep standard runtime 1328s, got %+v", eps[0])
+	}
+	if eps[5].Episode != "6" || eps[5].Title != "Doomsday" || eps[5].Seconds != 0 {
+		t.Fatalf("expected S08E06 Doomsday recovered with Seconds=0, got %+v", eps[5])
+	}
+	if eps[8].Episode != "9" || eps[8].Title != "Fundraiser" || eps[8].Seconds != 0 {
+		t.Fatalf("expected S08E09 Fundraiser supplemented from Superfan with Seconds=0, got %+v", eps[8])
+	}
+
+	// Exact Disc 1 layout: 6 Play All episodes + 4 matching Deleted Scenes.
+	titles := []model.Title{
+		{Number: 5, Seconds: 1329, Chapters: 5, Source: "05"},
+		{Number: 6, Seconds: 1330, Chapters: 5, Source: "06"},
+		{Number: 7, Seconds: 1327, Chapters: 5, Source: "07"},
+		{Number: 8, Seconds: 1327, Chapters: 5, Source: "08"},
+		{Number: 9, Seconds: 7964, Chapters: 25, Source: "09"},
+		{Number: 10, Seconds: 1327, Chapters: 5, Source: "10"},
+		{Number: 11, Seconds: 1326, Chapters: 5, Source: "11"},
+		{Number: 13, Seconds: 1840, Chapters: 7, Source: "13"},
+		{Number: 15, Seconds: 356, Chapters: 2, Source: "15"},
+		{Number: 16, Seconds: 242, Chapters: 2, Source: "16"},
+		{Number: 17, Seconds: 287, Chapters: 2, Source: "17"},
+	}
+	order := []model.Title{titles[0], titles[1], titles[2], titles[3], titles[5], titles[6]}
+
+	ch := MatchCatalogWithOptions(nodes, titles, order, MatchOptions{
+		Season:     8,
+		DiscNumber: 1,
+		PlayAllNum: 9,
+		NativeDVD:  true,
+	})
+	sugs := BuildSuggestionsWithOptions(titles, order, 9, ch, BuildOptions{
+		Label:         "THE_OFFICE",
+		FallbackMedia: "The Office",
+		Season:        8,
+		DiscNumber:    1,
+	})
+	wantTitles := []string{"The List", "The Incentive", "Lotto", "Garden Party", "Spooked", "Doomsday"}
+	for i, wantTitle := range wantTitles {
+		wantEp := string(rune('1' + i))
+		if sugs[i].Episode != wantEp || sugs[i].EpisodeTitle != wantTitle {
+			t.Fatalf("Play All row %d: got ep=%q title=%q, want ep=%q title=%q", i, sugs[i].Episode, sugs[i].EpisodeTitle, wantEp, wantTitle)
+		}
+		if sugs[i].Selected {
+			t.Fatalf("Play All row %d should remain unselected (possible) when E06 duration was missing, got %+v", i, sugs[i])
+		}
+		if sugs[i].Confidence != "possible" {
+			t.Fatalf("Play All row %d: got confidence %q, want possible", i, sugs[i].Confidence)
+		}
+	}
+}
+
+func TestExtractSeasonEpisodesPreservesCombinedSpanWhenSupplementing(t *testing.T) {
+	nodes := []MediaNode{
+		{
+			Title: "Combined Show",
+			Year:  2010,
+			Releases: []ReleaseNode{{
+				Title: "Season 1 Blu-ray",
+				Discs: []DiscNode{{
+					Titles: []EntryNode{
+						{Duration: "0:42:00", Item: &ItemNode{Type: "Episode", Title: "Two-Part Premiere", Season: "1", Episode: "1-2"}},
+						{Duration: "0:22:00", Item: &ItemNode{Type: "Episode", Title: "Fourth Episode", Season: "1", Episode: "4"}},
+					},
+				}},
+			}},
+		},
+		{
+			Title: "Combined Show",
+			Year:  2010,
+			Releases: []ReleaseNode{{
+				Title: "TVMaze Episode Guide",
+				Discs: []DiscNode{{
+					Titles: []EntryNode{
+						{Item: &ItemNode{Type: "Episode", Title: "Premiere Pt 1", Season: "1", Episode: "1"}},
+						{Item: &ItemNode{Type: "Episode", Title: "Premiere Pt 2", Season: "1", Episode: "2"}},
+						{Item: &ItemNode{Type: "Episode", Title: "Third Episode", Season: "1", Episode: "3"}},
+						{Item: &ItemNode{Type: "Episode", Title: "Fourth Episode", Season: "1", Episode: "4"}},
+					},
+				}},
+			}},
+		},
+	}
+	_, eps := ExtractSeasonEpisodes(nodes, 1, "")
+	if len(eps) != 3 {
+		t.Fatalf("expected 3 entries [1-2, 3, 4], got %+v", eps)
+	}
+	if eps[0].Episode != "1-2" || eps[0].Seconds != 2520 || eps[1].Episode != "3" || eps[1].Title != "Third Episode" || eps[2].Episode != "4" || eps[2].Seconds != 1320 {
+		t.Fatalf("unexpected merged combined-span list: %+v", eps)
+	}
+}
+
+func TestExtractSeasonEpisodesShortCombinedSpanPreservedOverTVMazeAndExtendedEpisodeRuntimeCleared(t *testing.T) {
+	t.Run("same-release short-duration combined span E01-02 is preserved when TVMaze supplements E04", func(t *testing.T) {
+		nodes := []MediaNode{
+			{
+				Title: "Short Combined Show",
+				Year:  2011,
+				Releases: []ReleaseNode{{
+					Title: "Season 1 Blu-ray",
+					Discs: []DiscNode{{
+						Titles: []EntryNode{
+							{Duration: "0:00:07", Item: &ItemNode{Type: "Episode", Title: "Two-Part Premiere", Season: "1", Episode: "1-2"}},
+							{Duration: "0:22:08", Item: &ItemNode{Type: "Episode", Title: "Third Ep", Season: "1", Episode: "3"}},
+							{Duration: "0:22:07", Item: &ItemNode{Type: "Episode", Title: "Fifth Ep", Season: "1", Episode: "5"}},
+						},
+					}},
+				}},
+			},
+			{
+				Title: "Short Combined Show",
+				Year:  2011,
+				Releases: []ReleaseNode{{
+					Title: "TVMaze Episode Guide",
+					Discs: []DiscNode{{
+						Titles: []EntryNode{
+							{Item: &ItemNode{Type: "Episode", Title: "Premiere Pt 1", Season: "1", Episode: "1"}},
+							{Item: &ItemNode{Type: "Episode", Title: "Premiere Pt 2", Season: "1", Episode: "2"}},
+							{Item: &ItemNode{Type: "Episode", Title: "Third Ep", Season: "1", Episode: "3"}},
+							{Item: &ItemNode{Type: "Episode", Title: "Fourth Ep", Season: "1", Episode: "4"}},
+							{Item: &ItemNode{Type: "Episode", Title: "Fifth Ep", Season: "1", Episode: "5"}},
+						},
+					}},
+				}},
+			},
+		}
+		_, eps := ExtractSeasonEpisodes(nodes, 1, "")
+		if len(eps) != 4 {
+			t.Fatalf("expected 4 entries [1-2, 3, 4, 5], got %+v", eps)
+		}
+		if eps[0].Episode != "1-2" || eps[0].Title != "Two-Part Premiere" || eps[0].Seconds != 0 {
+			t.Fatalf("expected combined E01-02 preserved with Seconds=0, got %+v", eps[0])
+		}
+		if eps[1].Episode != "3" || eps[1].Seconds != 1328 || eps[2].Episode != "4" || eps[2].Title != "Fourth Ep" || eps[3].Episode != "5" {
+			t.Fatalf("unexpected remaining entries: %+v", eps[1:])
+		}
+	})
+
+	t.Run("episode-level Producer's Cut in generic sibling release clears runtime when supplemented", func(t *testing.T) {
+		nodes := []MediaNode{{
+			Title: "The Office",
+			Year:  2005,
+			Releases: []ReleaseNode{
+				{
+					Title: "2020 Complete Series Blu-ray",
+					Discs: []DiscNode{{
+						Titles: []EntryNode{
+							{Duration: "0:22:08", Item: &ItemNode{Type: "Episode", Title: "Training Day", Season: "7", Episode: "20"}},
+							{Duration: "0:22:09", Item: &ItemNode{Type: "Episode", Title: "Goodbye, Michael", Season: "7", Episode: "22"}},
+						},
+					}},
+				},
+				{
+					Title: "Season 7 Bonus Edition",
+					Discs: []DiscNode{{
+						Titles: []EntryNode{
+							{Duration: "0:34:10", Item: &ItemNode{Type: "Episode", Title: "Michael's Last Dundies (Producer's Cut)", Season: "7", Episode: "21"}},
+						},
+					}},
+				},
+			},
+		}}
+		_, eps := ExtractSeasonEpisodes(nodes, 7, "")
+		if len(eps) != 3 {
+			t.Fatalf("expected 3 episodes [20, 21, 22], got %+v", eps)
+		}
+		if eps[1].Episode != "21" || eps[1].Seconds != 0 {
+			t.Fatalf("expected Producer's Cut runtime cleared to 0 when supplemented, got %+v", eps[1])
+		}
+	})
+}
+
+func TestMatchFlatPlayAllIncompleteExtrasAnchoredDiscAllowsTVMazeWindow(t *testing.T) {
+	nodes := []MediaNode{
+		{
+			Title: "Partial Disc Show",
+			Year:  2011,
+			Releases: []ReleaseNode{{
+				Title: "Blu-ray",
+				Discs: []DiscNode{{
+					Name: "Season 8 Disc 1",
+					Titles: []EntryNode{
+						{Duration: "0:22:08", Item: &ItemNode{Type: "Episode", Title: "Ep 1", Season: "8", Episode: "1"}},
+						{Duration: "0:22:09", Item: &ItemNode{Type: "Episode", Title: "Ep 2", Season: "8", Episode: "2"}},
+						{Duration: "0:22:07", Item: &ItemNode{Type: "Episode", Title: "Ep 3", Season: "8", Episode: "3"}},
+						{Duration: "0:22:06", Item: &ItemNode{Type: "Episode", Title: "Ep 4", Season: "8", Episode: "4"}},
+						{Duration: "0:22:07", Item: &ItemNode{Type: "Episode", Title: "Ep 5", Season: "8", Episode: "5"}},
+						// E06 completely missing from Blu-ray Disc 1!
+						{Duration: "0:05:56", Item: &ItemNode{Type: "DeletedScene", Title: "Deleted 1", Season: "8"}},
+						{Duration: "0:04:01", Item: &ItemNode{Type: "DeletedScene", Title: "Deleted 2", Season: "8"}},
+					},
+				}},
+			}},
+		},
+		{
+			Title: "Partial Disc Show",
+			Year:  2011,
+			Releases: []ReleaseNode{{
+				Title: "TVMaze Episode Guide",
+				Discs: []DiscNode{{
+					Titles: []EntryNode{
+						{Item: &ItemNode{Type: "Episode", Title: "Ep 1", Season: "8", Episode: "1"}},
+						{Item: &ItemNode{Type: "Episode", Title: "Ep 2", Season: "8", Episode: "2"}},
+						{Item: &ItemNode{Type: "Episode", Title: "Ep 3", Season: "8", Episode: "3"}},
+						{Item: &ItemNode{Type: "Episode", Title: "Ep 4", Season: "8", Episode: "4"}},
+						{Item: &ItemNode{Type: "Episode", Title: "Ep 5", Season: "8", Episode: "5"}},
+						{Item: &ItemNode{Type: "Episode", Title: "Ep 6", Season: "8", Episode: "6"}},
+						{Item: &ItemNode{Type: "Episode", Title: "Ep 7", Season: "8", Episode: "7"}},
+					},
+				}},
+			}},
+		},
+	}
+	titles := []model.Title{
+		{Number: 1, Seconds: 1328, Chapters: 5, Source: "01"},
+		{Number: 2, Seconds: 1329, Chapters: 5, Source: "02"},
+		{Number: 3, Seconds: 1327, Chapters: 5, Source: "03"},
+		{Number: 4, Seconds: 1326, Chapters: 5, Source: "04"},
+		{Number: 5, Seconds: 1327, Chapters: 5, Source: "05"},
+		{Number: 6, Seconds: 1326, Chapters: 5, Source: "06"},
+		{Number: 7, Seconds: 7963, Chapters: 30, Source: "07"},
+		{Number: 8, Seconds: 356, Chapters: 2, Source: "08"},
+		{Number: 9, Seconds: 241, Chapters: 2, Source: "09"},
+	}
+	order := titles[:6]
+	ch := MatchCatalogWithOptions(nodes, titles, order, MatchOptions{
+		Season:     8,
+		DiscNumber: 1,
+		PlayAllNum: 7,
+		NativeDVD:  true,
+	})
+	sugs := BuildSuggestionsWithOptions(titles, order, 7, ch, BuildOptions{
+		Label:         "PARTIAL_DISC_SHOW",
+		FallbackMedia: "Partial Disc Show",
+		Season:        8,
+		DiscNumber:    1,
+		CatalogSource: "tvmaze",
+	})
+	for i := 0; i < 6; i++ {
+		wantEp := string(rune('1' + i))
+		if sugs[i].Episode != wantEp || sugs[i].EpisodeTitle != "Ep "+wantEp || sugs[i].Selected {
+			t.Fatalf("row %d: expected unselected Ep %s, got %+v", i, wantEp, sugs[i])
+		}
+	}
+}
+
+func TestMatchFlatPlayAllPartialExtrasDoesNotAutoSelectCrossDiscWindow(t *testing.T) {
+	// Disc 1 has E01-E03; Disc 2 has E04-E05 (E06 missing) + 2 matching extras.
+	// Scanned Disc 2 has 3 flat-runtime titles + those 2 extras, with E01-E02 already ripped.
+	// The superset extras rule must NOT apply to timed windows, so E03-E05 (crossing Disc 1->2)
+	// must never be matched or auto-selected at RankFlatLikely.
+	nodes := []MediaNode{{
+		Title: "Cross Disc Show",
+		Year:  2014,
+		Releases: []ReleaseNode{{
+			Title: "Season 1 Blu-ray",
+			Discs: []DiscNode{
+				{
+					Name: "Season 1 Disc 1",
+					Titles: []EntryNode{
+						{Duration: "0:22:08", Item: &ItemNode{Type: "Episode", Title: "Ep 1", Season: "1", Episode: "1"}},
+						{Duration: "0:22:08", Item: &ItemNode{Type: "Episode", Title: "Ep 2", Season: "1", Episode: "2"}},
+						{Duration: "0:22:08", Item: &ItemNode{Type: "Episode", Title: "Ep 3", Season: "1", Episode: "3"}},
+					},
+				},
+				{
+					Name: "Season 1 Disc 2",
+					Titles: []EntryNode{
+						{Duration: "0:22:08", Item: &ItemNode{Type: "Episode", Title: "Ep 4", Season: "1", Episode: "4"}},
+						{Duration: "0:22:08", Item: &ItemNode{Type: "Episode", Title: "Ep 5", Season: "1", Episode: "5"}},
+						{Duration: "0:05:56", Item: &ItemNode{Type: "DeletedScene", Title: "Disc 2 Del 1", Season: "1"}},
+						{Duration: "0:04:01", Item: &ItemNode{Type: "DeletedScene", Title: "Disc 2 Del 2", Season: "1"}},
+					},
+				},
+			},
+		}},
+	}}
+	titles := []model.Title{
+		{Number: 1, Seconds: 1328, Chapters: 5, Source: "01"},
+		{Number: 2, Seconds: 1328, Chapters: 5, Source: "02"},
+		{Number: 3, Seconds: 1328, Chapters: 5, Source: "03"},
+		{Number: 4, Seconds: 3984, Chapters: 15, Source: "04"},
+		{Number: 5, Seconds: 356, Chapters: 2, Source: "05"},
+		{Number: 6, Seconds: 241, Chapters: 2, Source: "06"},
+	}
+	order := titles[:3]
+	ch := MatchCatalogWithOptions(nodes, titles, order, MatchOptions{
+		Season:           1,
+		DiscNumber:       2,
+		PlayAllNum:       4,
+		NativeDVD:        true,
+		ExistingEpisodes: map[int]bool{1: true, 2: true},
+	})
+	sugs := BuildSuggestionsWithOptions(titles, order, 4, ch, BuildOptions{
+		Label:            "CROSS_DISC_SHOW_S1_D2",
+		FallbackMedia:    "Cross Disc Show",
+		Season:           1,
+		DiscNumber:       2,
+		ExistingEpisodes: map[int]bool{1: true, 2: true},
+	})
+	for i := 0; i < 3; i++ {
+		if sugs[i].Selected {
+			t.Fatalf("Play All row %d must NOT be auto-selected across discs: %+v", i, sugs[i])
+		}
+		if sugs[i].EpisodeTitle == "Ep 3" || sugs[i].EpisodeTitle == "Ep 4" || sugs[i].EpisodeTitle == "Ep 5" {
+			t.Fatalf("Play All row %d must NOT match cross-disc window E03-E05: %+v", i, sugs[i])
+		}
+	}
+}
+
+func TestEmptyDurationEntryDoesNotQualifyShortStubRecovery(t *testing.T) {
+	nodes := []MediaNode{{
+		Title: "Untimed Plus Stub Show",
+		Year:  2015,
+		Releases: []ReleaseNode{{
+			Title: "Partial Guide",
+			Discs: []DiscNode{{
+				Titles: []EntryNode{
+					{Duration: "", Item: &ItemNode{Type: "Episode", Title: "Ep 1 Untimed", Season: "1", Episode: "1"}},
+					{Duration: "0:00:07", Item: &ItemNode{Type: "Episode", Title: "Ep 2 Stub", Season: "1", Episode: "2"}},
+				},
+			}},
+		}},
+	}}
+	_, eps := ExtractSeasonEpisodes(nodes, 1, "")
+	if len(eps) != 1 || eps[0].Episode != "1" {
+		t.Fatalf("expected 7s stub NOT recovered when season lacks positive duration, got %+v", eps)
+	}
+	titles := []model.Title{
+		{Number: 1, Seconds: 1320, Chapters: 5, Source: "01"},
+		{Number: 2, Seconds: 1320, Chapters: 5, Source: "02"},
+		{Number: 3, Seconds: 2640, Chapters: 10, Source: "03"},
+	}
+	ch := MatchCatalogWithOptions(nodes, titles, titles[:2], MatchOptions{
+		Season:     1,
+		DiscNumber: 1,
+		PlayAllNum: 3,
+		NativeDVD:  true,
+	})
+	if len(ch) != 0 {
+		t.Fatalf("expected no match when only untimed E01 + 7s stub E02 exist, got %+v", ch)
+	}
+}
+
+func TestSiblingCombinedSpanDoesNotCreateFalseRuntimeUniqueness(t *testing.T) {
+	// Release 1: Disc 1 has timed E01 & E02 (22m); Disc 2 has 7s E03 & timed E04 (22m).
+	// Release 2 (sibling edition): combined E03-04 (44m).
+	// On a 2-title 22m Disc 2 with no extras/history, sibling E03-04 must NOT filter out
+	// Release 1's E03 windows and falsely promote Disc 1's E01-E02 to RankFlatLikely.
+	nodes := []MediaNode{{
+		Title: "Sibling Combined Show",
+		Year:  2017,
+		Releases: []ReleaseNode{
+			{
+				Title: "Standard Blu-ray",
+				Discs: []DiscNode{
+					{
+						Name: "Season 1 Disc 1",
+						Titles: []EntryNode{
+							{Duration: "0:22:00", Item: &ItemNode{Type: "Episode", Title: "Ep 1", Season: "1", Episode: "1"}},
+							{Duration: "0:22:00", Item: &ItemNode{Type: "Episode", Title: "Ep 2", Season: "1", Episode: "2"}},
+						},
+					},
+					{
+						Name: "Season 1 Disc 2",
+						Titles: []EntryNode{
+							{Duration: "0:00:07", Item: &ItemNode{Type: "Episode", Title: "Ep 3", Season: "1", Episode: "3"}},
+							{Duration: "0:22:00", Item: &ItemNode{Type: "Episode", Title: "Ep 4", Season: "1", Episode: "4"}},
+						},
+					},
+				},
+			},
+			{
+				Title: "Alternate Edition Blu-ray",
+				Discs: []DiscNode{{
+					Name: "Season 1 Disc 2",
+					Titles: []EntryNode{
+						{Duration: "0:44:00", Item: &ItemNode{Type: "Episode", Title: "Ep 3-4 Combined", Season: "1", Episode: "3-4"}},
+					},
+				}},
+			},
+		},
+	}}
+	titles := []model.Title{
+		{Number: 1, Seconds: 1320, Chapters: 5, Source: "01"},
+		{Number: 2, Seconds: 1320, Chapters: 5, Source: "02"},
+		{Number: 3, Seconds: 2640, Chapters: 10, Source: "03"},
+	}
+	ch := MatchCatalogWithOptions(nodes, titles, titles[:2], MatchOptions{
+		Season:     1,
+		DiscNumber: 2,
+		PlayAllNum: 3,
+		NativeDVD:  true,
+	})
+	sugs := BuildSuggestionsWithOptions(titles, titles[:2], 3, ch, BuildOptions{
+		Label:         "SIBLING_COMBINED_SHOW_S1_D2",
+		FallbackMedia: "Sibling Combined Show",
+		Season:        1,
+		DiscNumber:    2,
+	})
+	for i := 0; i < 2; i++ {
+		if sugs[i].Selected {
+			t.Fatalf("Play All row %d must NOT be auto-selected on Disc 2: %+v", i, sugs[i])
+		}
+	}
+}
+
+func TestDisplacedShortStubDoesNotCreateFalseRuntimeUniqueness(t *testing.T) {
+	// Release 1: Disc 1 has timed E01 & E02 (22:00); Disc 2 has 7s E03 & timed E04 (22:00).
+	// Release 2 (sibling): timed E03 lasting 22:08 (outside 3s tolerance of scanned 22:00).
+	// Displacing the 7s E03 stub with sibling's 22:08 E03 removes both E03 windows; the remaining
+	// Disc 1 E01-E02 window must NOT be treated as runtime-unique and auto-selected on Disc 2.
+	nodes := []MediaNode{{
+		Title: "Displaced Stub Show",
+		Year:  2017,
+		Releases: []ReleaseNode{
+			{
+				Title: "Standard Blu-ray",
+				Discs: []DiscNode{
+					{
+						Name: "Season 1 Disc 1",
+						Titles: []EntryNode{
+							{Duration: "0:22:00", Item: &ItemNode{Type: "Episode", Title: "Ep 1", Season: "1", Episode: "1"}},
+							{Duration: "0:22:00", Item: &ItemNode{Type: "Episode", Title: "Ep 2", Season: "1", Episode: "2"}},
+						},
+					},
+					{
+						Name: "Season 1 Disc 2",
+						Titles: []EntryNode{
+							{Duration: "0:00:07", Item: &ItemNode{Type: "Episode", Title: "Ep 3", Season: "1", Episode: "3"}},
+							{Duration: "0:22:00", Item: &ItemNode{Type: "Episode", Title: "Ep 4", Season: "1", Episode: "4"}},
+						},
+					},
+				},
+			},
+			{
+				Title: "Alternate Edition Blu-ray",
+				Discs: []DiscNode{{
+					Name: "Season 1 Disc 2",
+					Titles: []EntryNode{
+						{Duration: "0:22:08", Item: &ItemNode{Type: "Episode", Title: "Ep 3", Season: "1", Episode: "3"}},
+					},
+				}},
+			},
+		},
+	}}
+	titles := []model.Title{
+		{Number: 1, Seconds: 1320, Chapters: 5, Source: "01"},
+		{Number: 2, Seconds: 1320, Chapters: 5, Source: "02"},
+		{Number: 3, Seconds: 2640, Chapters: 10, Source: "03"},
+	}
+	ch := MatchCatalogWithOptions(nodes, titles, titles[:2], MatchOptions{
+		Season:     1,
+		DiscNumber: 2,
+		PlayAllNum: 3,
+		NativeDVD:  true,
+	})
+	sugs := BuildSuggestionsWithOptions(titles, titles[:2], 3, ch, BuildOptions{
+		Label:         "DISPLACED_STUB_SHOW_S1_D2",
+		FallbackMedia: "Displaced Stub Show",
+		Season:        1,
+		DiscNumber:    2,
+	})
+	for i := 0; i < 2; i++ {
+		if sugs[i].Selected {
+			t.Fatalf("Play All row %d must NOT be auto-selected on Disc 2 when E03 stub was displaced: %+v", i, sugs[i])
+		}
+	}
+}
+
+func TestSupplementedReleaseSuppressesRawTVMazeSpellingAmbiguity(t *testing.T) {
+	// Primary has E01/E02; sibling edition only has Disc 2 (E04/E05); TVMaze has E01-E05 with
+	// slightly different E02 title spelling.
+	// Stage 1 must defer the sibling's all-TVMaze Disc 1 window to Stage 2 so the primary's
+	// merged window wins unambiguously and all three suggestions keep their episode numbers.
+	nodes := []MediaNode{
+		{
+			Title: "Spelling Show",
+			Year:  2018,
+			Releases: []ReleaseNode{
+				{
+					Title: "Season 1 Blu-ray",
+					Discs: []DiscNode{{
+						Name: "Season 1 Disc 1",
+						Titles: []EntryNode{
+							{Duration: "0:22:08", Item: &ItemNode{Type: "Episode", Title: "The List", Season: "1", Episode: "1"}},
+							{Duration: "0:22:08", Item: &ItemNode{Type: "Episode", Title: "The Incentive", Season: "1", Episode: "2"}},
+						},
+					}},
+				},
+				{
+					Title: "Season 1 Disc 2 Only Release",
+					Discs: []DiscNode{{
+						Name: "Season 1 Disc 2",
+						Titles: []EntryNode{
+							// 7-second placeholder with alt spelling must yield to primary's timed "The Incentive".
+							{Duration: "0:00:07", Item: &ItemNode{Type: "Episode", Title: "The Incentive!", Season: "1", Episode: "2"}},
+							{Duration: "0:22:08", Item: &ItemNode{Type: "Episode", Title: "Lotto", Season: "1", Episode: "3"}},
+							{Duration: "0:22:08", Item: &ItemNode{Type: "Episode", Title: "Garden Party", Season: "1", Episode: "4"}},
+							{Duration: "0:22:08", Item: &ItemNode{Type: "Episode", Title: "Spooked", Season: "1", Episode: "5"}},
+						},
+					}},
+				},
+			},
+		},
+		{
+			Title: "Spelling Show",
+			Year:  2018,
+			Releases: []ReleaseNode{{
+				Title: "TVMaze Episode Guide",
+				Discs: []DiscNode{{
+					Titles: []EntryNode{
+						{Item: &ItemNode{Type: "Episode", Title: "The List", Season: "1", Episode: "1"}},
+						{Item: &ItemNode{Type: "Episode", Title: "The Incentive!", Season: "1", Episode: "2"}},
+						{Item: &ItemNode{Type: "Episode", Title: "Lotto", Season: "1", Episode: "3"}},
+						{Item: &ItemNode{Type: "Episode", Title: "Garden Party", Season: "1", Episode: "4"}},
+						{Item: &ItemNode{Type: "Episode", Title: "Spooked", Season: "1", Episode: "5"}},
+					},
+				}},
+			}},
+		},
+	}
+	titles := []model.Title{
+		{Number: 1, Seconds: 1328, Chapters: 5, Source: "01"},
+		{Number: 2, Seconds: 1328, Chapters: 5, Source: "02"},
+		{Number: 3, Seconds: 1328, Chapters: 5, Source: "03"},
+		{Number: 4, Seconds: 3984, Chapters: 15, Source: "04"},
+	}
+	ch := MatchCatalogWithOptions(nodes, titles, titles[:3], MatchOptions{
+		Season:     1,
+		DiscNumber: 1,
+		PlayAllNum: 4,
+		NativeDVD:  true,
+	})
+	sugs := BuildSuggestionsWithOptions(titles, titles[:3], 4, ch, BuildOptions{
+		Label:         "SPELLING_SHOW_S1_D1",
+		FallbackMedia: "Spelling Show",
+		Season:        1,
+		DiscNumber:    1,
+		CatalogSource: "tvmaze",
+	})
+	wantEps := []string{"1", "2", "3"}
+	wantTitles := []string{"The List", "The Incentive", "Lotto"}
+	for i := range wantEps {
+		if sugs[i].Confidence == "ambiguous" || sugs[i].Episode != wantEps[i] || sugs[i].EpisodeTitle != wantTitles[i] {
+			t.Fatalf("row %d: expected unambiguous ep %s (%q), got %+v", i, wantEps[i], wantTitles[i], sugs[i])
+		}
+		if sugs[i].Selected {
+			t.Fatalf("row %d: metadata-supplemented window must remain unselected, got %+v", i, sugs[i])
+		}
+	}
+
+	// Also verify when no timed entry covers E02: release A has timed E01/E04 + 7s E02 "The Incentive",
+	// release B has only timed E01, and TVMaze has E01-E05 with E02 "The Incentive!".
+	// Release B must borrow A's 7s E02 placeholder before TVMaze so E02 stays unambiguous.
+	stubNodes := []MediaNode{
+		{
+			Title: "Spelling Show",
+			Year:  2018,
+			Releases: []ReleaseNode{
+				{
+					Title: "Release A",
+					Discs: []DiscNode{{
+						Name: "Season 1 Disc 1",
+						Titles: []EntryNode{
+							{Duration: "0:22:08", Item: &ItemNode{Type: "Episode", Title: "The List", Season: "1", Episode: "1"}},
+							{Duration: "0:00:07", Item: &ItemNode{Type: "Episode", Title: "The Incentive", Season: "1", Episode: "2"}},
+							{Duration: "0:22:08", Item: &ItemNode{Type: "Episode", Title: "Garden Party", Season: "1", Episode: "4"}},
+						},
+					}},
+				},
+				{
+					Title: "Release B",
+					Discs: []DiscNode{{
+						Name: "Season 1 Disc 1",
+						Titles: []EntryNode{
+							{Duration: "0:22:08", Item: &ItemNode{Type: "Episode", Title: "The List", Season: "1", Episode: "1"}},
+						},
+					}},
+				},
+			},
+		},
+		nodes[1],
+	}
+	chStub := MatchCatalogWithOptions(stubNodes, titles, titles[:3], MatchOptions{
+		Season:     1,
+		DiscNumber: 1,
+		PlayAllNum: 4,
+		NativeDVD:  true,
+	})
+	sugsStub := BuildSuggestionsWithOptions(titles, titles[:3], 4, chStub, BuildOptions{
+		Label:         "SPELLING_SHOW_S1_D1",
+		FallbackMedia: "Spelling Show",
+		Season:        1,
+		DiscNumber:    1,
+		CatalogSource: "tvmaze",
+	})
+	for i := range wantEps {
+		if sugsStub[i].Confidence == "ambiguous" || sugsStub[i].Episode != wantEps[i] || sugsStub[i].EpisodeTitle != wantTitles[i] {
+			t.Fatalf("stub-sibling row %d: expected unambiguous ep %s (%q), got %+v", i, wantEps[i], wantTitles[i], sugsStub[i])
+		}
+		if sugsStub[i].Selected {
+			t.Fatalf("stub-sibling row %d: must remain unselected, got %+v", i, sugsStub[i])
+		}
+	}
+}
+
+func TestMatchCatalogDoesNotSupplementAcrossDifferentYearNamesakes(t *testing.T) {
+	// Timed US (2005) E01 + untimed UK (2001) E02 must NOT merge into one Disc 1 match.
+	nodes := []MediaNode{
+		{
+			Title: "The Office",
+			Year:  2005,
+			Releases: []ReleaseNode{{
+				Title: "US Blu-ray",
+				Discs: []DiscNode{{
+					Name: "Season 1 Disc 1",
+					Titles: []EntryNode{
+						{Duration: "0:22:08", Item: &ItemNode{Type: "Episode", Title: "Pilot", Season: "1", Episode: "1"}},
+					},
+				}},
+			}},
+		},
+		{
+			Title: "The Office",
+			Year:  2001,
+			Releases: []ReleaseNode{{
+				Title: "UK Metadata Guide",
+				Discs: []DiscNode{{
+					Titles: []EntryNode{
+						{Item: &ItemNode{Type: "Episode", Title: "Work Experience", Season: "1", Episode: "2"}},
+					},
+				}},
+			}},
+		},
+	}
+	titles := []model.Title{
+		{Number: 1, Seconds: 1328, Chapters: 5, Source: "01"},
+		{Number: 2, Seconds: 1328, Chapters: 5, Source: "02"},
+		{Number: 3, Seconds: 2656, Chapters: 10, Source: "03"},
+	}
+	ch := MatchCatalogWithOptions(nodes, titles, titles[:2], MatchOptions{
+		Season:     1,
+		DiscNumber: 1,
+		PlayAllNum: 3,
+		NativeDVD:  true,
+	})
+	if len(ch) != 0 {
+		t.Fatalf("expected UK (2001) untimed E02 NOT to merge with US (2005) timed E01, got %+v", ch)
+	}
+}
+
+func TestMixedSiblingAndTVMazeWindowDoesNotSplitCombinedPremiere(t *testing.T) {
+	// Primary has timed 42m E01-02; sibling has timed 22m E03 & E04; TVMaze has separate E01..E04.
+	// On three 22-minute titles on Disc 1, sibling's timed E03 must NOT borrow split TVMaze E01/E02
+	// to form [TVMaze E01, TVMaze E02, E03] while the picker preserves E01-02.
+	nodes := []MediaNode{
+		{
+			Title: "Combined Mixed Show",
+			Year:  2016,
+			Releases: []ReleaseNode{
+				{
+					Title: "Season 1 Blu-ray",
+					Discs: []DiscNode{{
+						Name: "Season 1 Disc 1",
+						Titles: []EntryNode{
+							{Duration: "0:42:00", Item: &ItemNode{Type: "Episode", Title: "Two-Part Premiere", Season: "1", Episode: "1-2"}},
+						},
+					}},
+				},
+				{
+					Title: "Season 1 Disc 2 Sibling",
+					Discs: []DiscNode{{
+						Name: "Season 1 Disc 2",
+						Titles: []EntryNode{
+							// 7-second E02 placeholder must yield to primary's timed combined E01-02.
+							{Duration: "0:00:07", Item: &ItemNode{Type: "Episode", Title: "Premiere Pt 2", Season: "1", Episode: "2"}},
+							{Duration: "0:22:00", Item: &ItemNode{Type: "Episode", Title: "Third Episode", Season: "1", Episode: "3"}},
+							{Duration: "0:22:00", Item: &ItemNode{Type: "Episode", Title: "Fourth Episode", Season: "1", Episode: "4"}},
+						},
+					}},
+				},
+			},
+		},
+		{
+			Title: "Combined Mixed Show",
+			Year:  2016,
+			Releases: []ReleaseNode{{
+				Title: "TVMaze Episode Guide",
+				Discs: []DiscNode{{
+					Titles: []EntryNode{
+						{Item: &ItemNode{Type: "Episode", Title: "Premiere Pt 1", Season: "1", Episode: "1"}},
+						{Item: &ItemNode{Type: "Episode", Title: "Premiere Pt 2", Season: "1", Episode: "2"}},
+						{Item: &ItemNode{Type: "Episode", Title: "Third Episode", Season: "1", Episode: "3"}},
+						{Item: &ItemNode{Type: "Episode", Title: "Fourth Episode", Season: "1", Episode: "4"}},
+					},
+				}},
+			}},
+		},
+	}
+	titles := []model.Title{
+		{Number: 1, Seconds: 1320, Chapters: 5, Source: "01"},
+		{Number: 2, Seconds: 1320, Chapters: 5, Source: "02"},
+		{Number: 3, Seconds: 1320, Chapters: 5, Source: "03"},
+		{Number: 4, Seconds: 3960, Chapters: 15, Source: "04"},
+	}
+	ch := MatchCatalogWithOptions(nodes, titles, titles[:3], MatchOptions{
+		Season:     1,
+		DiscNumber: 1,
+		PlayAllNum: 4,
+		NativeDVD:  true,
+	})
+	sugs := BuildSuggestionsWithOptions(titles, titles[:3], 4, ch, BuildOptions{
+		Label:         "COMBINED_MIXED_SHOW_S1_D1",
+		FallbackMedia: "Combined Mixed Show",
+		Season:        1,
+		DiscNumber:    1,
+		CatalogSource: "tvmaze",
+	})
+	for i := 0; i < 3; i++ {
+		if sugs[i].EpisodeTitle == "Premiere Pt 1" || sugs[i].EpisodeTitle == "Premiere Pt 2" {
+			t.Fatalf("row %d: mixed sibling+TVMaze window split primary E01-02 into %+v", i, sugs[i])
+		}
+	}
+
+	// Also verify when release A has a 7s combined E01-02 + 22:08 E04/E05, and release B has 22:00 E03:
+	// release B must borrow A's 7s E01-02 placeholder before TVMaze so B never splits E01-02 into Pt 1/Pt 2.
+	stubCombinedNodes := []MediaNode{
+		{
+			Title: "Combined Mixed Show",
+			Year:  2016,
+			Releases: []ReleaseNode{
+				{
+					Title: "Release A",
+					Discs: []DiscNode{{
+						Name: "Season 1",
+						Titles: []EntryNode{
+							{Duration: "0:00:07", Item: &ItemNode{Type: "Episode", Title: "Two-Part Premiere", Season: "1", Episode: "1-2"}},
+							{Duration: "0:22:08", Item: &ItemNode{Type: "Episode", Title: "Fourth Episode", Season: "1", Episode: "4"}},
+							{Duration: "0:22:08", Item: &ItemNode{Type: "Episode", Title: "Fifth Episode", Season: "1", Episode: "5"}},
+						},
+					}},
+				},
+				{
+					Title: "Release B",
+					Discs: []DiscNode{{
+						Name: "Season 1",
+						Titles: []EntryNode{
+							{Duration: "0:22:00", Item: &ItemNode{Type: "Episode", Title: "Third Episode", Season: "1", Episode: "3"}},
+						},
+					}},
+				},
+			},
+		},
+		nodes[1],
+	}
+	chStubComb := MatchCatalogWithOptions(stubCombinedNodes, titles, titles[:3], MatchOptions{
+		Season:     1,
+		DiscNumber: 1,
+		PlayAllNum: 4,
+		NativeDVD:  true,
+	})
+	sugsStubComb := BuildSuggestionsWithOptions(titles, titles[:3], 4, chStubComb, BuildOptions{
+		Label:         "COMBINED_MIXED_SHOW_S1_D1",
+		FallbackMedia: "Combined Mixed Show",
+		Season:        1,
+		DiscNumber:    1,
+		CatalogSource: "tvmaze",
+	})
+	for i := 0; i < 3; i++ {
+		if sugsStubComb[i].EpisodeTitle == "Premiere Pt 1" || sugsStubComb[i].EpisodeTitle == "Premiere Pt 2" {
+			t.Fatalf("stub-combined row %d: release B split release A's 7s E01-02 into %+v", i, sugsStubComb[i])
+		}
+	}
+}
+
+func TestWeakStage1AmbiguousMatchDoesNotSuppressCorroboratedUnrippedTail(t *testing.T) {
+	// Primary has E01/E02 with runtimes outside tolerance and E03 matching 22:08; E01-E03 already exist.
+	// TVMaze has E01-E05. On Disc 2 (two 22:08 titles), Stage 1's weak RankFlatAmbiguous on [E03, E04]
+	// must NOT block Stage 2's corroborated unripped tail [E04, E05] at RankFlatCorroborated.
+	nodes := []MediaNode{
+		{
+			Title: "Weak Stage1 Tail Show",
+			Year:  2013,
+			Releases: []ReleaseNode{{
+				Title: "Season 8 Blu-ray",
+				Discs: []DiscNode{{
+					Name: "Season 8 Disc 1",
+					Titles: []EntryNode{
+						{Duration: "0:25:00", Item: &ItemNode{Type: "Episode", Title: "Ep 1", Season: "8", Episode: "1"}},
+						{Duration: "0:25:00", Item: &ItemNode{Type: "Episode", Title: "Ep 2", Season: "8", Episode: "2"}},
+						{Duration: "0:22:08", Item: &ItemNode{Type: "Episode", Title: "Ep 3", Season: "8", Episode: "3"}},
+					},
+				}},
+			}},
+		},
+		{
+			Title: "Weak Stage1 Tail Show",
+			Year:  2013,
+			Releases: []ReleaseNode{{
+				Title: "TVMaze Episode Guide",
+				Discs: []DiscNode{{
+					Titles: []EntryNode{
+						{Item: &ItemNode{Type: "Episode", Title: "Ep 1", Season: "8", Episode: "1"}},
+						{Item: &ItemNode{Type: "Episode", Title: "Ep 2", Season: "8", Episode: "2"}},
+						{Item: &ItemNode{Type: "Episode", Title: "Ep 3", Season: "8", Episode: "3"}},
+						{Item: &ItemNode{Type: "Episode", Title: "Ep 4", Season: "8", Episode: "4"}},
+						{Item: &ItemNode{Type: "Episode", Title: "Ep 5", Season: "8", Episode: "5"}},
+					},
+				}},
+			}},
+		},
+	}
+	titles := []model.Title{
+		{Number: 1, Seconds: 1328, Chapters: 5, Source: "01"},
+		{Number: 2, Seconds: 1328, Chapters: 5, Source: "02"},
+		{Number: 3, Seconds: 2656, Chapters: 10, Source: "03"},
+	}
+	existing := map[int]bool{1: true, 2: true, 3: true}
+	ch := MatchCatalogWithOptions(nodes, titles, titles[:2], MatchOptions{
+		Season:           8,
+		DiscNumber:       2,
+		PlayAllNum:       3,
+		NativeDVD:        true,
+		ExistingEpisodes: existing,
+	})
+	sugs := BuildSuggestionsWithOptions(titles, titles[:2], 3, ch, BuildOptions{
+		Label:            "WEAK_STAGE1_TAIL_SHOW_S8_D2",
+		FallbackMedia:    "Weak Stage1 Tail Show",
+		Season:           8,
+		DiscNumber:       2,
+		CatalogSource:    "tvmaze",
+		ExistingEpisodes: existing,
+	})
+	if sugs[0].Episode != "4" || sugs[0].EpisodeTitle != "Ep 4" || sugs[0].Selected {
+		t.Fatalf("expected title 1 unselected S08E04 Ep 4, got %+v", sugs[0])
+	}
+	if sugs[1].Episode != "5" || sugs[1].EpisodeTitle != "Ep 5" || sugs[1].Selected {
+		t.Fatalf("expected title 2 unselected S08E05 Ep 5, got %+v", sugs[1])
+	}
+}
