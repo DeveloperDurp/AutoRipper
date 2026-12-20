@@ -7,9 +7,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -26,6 +28,9 @@ const (
 	StatusTrayOpen     = 2
 	StatusNotReady     = 3
 	StatusDiscOK       = 4
+
+	maxUnreadableProbeAttempts = 3
+	defaultEventsPollPath      = "/sys/module/block/parameters/events_dfl_poll_msecs"
 )
 
 var (
@@ -48,13 +53,27 @@ type Manager interface {
 	Eject(ctx context.Context, dev string) error
 }
 
+type probeCacheEntry struct {
+	diskSeq            string
+	props              model.DriveProps
+	fromUdev           bool
+	unreadableAttempts int
+}
+
 // LinuxManager implements Manager using /dev/sr*, udevadm, blkid, sysfs, and ioctl.
 type LinuxManager struct {
-	Sleep       func(time.Duration)
-	globDevs    func() ([]string, error)
-	driveStatus func(string) (int, error)
-	udevPropsFn func(context.Context, string) map[string]string
-	blkidFn     func(context.Context, string, map[string]string) map[string]string
+	Sleep              func(time.Duration)
+	globDevs           func() ([]string, error)
+	driveStatus        func(string) (int, error)
+	diskSeqFn          func(string) (string, error)
+	eventPollEnabledFn func(string) bool
+	udevPropsFn        func(context.Context, string) map[string]string
+	blkidFn            func(context.Context, string, map[string]string) map[string]string
+	volumeSetFn        func(string) (string, error)
+
+	mu         sync.Mutex
+	cacheGen   uint64
+	probeCache map[string]probeCacheEntry
 }
 
 func NewLinuxManager() *LinuxManager {
@@ -75,11 +94,107 @@ func (m *LinuxManager) DriveStatus(dev string) (int, error) {
 }
 
 func (m *LinuxManager) DiskSeq(dev string) (string, error) {
+	if m.diskSeqFn != nil {
+		return m.diskSeqFn(dev)
+	}
 	b, err := os.ReadFile(filepath.Join(sysBlockDir(dev), "diskseq"))
 	if err != nil {
 		return "", err
 	}
 	return strings.TrimSpace(string(b)), nil
+}
+
+// InvalidateCache clears cached probe metadata for dev (or all devices when dev == "").
+func (m *LinuxManager) InvalidateCache(dev string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.cacheGen++
+	if m.probeCache == nil {
+		return
+	}
+	if dev == "" {
+		clear(m.probeCache)
+		return
+	}
+	delete(m.probeCache, dev)
+	if resolved, err := filepath.EvalSymlinks(dev); err == nil && resolved != "" {
+		delete(m.probeCache, resolved)
+	}
+}
+
+func (m *LinuxManager) getCachedProbe(dev string) (probeCacheEntry, bool, uint64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	entry, ok := m.probeCache[dev]
+	return entry, ok, m.cacheGen
+}
+
+func (m *LinuxManager) setCachedProbeIfGen(dev string, gen uint64, entry probeCacheEntry) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.cacheGen != gen {
+		return
+	}
+	if m.probeCache == nil {
+		m.probeCache = make(map[string]probeCacheEntry)
+	}
+	m.probeCache[dev] = entry
+}
+
+func (m *LinuxManager) pruneMissingCache(present []string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.probeCache) == 0 {
+		return
+	}
+	for dev := range m.probeCache {
+		if !slices.Contains(present, dev) {
+			delete(m.probeCache, dev)
+		}
+	}
+}
+
+func (m *LinuxManager) kernelEventPollingEnabled(dev string) bool {
+	if m.eventPollEnabledFn != nil {
+		return m.eventPollEnabledFn(dev)
+	}
+	return hasMediaEventMonitoring(sysBlockDir(dev), defaultEventsPollPath)
+}
+
+// hasMediaEventMonitoring reports whether the Linux block layer automatically tracks
+// media_change events (and therefore bumps sysfs diskseq on eject/insert without
+// userspace issuing SCSI commands that wake an idle optical drive).
+func hasMediaEventMonitoring(sysDir, defaultPollPath string) bool {
+	if b, err := os.ReadFile(filepath.Join(sysDir, "events_async")); err == nil {
+		if slices.Contains(strings.Fields(string(b)), "media_change") {
+			return true
+		}
+	}
+	b, err := os.ReadFile(filepath.Join(sysDir, "events"))
+	if err != nil || !slices.Contains(strings.Fields(string(b)), "media_change") {
+		return false
+	}
+	pollBytes, err := os.ReadFile(filepath.Join(sysDir, "events_poll_msecs"))
+	if err != nil {
+		return false
+	}
+	v, err := strconv.Atoi(strings.TrimSpace(string(pollBytes)))
+	if err != nil {
+		return false
+	}
+	if v > 0 {
+		return true
+	}
+	if v == 0 {
+		return false
+	}
+	// Negative values (typically -1) inherit the global block module default.
+	dflBytes, err := os.ReadFile(defaultPollPath)
+	if err != nil {
+		return false
+	}
+	dv, err := strconv.Atoi(strings.TrimSpace(string(dflBytes)))
+	return err == nil && dv > 0
 }
 
 // sysBlockDir resolves the sysfs block directory for dev using its major:minor device number
@@ -157,6 +272,7 @@ func (m *LinuxManager) Detect(ctx context.Context, requested string) (model.Driv
 		matches, _ := glob()
 		sort.Strings(matches)
 		devs = matches
+		m.pruneMissingCache(devs)
 	}
 
 	var found []model.DriveProps
@@ -224,14 +340,56 @@ func (m *LinuxManager) Detect(ctx context.Context, requested string) (model.Driv
 }
 
 func (m *LinuxManager) probeDevice(ctx context.Context, dev string) (model.DriveProps, int, error) {
+	curSeq, _ := m.DiskSeq(dev)
+	cached, hasCache, gen := m.getCachedProbe(dev)
+	monitoredSeq := curSeq != "" && m.kernelEventPollingEnabled(dev)
+	seqMatchesCache := hasCache && monitoredSeq && cached.diskSeq == curSeq
+
+	// Fast path for positive direct-probed entries (e.g. containers without host /run/udev):
+	// when in-kernel media-event monitoring is active, the kernel tracks eject/insert
+	// via non-spinning GET_EVENT_STATUS_NOTIFICATION and increments sysfs diskseq on
+	// every media change. Skip all device opens, CDROM_DRIVE_STATUS ioctls, blkid -p
+	// probes, and ISO9660 sector reads while diskseq is unchanged.
+	//
+	// Udev-backed entries (fromUdev == true) and cached negative/unreadable entries are
+	// checked against udevadm below because udev updates its database asynchronously
+	// after the kernel increments diskseq; udevadm reads only /sys and /run/udev without
+	// opening /dev/sr* or spinning up the drive.
+	if seqMatchesCache && !cached.fromUdev && cached.props.HasMedia {
+		return cached.props, StatusDiscOK, nil
+	}
+
 	udevFn := m.udevPropsFn
 	if udevFn == nil {
 		udevFn = udevProps
 	}
 	info := udevFn(ctx, dev)
+	fromUdev := info["ID_CDROM_MEDIA"] == "1"
+
+	// Fast path for udev-backed entries (hosts with udev): udevadm confirmed media
+	// metadata without opening /dev/sr*. When udev still reports the same cached media,
+	// return cached props (including DVD VolumeSet) without opening /dev/sr* to read
+	// ISO9660 sector 16.
+	if hasCache && cached.props.HasMedia && fromUdev {
+		udevMapped := PropsFromMap(dev, info)
+		if udevMapped.DiskSeq == "" {
+			udevMapped.DiskSeq = curSeq
+		}
+		if sameCachedMedia(cached.props, udevMapped, seqMatchesCache) {
+			return cached.props, StatusDiscOK, nil
+		}
+	}
+
+	// After checking udev (so a late udev ID_CDROM_MEDIA=1 update is still picked up),
+	// return a cached unreadable result without issuing another DriveStatus ioctl or
+	// blkid -p probe on the same monitored diskseq.
+	if !fromUdev && seqMatchesCache && !cached.fromUdev && !cached.props.HasMedia && cached.unreadableAttempts >= maxUnreadableProbeAttempts {
+		return cached.props, StatusDiscOK, nil
+	}
+
 	status := StatusNoInfo
 	var statusErr error
-	if info["ID_CDROM_MEDIA"] != "1" {
+	if !fromUdev {
 		statusFn := m.driveStatus
 		if statusFn == nil {
 			statusFn = m.DriveStatus
@@ -247,16 +405,84 @@ func (m *LinuxManager) probeDevice(ctx context.Context, dev string) (model.Drive
 	}
 	props := PropsFromMap(dev, info)
 	if props.DiskSeq == "" {
-		if seq, err := m.DiskSeq(dev); err == nil {
+		if curSeq != "" {
+			props.DiskSeq = curSeq
+		} else if seq, err := m.DiskSeq(dev); err == nil {
 			props.DiskSeq = seq
 		}
 	}
 	if props.HasMedia && props.IsDVD {
-		if vs, err := ReadISO9660VolumeSet(dev); err == nil && vs != "" {
+		vsFn := m.volumeSetFn
+		if vsFn == nil {
+			vsFn = ReadISO9660VolumeSet
+		}
+		if vs, err := vsFn(dev); err == nil && vs != "" {
 			props.VolumeSet = vs
 		}
 	}
+
+	if ctx.Err() == nil {
+		afterSeq, _ := m.DiskSeq(dev)
+		seqStable := curSeq == afterSeq
+		cacheSeq := afterSeq
+		if cacheSeq == "" {
+			cacheSeq = props.DiskSeq
+		}
+		canCacheDirect := seqStable && monitoredSeq
+		if props.HasMedia {
+			if (fromUdev && seqStable) || (!fromUdev && canCacheDirect) {
+				m.setCachedProbeIfGen(dev, gen, probeCacheEntry{
+					diskSeq:  cacheSeq,
+					props:    props,
+					fromUdev: fromUdev,
+				})
+			} else {
+				m.InvalidateCache(dev)
+			}
+		} else if statusErr == nil && status == StatusDiscOK {
+			if canCacheDirect {
+				attempts := 1
+				if hasCache && !cached.fromUdev && !cached.props.HasMedia && cached.diskSeq == cacheSeq {
+					attempts = cached.unreadableAttempts + 1
+				}
+				m.setCachedProbeIfGen(dev, gen, probeCacheEntry{
+					diskSeq:            cacheSeq,
+					props:              props,
+					unreadableAttempts: attempts,
+				})
+			} else {
+				m.InvalidateCache(dev)
+			}
+		} else {
+			// Empty tray, open tray, spinning up (StatusNotReady), or error: never cache.
+			m.InvalidateCache(dev)
+		}
+	}
+
 	return props, status, statusErr
+}
+
+func sameCachedMedia(a, b model.DriveProps, monitoredSeq bool) bool {
+	if a.Device != b.Device || !a.HasMedia || !b.HasMedia {
+		return false
+	}
+	if a.IsDVD != b.IsDVD || a.IsBluRay != b.IsBluRay {
+		return false
+	}
+	if a.DiskSeq != "" || b.DiskSeq != "" {
+		if a.DiskSeq != b.DiskSeq {
+			return false
+		}
+	}
+	if a.FSUUID != "" || b.FSUUID != "" {
+		return a.FSUUID == b.FSUUID && a.FSLabel == b.FSLabel
+	}
+	if a.FSLabel != "" || b.FSLabel != "" {
+		return a.FSLabel == b.FSLabel
+	}
+	// When neither UUID nor label is present (e.g. unlabeled DVD), match only while
+	// a verified, non-empty, kernel-monitored diskseq is unchanged.
+	return monitoredSeq && a.DiskSeq != "" && a.DiskSeq == b.DiskSeq
 }
 
 // PropsFromMap converts udev/blkid key-value pairs into DriveProps.
@@ -387,6 +613,7 @@ func (m *LinuxManager) RefreshAfterEvent(ctx context.Context, dev, oldSeq, oldUU
 				sleep(time.Second)
 			}
 		}
+		m.InvalidateCache(dev)
 		props, err := m.Detect(ctx, dev)
 		if err != nil {
 			continue
@@ -410,6 +637,8 @@ func (m *LinuxManager) Eject(ctx context.Context, dev string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	m.InvalidateCache(dev)
+	defer m.InvalidateCache(dev)
 	if bin, err := exec.LookPath("eject"); err == nil {
 		if err := exec.CommandContext(ctx, bin, dev).Run(); err == nil {
 			return nil

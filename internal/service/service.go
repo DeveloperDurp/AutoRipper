@@ -443,6 +443,9 @@ func (s *Service) beginScan(parentCtx context.Context, trackWorker bool) (contex
 	scanCtx, cancel, opID := s.reserveScanLocked(parentCtx, trackWorker)
 	s.broadcastLocked()
 	s.mu.Unlock()
+	if inv, ok := s.drives.(interface{ InvalidateCache(string) }); ok {
+		inv.InvalidateCache(s.cfg.RequestedDev)
+	}
 	return scanCtx, cancel, opID, nil
 }
 

@@ -4033,3 +4033,55 @@ func TestServiceIncompleteSeasonTVMazeSupplementation(t *testing.T) {
 		}
 	})
 }
+
+type invalidatingDriveManager struct {
+	fakeDriveManager
+	mu              sync.Mutex
+	invalidateCalls []string
+}
+
+func (d *invalidatingDriveManager) InvalidateCache(dev string) {
+	d.mu.Lock()
+	d.invalidateCalls = append(d.invalidateCalls, dev)
+	d.mu.Unlock()
+}
+
+func TestExplicitScanInvalidatesDriveProbeCache(t *testing.T) {
+	dm := &invalidatingDriveManager{
+		fakeDriveManager: fakeDriveManager{
+			props: model.DriveProps{
+				Device:   "/dev/sr0",
+				DiskSeq:  "12",
+				FSUUID:   "u-inv",
+				FSLabel:  "TEST_MOVIE",
+				IsBluRay: true,
+				HasMedia: true,
+			},
+		},
+	}
+	mk := &fakeMKV{
+		info: makemkv.InfoResult{
+			Label:  "Test Movie",
+			Medium: "Blu-ray disc",
+			Titles: []model.Title{{Number: 0, Seconds: 5400, Source: "00001.mpls"}},
+		},
+	}
+	svc := New(Config{
+		OutputDir:    t.TempDir(),
+		RequestedDev: "/dev/sr0",
+		AutoScan:     true,
+		PollInterval: 10 * time.Millisecond,
+	}, dm, mk, &fakeCatalog{}, fakeVerifier{})
+	defer svc.Shutdown()
+
+	// Explicit Scan invalidates cache for RequestedDev so manual rescan probes fresh.
+	if err := svc.Scan(context.Background(), ""); err != nil {
+		t.Fatalf("Scan failed: %v", err)
+	}
+	dm.mu.Lock()
+	got := append([]string(nil), dm.invalidateCalls...)
+	dm.mu.Unlock()
+	if len(got) != 1 || got[0] != "/dev/sr0" {
+		t.Fatalf("expected 1 InvalidateCache(/dev/sr0) call on explicit Scan, got %v", got)
+	}
+}
