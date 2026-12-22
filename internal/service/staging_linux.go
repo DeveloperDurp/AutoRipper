@@ -14,7 +14,115 @@ import (
 	"unsafe"
 )
 
-const atRemoveDir = 0x200 // Linux AT_REMOVEDIR
+const (
+	atRemoveDir       = 0x200 // Linux AT_REMOVEDIR
+	atFDCWD           = -100  // Linux AT_FDCWD
+	renameNoReplace   = 1     // Linux RENAME_NOREPLACE
+	resolveNoXdev     = 0x01  // Linux RESOLVE_NO_XDEV (blocks mount points and bind mounts)
+	resolveNoSymlinks = 0x04  // Linux RESOLVE_NO_SYMLINKS
+)
+
+type linuxOpenHow struct {
+	flags   uint64
+	mode    uint64
+	resolve uint64
+}
+
+func openat2Sysno() uintptr {
+	switch runtime.GOARCH {
+	case "mips", "mipsle":
+		return 4437
+	case "mips64", "mips64le":
+		return 5437
+	default:
+		return 437
+	}
+}
+
+func openDirNoXdevAt(parentFD int, name string) (int, error) {
+	ptr, err := syscall.BytePtrFromString(name)
+	if err != nil {
+		return -1, err
+	}
+	how := linuxOpenHow{
+		flags:   uint64(syscall.O_RDONLY | syscall.O_DIRECTORY | syscall.O_NOFOLLOW | syscall.O_CLOEXEC),
+		resolve: resolveNoXdev | resolveNoSymlinks,
+	}
+	r1, _, errno := syscall.Syscall6(
+		openat2Sysno(),
+		uintptr(parentFD),
+		uintptr(unsafe.Pointer(ptr)),
+		uintptr(unsafe.Pointer(&how)),
+		unsafe.Sizeof(how),
+		0,
+		0,
+	)
+	runtime.KeepAlive(ptr)
+	runtime.KeepAlive(&how)
+	if errno == 0 {
+		return int(r1), nil
+	}
+	if errno == syscall.ENOSYS {
+		// Pre-5.6 kernel fallback: O_DIRECTORY|O_NOFOLLOW plus st.Dev check in caller.
+		return syscall.Openat(parentFD, name, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	}
+	return -1, errno
+}
+
+func renameDirNoReplace(oldPath, newPath string) error {
+	var sysno uintptr
+	switch runtime.GOARCH {
+	case "amd64":
+		sysno = 316
+	case "arm64":
+		sysno = 276
+	default:
+		if _, err := os.Lstat(newPath); err == nil {
+			return os.ErrExist
+		}
+		return os.Rename(oldPath, newPath)
+	}
+	oldPtr, err := syscall.BytePtrFromString(oldPath)
+	if err != nil {
+		return err
+	}
+	newPtr, err := syscall.BytePtrFromString(newPath)
+	if err != nil {
+		return err
+	}
+	cwdFD := atFDCWD
+	_, _, errno := syscall.Syscall6(
+		sysno,
+		uintptr(cwdFD),
+		uintptr(unsafe.Pointer(oldPtr)),
+		uintptr(cwdFD),
+		uintptr(unsafe.Pointer(newPtr)),
+		uintptr(renameNoReplace),
+		0,
+	)
+	runtime.KeepAlive(oldPtr)
+	runtime.KeepAlive(newPtr)
+	if errno == 0 {
+		return nil
+	}
+	if errno == syscall.EEXIST {
+		return &os.LinkError{Op: "renameat2", Old: oldPath, New: newPath, Err: os.ErrExist}
+	}
+	if errno == syscall.ENOSYS || errno == syscall.EINVAL || errno == syscall.EOPNOTSUPP || errno == syscall.ENOTSUP {
+		if _, err := os.Lstat(newPath); err == nil {
+			return os.ErrExist
+		}
+		return os.Rename(oldPath, newPath)
+	}
+	return &os.LinkError{Op: "renameat2", Old: oldPath, New: newPath, Err: errno}
+}
+
+func isFlockUnsupported(err error) bool {
+	return errors.Is(err, syscall.EOPNOTSUPP) ||
+		errors.Is(err, syscall.ENOLCK) ||
+		errors.Is(err, syscall.ENOSYS) ||
+		errors.Is(err, syscall.EINVAL)
+}
 
 // lockStagingDir acquires a best-effort non-blocking exclusive flock on dirPath using
 // O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC so symlinks and FIFOs are never followed or blocked on.
@@ -44,8 +152,7 @@ func lockStagingDir(dirPath string) (func(), stagingIdentity, bool, error) {
 	}
 	if err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		_ = syscall.Close(fd)
-		if errors.Is(err, syscall.EOPNOTSUPP) || errors.Is(err, syscall.ENOLCK) ||
-			errors.Is(err, syscall.ENOSYS) || errors.Is(err, syscall.EINVAL) {
+		if isFlockUnsupported(err) {
 			return func() {}, id, false, nil
 		}
 		return nil, stagingIdentity{}, true, nil
@@ -98,10 +205,12 @@ func isPlatformNonTransientCleanupErr(err error) bool {
 		errors.Is(err, syscall.EXDEV)
 }
 
-// removeStagingDirOnce removes a staging directory using FD-anchored openat/fstat/fchmod/unlinkat
-// syscalls. Top-level non-staging names, symlinks, non-directories, cross-mount entries, and
-// foreign-owned directories (unless matching expectedID created by this service) are refused;
-// child symlinks are unlinked without following; directory FDs are closed before AT_REMOVEDIR.
+// removeStagingDirOnce removes a staging directory using FD-anchored openat2/fstat/flock/fchmod/unlinkat
+// syscalls. Top-level non-staging names, symlinks, non-directories, mount crossings (including
+// same-filesystem bind mounts via RESOLVE_NO_XDEV), inode-mismatched replacements, busy locked
+// directories, and foreign-owned directories are refused; child symlinks are unlinked without
+// following; directory FDs (and the exclusive flock) are held during child deletion and closed
+// before AT_REMOVEDIR.
 func removeStagingDirOnce(path string, expectedID stagingIdentity) error {
 	clean := filepath.Clean(path)
 	parentDir := filepath.Dir(clean)
@@ -127,13 +236,13 @@ func removeStagingDirOnce(path string, expectedID stagingIdentity) error {
 	return removeDirAt(parentFD, &parentSt, base, clean, true, expectedID)
 }
 
-func removeDirAt(parentFD int, parentSt *syscall.Stat_t, name, displayPath string, checkOwner bool, expectedID stagingIdentity) error {
-	dirFD, err := syscall.Openat(parentFD, name, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+func removeDirAt(parentFD int, parentSt *syscall.Stat_t, name, displayPath string, topLevel bool, expectedID stagingIdentity) error {
+	dirFD, err := openDirNoXdevAt(parentFD, name)
 	if err != nil {
 		if errors.Is(err, syscall.ENOENT) {
 			return nil
 		}
-		return &os.PathError{Op: "openat", Path: displayPath, Err: err}
+		return &os.PathError{Op: "openat2", Path: displayPath, Err: err}
 	}
 
 	var st syscall.Stat_t
@@ -149,11 +258,23 @@ func removeDirAt(parentFD int, parentSt *syscall.Stat_t, name, displayPath strin
 		_ = syscall.Close(dirFD)
 		return &os.PathError{Op: "fstat", Path: displayPath, Err: syscall.EXDEV}
 	}
-	if checkOwner {
-		matchesCreated := expectedID.valid && uint64(st.Dev) == expectedID.dev && uint64(st.Ino) == expectedID.ino
-		if !matchesCreated && !isOwnedUIDFor(st.Uid, uint32(os.Geteuid()), parentSt) {
+	if topLevel {
+		if expectedID.valid {
+			if uint64(st.Dev) != expectedID.dev || uint64(st.Ino) != expectedID.ino {
+				_ = syscall.Close(dirFD)
+				return &os.PathError{Op: "fstat", Path: displayPath, Err: errStagingIdentityMismatch}
+			}
+		} else if !isOwnedUIDFor(st.Uid, uint32(os.Geteuid()), parentSt) {
 			_ = syscall.Close(dirFD)
 			return &os.PathError{Op: "fstat", Path: displayPath, Err: syscall.EPERM}
+		}
+		// Hold an exclusive non-blocking flock across child deletion so an active rip
+		// in another instance can never be recursively cleaned.
+		if err := syscall.Flock(dirFD, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+			if !isFlockUnsupported(err) {
+				_ = syscall.Close(dirFD)
+				return &os.PathError{Op: "flock", Path: displayPath, Err: errStagingBusy}
+			}
 		}
 	}
 	if st.Mode&0o700 != 0o700 {
@@ -180,7 +301,7 @@ func removeDirAt(parentFD int, parentSt *syscall.Stat_t, name, displayPath strin
 		}
 	}
 	runtime.KeepAlive(dirFile)
-	// Always close dirFD before calling unlinkat(AT_REMOVEDIR) on this directory.
+	// Always close dirFD (releasing flock and FD) before calling unlinkat(AT_REMOVEDIR).
 	_ = dirFile.Close()
 
 	if err := unlinkAtFlags(parentFD, name, atRemoveDir); err != nil && !errors.Is(err, syscall.ENOENT) {

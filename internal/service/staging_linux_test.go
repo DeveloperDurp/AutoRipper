@@ -3,6 +3,7 @@
 package service
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -168,5 +169,105 @@ func TestLockStagingDirCapturesIdentity(t *testing.T) {
 	defer unlock()
 	if !id.valid || id.ino == 0 {
 		t.Fatalf("expected valid stagingIdentity with non-zero inode, got %+v", id)
+	}
+}
+
+func TestPendingRetryRefusesSameOwnerReplacementInode(t *testing.T) {
+	outDir := t.TempDir()
+	origDir := filepath.Join(outDir, ".disc-rip-62001")
+	if err := os.MkdirAll(origDir, 0o700); err != nil {
+		t.Fatalf("mkdir origDir: %v", err)
+	}
+
+	svc := New(Config{OutputDir: outDir}, &fakeDriveManager{}, &fakeMKV{}, &fakeCatalog{}, fakeVerifier{})
+	defer svc.Shutdown()
+
+	// Simulate startup sweep failing transiently so origDir (with its captured inode identity) is queued.
+	failOnce := true
+	svc.removeStagingFn = func(p string) error {
+		if failOnce {
+			failOnce = false
+			return errors.New("simulated EBUSY")
+		}
+		return removeStagingDirOnce(p, stagingIdentity{})
+	}
+	if removed, _ := svc.CleanupStaleStaging(); removed != 0 {
+		t.Fatalf("expected 0 removed on simulated failure, got %d", removed)
+	}
+	svc.removeStagingFn = nil
+
+	// Rename the original aside and create a brand-new same-owner directory at the same path.
+	aside := filepath.Join(outDir, "renamed-aside")
+	if err := os.Rename(origDir, aside); err != nil {
+		t.Fatalf("rename origDir aside: %v", err)
+	}
+	if err := os.MkdirAll(origDir, 0o700); err != nil {
+		t.Fatalf("mkdir replacement origDir: %v", err)
+	}
+	replacementSentinel := filepath.Join(origDir, "keep.mkv")
+	if err := os.WriteFile(replacementSentinel, []byte("new-owner-data"), 0o644); err != nil {
+		t.Fatalf("write replacement sentinel: %v", err)
+	}
+
+	// RetryPendingCleanups must refuse the different-inode replacement and evict the stale pending entry.
+	if got := svc.RetryPendingCleanups(); got != 0 {
+		t.Fatalf("expected 0 removed for replaced inode, got %d", got)
+	}
+	if _, err := os.Stat(replacementSentinel); err != nil {
+		t.Fatalf("expected same-owner replacement directory untouched, err=%v", err)
+	}
+	svc.mu.RLock()
+	pendingRemaining := len(svc.pendingCleanups)
+	svc.mu.RUnlock()
+	if pendingRemaining != 0 {
+		t.Fatalf("expected replaced entry evicted from pendingCleanups, got %d remaining", pendingRemaining)
+	}
+
+	// Also verify direct removeStagingDirOnce refuses a mismatched expectedID even for same owner.
+	var asideSt syscall.Stat_t
+	if err := syscall.Lstat(aside, &asideSt); err != nil {
+		t.Fatalf("lstat aside: %v", err)
+	}
+	asideID := stagingIdentity{dev: uint64(asideSt.Dev), ino: uint64(asideSt.Ino), valid: true}
+	err := removeStagingDirOnce(origDir, asideID)
+	if !errors.Is(err, errStagingIdentityMismatch) {
+		t.Fatalf("expected errStagingIdentityMismatch, got %v", err)
+	}
+	if _, err := os.Stat(replacementSentinel); err != nil {
+		t.Fatalf("expected replacement sentinel untouched after direct mismatch check, err=%v", err)
+	}
+}
+
+func TestRemoveStagingDirOnceRefusesFlockLockedDirWithoutDeletingChildren(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), ".disc-rip-63001")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	child := filepath.Join(dir, "active.mkv")
+	if err := os.WriteFile(child, []byte("in-progress"), 0o644); err != nil {
+		t.Fatalf("write child: %v", err)
+	}
+
+	unlock, id, busy, permErr := lockStagingDir(dir)
+	if busy || permErr != nil {
+		t.Fatalf("lockStagingDir failed: busy=%v err=%v", busy, permErr)
+	}
+	defer unlock()
+
+	err := removeStagingDirOnce(dir, id)
+	if !errors.Is(err, errStagingBusy) {
+		t.Fatalf("expected errStagingBusy on locked dir, got %v", err)
+	}
+	if _, err := os.Stat(child); err != nil {
+		t.Fatalf("expected child file untouched when dir is locked, err=%v", err)
+	}
+
+	// Once unlocked, removal succeeds cleanly.
+	unlock()
+	if err := removeStagingDirOnce(dir, id); err != nil {
+		t.Fatalf("expected removal to succeed after unlock, got %v", err)
+	}
+	if _, err := os.Lstat(dir); !os.IsNotExist(err) {
+		t.Fatalf("expected dir removed after unlock, err=%v", err)
 	}
 }

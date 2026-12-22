@@ -1792,16 +1792,11 @@ func (s *Service) Extract(ctx context.Context, req model.ExtractRequest) error {
 			)
 
 			outcome, jobErr := func() (jobOutcome, error) {
-				staging, err := os.MkdirTemp(s.cfg.StagingDir, stagingDirPrefix+"*")
+				staging, releaseLock, stagingID, err := s.createClaimedStagingDir()
 				if err != nil {
 					return outcomeFailed, err
 				}
-				stagingKey := s.markActiveStaging(staging)
-				releaseLock, stagingID, _, permErr := lockStagingDir(stagingKey)
-				defer s.cleanupStaging(stagingKey, releaseLock, stagingID)
-				if permErr != nil {
-					return outcomeFailed, fmt.Errorf("staging directory invalid: %w", permErr)
-				}
+				defer s.cleanupStaging(staging, releaseLock, stagingID)
 
 				s.addLog("Extracting MakeMKV title %d -> %s", mkvIndex, job.rel)
 				out, err := s.mkv.ExtractMKV(extCtx, scan.Device, mkvIndex, staging, func(_, totPct float64, phaseMsg string) {

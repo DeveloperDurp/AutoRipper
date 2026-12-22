@@ -2,25 +2,33 @@ package service
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
+	"strings"
 	"time"
 )
 
 const (
 	stagingDirPrefix   = ".disc-rip-"
+	stagingInitPrefix  = ".disc-rip-init-"
 	maxPendingCleanups = 64
 	maxPendingAttempts = 10
 	maxRetryCooldown   = 5 * time.Minute
 )
 
 var (
-	stagingDirNameRe     = regexp.MustCompile(`^\.disc-rip-[0-9]+$`)
-	errNonDirStagingPath = errors.New("refusing to remove non-directory or symlink staging path")
-	errInvalidStagingDir = errors.New("refusing to remove non-staging directory path")
-	stagingRetryBackoffs = []time.Duration{
+	stagingDirNameRe           = regexp.MustCompile(`^\.disc-rip-[0-9]+$`)
+	errNonDirStagingPath       = errors.New("refusing to remove non-directory or symlink staging path")
+	errInvalidStagingDir       = errors.New("refusing to remove non-staging directory path")
+	errStagingIdentityMismatch = errors.New("staging directory inode identity changed")
+	errStagingBusy             = errors.New("staging directory is locked by another process")
+	stagingRetryBackoffs       = []time.Duration{
 		0,
 		100 * time.Millisecond,
 		250 * time.Millisecond,
@@ -41,12 +49,68 @@ type pendingCleanup struct {
 	inFlight  bool
 }
 
+// createClaimedStagingDir creates a fresh staging directory that is invisible to
+// CleanupStaleStaging sweeps until exclusively flock-locked, then atomically renames
+// it to .disc-rip-<digits> while holding the lock.
+func (s *Service) createClaimedStagingDir() (string, func(), stagingIdentity, error) {
+	initDir, err := os.MkdirTemp(s.cfg.StagingDir, stagingInitPrefix+"*")
+	if err != nil {
+		return "", nil, stagingIdentity{}, err
+	}
+	releaseLock, id, busy, permErr := lockStagingDir(initDir)
+	if permErr != nil {
+		_ = os.Remove(initDir)
+		return "", nil, stagingIdentity{}, fmt.Errorf("staging directory invalid: %w", permErr)
+	}
+	if busy {
+		_ = os.Remove(initDir)
+		return "", nil, stagingIdentity{}, errStagingBusy
+	}
+
+	parentDir := filepath.Dir(initDir)
+	suffix := strings.TrimPrefix(filepath.Base(initDir), stagingInitPrefix)
+	var finalPath string
+	var renameErr error
+	for attempt := 0; attempt < 8; attempt++ {
+		if attempt > 0 || suffix == "" {
+			suffix = randomDigits()
+		}
+		candidate := filepath.Join(parentDir, stagingDirPrefix+suffix)
+		if err := renameDirNoReplace(initDir, candidate); err == nil {
+			finalPath = candidate
+			renameErr = nil
+			break
+		} else {
+			renameErr = err
+			if !os.IsExist(err) {
+				break
+			}
+		}
+	}
+	if renameErr != nil {
+		releaseLock()
+		_ = os.Remove(initDir)
+		return "", nil, stagingIdentity{}, renameErr
+	}
+
+	key := s.markActiveStaging(finalPath)
+	return key, releaseLock, id, nil
+}
+
+func randomDigits() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return strconv.FormatUint(binary.LittleEndian.Uint64(b[:]), 10)
+}
+
 // CleanupStaleStaging removes leftover .disc-rip-* staging directories left behind
 // by prior crashes, restarts, or transient filesystem removal failures.
-// Directories currently active in this service, owned by another user, held open by
-// a live makemkvcon/ffprobe process, or locked via flock by another instance are skipped.
+// Directories equal to or containing a configured root, currently active in this service,
+// owned by another user, held open by a live makemkvcon/ffprobe process, or locked via
+// flock by another instance are skipped.
 func (s *Service) CleanupStaleStaging() (int, []error) {
 	roots := s.stagingSearchRoots()
+	protected := s.protectedRootPaths()
 	removed := 0
 	var errs []error
 
@@ -76,6 +140,9 @@ func (s *Service) CleanupStaleStaging() (int, []error) {
 				continue
 			}
 			fullPath := filepath.Join(root, name)
+			if isProtectedRootOverlap(fullPath, protected) {
+				continue
+			}
 			info, err := os.Lstat(fullPath)
 			if err != nil {
 				if os.IsNotExist(err) {
@@ -96,18 +163,21 @@ func (s *Service) CleanupStaleStaging() (int, []error) {
 			if s.isStagingInUse(fullPath) {
 				continue
 			}
-			unlock, _, busy, _ := lockStagingDir(fullPath)
+			unlock, id, busy, _ := lockStagingDir(fullPath)
 			if busy {
 				continue
 			}
-			// Always release the directory FD before attempting removal (important on SMB/NFS).
+			// Release this probe FD; removeStagingOnce re-acquires flock on the dirFD while deleting children.
 			unlock()
 
 			// Single non-sleeping pass on startup so persistent/stuck entries cannot stall startup.
-			if err := s.removeStagingOnce(fullPath, stagingIdentity{}); err != nil {
+			if err := s.removeStagingOnce(fullPath, id); err != nil {
+				if errors.Is(err, errStagingBusy) {
+					continue
+				}
 				errs = append(errs, err)
 				if !isNonTransientCleanupErr(err) {
-					s.enqueuePendingCleanup(fullPath, stagingIdentity{})
+					s.enqueuePendingCleanup(fullPath, id)
 				}
 				continue
 			}
@@ -159,6 +229,51 @@ func canonicalStagingPath(path string) string {
 		return filepath.Join(filepath.Clean(resolvedDir), base)
 	}
 	return abs
+}
+
+func (s *Service) protectedRootPaths() []string {
+	var paths []string
+	add := func(dir string) {
+		if dir == "" {
+			return
+		}
+		if abs, err := filepath.Abs(dir); err == nil {
+			paths = append(paths, filepath.Clean(abs))
+		}
+		canon := canonicalRootDir(dir)
+		if canon != "" {
+			paths = append(paths, canon)
+		}
+	}
+	add(s.cfg.StagingDir)
+	add(s.cfg.OutputDir)
+	return paths
+}
+
+func isProtectedRootOverlap(candidate string, protectedRoots []string) bool {
+	canonCand := canonicalStagingPath(candidate)
+	absCand, err := filepath.Abs(candidate)
+	if err != nil {
+		absCand = filepath.Clean(candidate)
+	}
+	absCand = filepath.Clean(absCand)
+	for _, root := range protectedRoots {
+		if pathEqualsOrContains(canonCand, root) || pathEqualsOrContains(absCand, root) {
+			return true
+		}
+	}
+	return false
+}
+
+func pathEqualsOrContains(ancestor, target string) bool {
+	if ancestor == "" || target == "" {
+		return false
+	}
+	rel, err := filepath.Rel(ancestor, target)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }
 
 func (s *Service) stagingSearchRoots() []string {
@@ -224,11 +339,7 @@ func (s *Service) pendingBackoff(attempts int) time.Duration {
 	return d
 }
 
-func (s *Service) enqueuePendingCleanup(path string, id stagingIdentity) {
-	key := canonicalStagingPath(path)
-	now := time.Now()
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *Service) enqueuePendingCleanupLocked(key string, id stagingIdentity, now time.Time) {
 	if _, exists := s.pendingCleanups[key]; exists {
 		return
 	}
@@ -239,6 +350,13 @@ func (s *Service) enqueuePendingCleanup(path string, id stagingIdentity) {
 		identity:  id,
 		nextRetry: now.Add(s.initialPendingCooldown()),
 	}
+}
+
+func (s *Service) enqueuePendingCleanup(path string, id stagingIdentity) {
+	key := canonicalStagingPath(path)
+	s.mu.Lock()
+	s.enqueuePendingCleanupLocked(key, id, time.Now())
+	s.mu.Unlock()
 }
 
 func (s *Service) removePendingCleanup(path string) {
@@ -259,12 +377,7 @@ func (s *Service) cleanupStaging(path string, releaseLock func(), id stagingIden
 	delete(s.activeStaging, path)
 	delete(s.activeStaging, key)
 	if err != nil && !isNonTransientCleanupErr(err) {
-		if _, exists := s.pendingCleanups[key]; !exists && len(s.pendingCleanups) < maxPendingCleanups {
-			s.pendingCleanups[key] = &pendingCleanup{
-				identity:  id,
-				nextRetry: time.Now().Add(s.initialPendingCooldown()),
-			}
-		}
+		s.enqueuePendingCleanupLocked(key, id, time.Now())
 	} else {
 		delete(s.pendingCleanups, path)
 		delete(s.pendingCleanups, key)
@@ -331,6 +444,7 @@ func (s *Service) retryPendingCleanups(ctx context.Context, force bool) int {
 		s.mu.Unlock()
 	}
 
+	protected := s.protectedRootPaths()
 	removed := 0
 	for i, item := range items {
 		p := item.path
@@ -338,11 +452,15 @@ func (s *Service) retryPendingCleanups(ctx context.Context, force bool) int {
 			releaseRemaining(i)
 			return removed
 		}
+		if isProtectedRootOverlap(p, protected) {
+			s.removePendingCleanup(p)
+			continue
+		}
 		if s.isActiveStaging(p) || s.isStagingInUse(p) {
 			s.deferPendingEntry(p)
 			continue
 		}
-		unlock, _, busy, permErr := lockStagingDir(p)
+		unlock, lockID, busy, permErr := lockStagingDir(p)
 		if permErr != nil {
 			s.removePendingCleanup(p)
 			s.addLog("Warning: skipping leftover staging directory %s: %v", p, permErr)
@@ -354,11 +472,21 @@ func (s *Service) retryPendingCleanups(ctx context.Context, force bool) int {
 		}
 		unlock()
 
+		if item.id.valid && lockID.valid && (lockID.dev != item.id.dev || lockID.ino != item.id.ino) {
+			s.removePendingCleanup(p)
+			s.addLog("Warning: skipping replaced staging directory %s: %v", p, errStagingIdentityMismatch)
+			continue
+		}
+
 		err := s.removeStagingOnce(p, item.id)
 		if err == nil {
 			s.removePendingCleanup(p)
 			removed++
 			s.addLog("Removed leftover staging directory %s", p)
+			continue
+		}
+		if errors.Is(err, errStagingBusy) {
+			s.deferPendingEntry(p)
 			continue
 		}
 
@@ -435,7 +563,7 @@ func removeStagingDirWithID(path string, id stagingIdentity, sleep func(time.Dur
 			return nil
 		}
 		lastErr = err
-		if isNonTransientCleanupErr(err) {
+		if errors.Is(err, errStagingBusy) || isNonTransientCleanupErr(err) {
 			return err
 		}
 	}
@@ -449,5 +577,6 @@ func isNonTransientCleanupErr(err error) bool {
 	return errors.Is(err, os.ErrPermission) ||
 		errors.Is(err, errNonDirStagingPath) ||
 		errors.Is(err, errInvalidStagingDir) ||
+		errors.Is(err, errStagingIdentityMismatch) ||
 		isPlatformNonTransientCleanupErr(err)
 }

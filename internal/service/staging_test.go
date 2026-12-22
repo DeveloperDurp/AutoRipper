@@ -301,6 +301,147 @@ func TestActiveStagingCanonicalizesRelativeAndSymlinkAliases(t *testing.T) {
 	}
 }
 
+func TestCleanupStaleStagingSkipsConfiguredLibraryOverlap(t *testing.T) {
+	base := t.TempDir()
+	ripsDir := filepath.Join(base, "rips")
+	libDir := filepath.Join(ripsDir, ".disc-rip-123", "library")
+	if err := os.MkdirAll(libDir, 0o755); err != nil {
+		t.Fatalf("mkdir libDir: %v", err)
+	}
+	sentinel := filepath.Join(libDir, "Movie.mkv")
+	if err := os.WriteFile(sentinel, []byte("published"), 0o644); err != nil {
+		t.Fatalf("write sentinel: %v", err)
+	}
+	orphan := filepath.Join(ripsDir, ".disc-rip-999")
+	if err := os.MkdirAll(orphan, 0o700); err != nil {
+		t.Fatalf("mkdir orphan: %v", err)
+	}
+
+	svc := New(Config{StagingDir: ripsDir, OutputDir: libDir}, &fakeDriveManager{}, &fakeMKV{}, &fakeCatalog{}, fakeVerifier{})
+	defer svc.Shutdown()
+
+	removed, errs := svc.CleanupStaleStaging()
+	if len(errs) != 0 {
+		t.Fatalf("unexpected errors: %v", errs)
+	}
+	if removed != 1 {
+		t.Fatalf("expected only unrelated orphan removed (1), got %d", removed)
+	}
+	if _, err := os.Stat(sentinel); err != nil {
+		t.Fatalf("expected published library sentinel preserved, err=%v", err)
+	}
+	if _, err := os.Lstat(orphan); !os.IsNotExist(err) {
+		t.Fatalf("expected unrelated orphan removed, err=%v", err)
+	}
+
+	// Also protect when StagingDir itself is nested under OutputDir as .disc-rip-<digits>.
+	ripsDir2 := filepath.Join(t.TempDir(), "rips")
+	nestedStaging := filepath.Join(ripsDir2, ".disc-rip-456")
+	if err := os.MkdirAll(nestedStaging, 0o755); err != nil {
+		t.Fatalf("mkdir nestedStaging: %v", err)
+	}
+	svc2 := New(Config{StagingDir: nestedStaging, OutputDir: ripsDir2}, &fakeDriveManager{}, &fakeMKV{}, &fakeCatalog{}, fakeVerifier{})
+	defer svc2.Shutdown()
+	removed2, errs2 := svc2.CleanupStaleStaging()
+	if len(errs2) != 0 || removed2 != 0 {
+		t.Fatalf("expected nested StagingDir skipped (0 removed), got removed=%d errs=%v", removed2, errs2)
+	}
+	if _, err := os.Stat(nestedStaging); err != nil {
+		t.Fatalf("expected nested StagingDir preserved, err=%v", err)
+	}
+}
+
+func TestTwoServicesSharingRootDoNotDeleteActiveRip(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux flock coordination test")
+	}
+	sharedRoot := t.TempDir()
+	orphan := filepath.Join(sharedRoot, ".disc-rip-11111")
+	if err := os.MkdirAll(orphan, 0o700); err != nil {
+		t.Fatalf("mkdir orphan: %v", err)
+	}
+
+	dm := &fakeDriveManager{
+		props: model.DriveProps{Device: "/dev/sr0", DiskSeq: "1", FSUUID: "u-shared", FSLabel: "MOVIE", IsBluRay: true, HasMedia: true},
+	}
+	started := make(chan string, 1)
+	release := make(chan struct{})
+	mk := &pausedStagingMKV{started: started, release: release}
+
+	svcA := New(Config{OutputDir: sharedRoot, StagingDir: sharedRoot, AutoEject: false}, dm, mk, &fakeCatalog{}, fakeVerifier{})
+	defer svcA.Shutdown()
+	svcB := New(Config{OutputDir: sharedRoot, StagingDir: sharedRoot, AutoEject: false}, dm, &fakeMKV{}, &fakeCatalog{}, fakeVerifier{})
+	defer svcB.Shutdown()
+	// Disable /proc check on svcB so protection is exercised purely via createClaimedStagingDir + flock.
+	svcB.isStagingInUseFn = func(string) bool { return false }
+
+	if err := svcA.Scan(context.Background(), ""); err != nil {
+		t.Fatalf("svcA.Scan failed: %v", err)
+	}
+	if err := svcA.Extract(context.Background(), model.ExtractRequest{
+		ScanID: svcA.State().Scan.ScanID,
+		Items:  []model.ExtractItem{{TitleNumber: 0, Kind: "MainMovie", Media: "Shared Root Movie"}},
+	}); err != nil {
+		t.Fatalf("svcA.Extract failed: %v", err)
+	}
+
+	activeStaging := <-started
+
+	// svcB sweeps the shared root while svcA is actively ripping.
+	removed, errs := svcB.CleanupStaleStaging()
+	if len(errs) != 0 {
+		t.Fatalf("svcB.CleanupStaleStaging unexpected errors: %v", errs)
+	}
+	if removed != 1 {
+		t.Fatalf("expected svcB to remove only the 1 orphan, got %d", removed)
+	}
+	if _, err := os.Stat(filepath.Join(activeStaging, "title_t00.mkv")); err != nil {
+		t.Fatalf("expected svcA's active staging file preserved while ripping, err=%v", err)
+	}
+
+	// Allow svcA to finish; published movie must exist and staging must be cleaned up.
+	close(release)
+	if err := svcA.WaitWorkers(context.Background()); err != nil {
+		t.Fatalf("svcA.WaitWorkers: %v", err)
+	}
+	if st := svcA.State(); st.Phase != "done" {
+		t.Fatalf("expected svcA phase done, got %q (%s)", st.Phase, st.Message)
+	}
+	wantMovie := filepath.Join(sharedRoot, "Shared Root Movie", "Shared Root Movie.mkv")
+	if _, err := os.Stat(wantMovie); err != nil {
+		t.Fatalf("expected published movie at %s, err=%v", wantMovie, err)
+	}
+	if _, err := os.Lstat(activeStaging); !os.IsNotExist(err) {
+		t.Fatalf("expected svcA staging dir removed after completion, err=%v", err)
+	}
+}
+
+type pausedStagingMKV struct {
+	started chan string
+	release chan struct{}
+}
+
+func (m *pausedStagingMKV) Info(_ context.Context, _ string) (makemkv.InfoResult, error) {
+	return makemkv.InfoResult{
+		Label:  "MOVIE",
+		Medium: "Blu-ray disc",
+		Titles: []model.Title{{Number: 0, Seconds: 3600}},
+	}, nil
+}
+
+func (m *pausedStagingMKV) ExtractMKV(ctx context.Context, _ string, _ int, staging string, _ makemkv.ProgressFunc) (string, error) {
+	if err := os.WriteFile(filepath.Join(staging, "title_t00.mkv"), []byte("active-rip"), 0o644); err != nil {
+		return "", err
+	}
+	m.started <- staging
+	select {
+	case <-m.release:
+		return `MSG:5005,128,1,"1 titles saved","%1 titles saved","1"`, nil
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+}
+
 func TestExtractCleansUpStagingOnSuccessFailureCancelShutdownAndRetriesPending(t *testing.T) {
 	assertNoStagingDirs := func(t *testing.T, dir string) {
 		t.Helper()

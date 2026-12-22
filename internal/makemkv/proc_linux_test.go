@@ -59,14 +59,32 @@ func TestExtractMKVCancelKillsProcessGroup(t *testing.T) {
 		t.Fatal("timed out waiting for ExtractMKV to exit after cancel")
 	}
 
-	// Verify the grandchild sleep process in the same process group was also killed.
+	// Verify the grandchild sleep process in the same process group was also killed
+	// (treat both missing PID and zombie state 'Z' as terminated for container PID 1).
 	killDeadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(killDeadline) {
-		if err := syscall.Kill(childPID, 0); errors.Is(err, syscall.ESRCH) {
+		if isProcessTerminated(childPID) {
 			return
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
 	_ = syscall.Kill(childPID, syscall.SIGKILL)
 	t.Fatalf("expected child process %d in process group to be terminated on cancel", childPID)
+}
+
+func isProcessTerminated(pid int) bool {
+	if err := syscall.Kill(pid, 0); errors.Is(err, syscall.ESRCH) {
+		return true
+	}
+	statBytes, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "stat"))
+	if err != nil {
+		return os.IsNotExist(err)
+	}
+	raw := string(statBytes)
+	idx := strings.LastIndexByte(raw, ')')
+	if idx < 0 || idx+2 >= len(raw) {
+		return false
+	}
+	fields := strings.Fields(raw[idx+1:])
+	return len(fields) > 0 && fields[0] == "Z"
 }

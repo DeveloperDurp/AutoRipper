@@ -8,6 +8,13 @@ import (
 	"strings"
 )
 
+func renameDirNoReplace(oldPath, newPath string) error {
+	if _, err := os.Lstat(newPath); err == nil {
+		return os.ErrExist
+	}
+	return os.Rename(oldPath, newPath)
+}
+
 func lockStagingDir(_ string) (func(), stagingIdentity, bool, error) {
 	return func() {}, stagingIdentity{}, false, nil
 }
