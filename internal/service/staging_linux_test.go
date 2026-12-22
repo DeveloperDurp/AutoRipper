@@ -53,6 +53,16 @@ func TestLockStagingDirRefusesSymlinkAndFIFOWithoutBlocking(t *testing.T) {
 	if !fifoBusy || fifoErr == nil {
 		t.Fatalf("expected FIFO lockStagingDir to fail closed, got busy=%v permErr=%v", fifoBusy, fifoErr)
 	}
+
+	// Non-existent path must return os.ErrNotExist (not a silent valid=false success).
+	missing := filepath.Join(tmp, ".disc-rip-50003")
+	uMiss, idMiss, busyMiss, errMiss := lockStagingDir(missing)
+	if uMiss != nil {
+		uMiss()
+	}
+	if !errors.Is(errMiss, os.ErrNotExist) || idMiss.valid || busyMiss {
+		t.Fatalf("expected os.ErrNotExist on missing path, got id=%+v busy=%v err=%v", idMiss, busyMiss, errMiss)
+	}
 }
 
 func TestIsStagingDirInUseByProcRelativeAndAbsolutePaths(t *testing.T) {

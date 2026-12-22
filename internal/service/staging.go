@@ -37,9 +37,10 @@ var (
 )
 
 type stagingIdentity struct {
-	dev   uint64
-	ino   uint64
-	valid bool
+	dev              uint64
+	ino              uint64
+	valid            bool
+	createdByService bool
 }
 
 type pendingCleanup struct {
@@ -66,21 +67,24 @@ func (s *Service) createClaimedStagingDir() (string, func(), stagingIdentity, er
 		_ = os.Remove(initDir)
 		return "", nil, stagingIdentity{}, errStagingBusy
 	}
+	id.createdByService = true
 
 	parentDir := filepath.Dir(initDir)
 	suffix := strings.TrimPrefix(filepath.Base(initDir), stagingInitPrefix)
-	var finalPath string
+	var finalKey string
 	var renameErr error
 	for attempt := 0; attempt < 8; attempt++ {
 		if attempt > 0 || suffix == "" {
 			suffix = randomDigits()
 		}
 		candidate := filepath.Join(parentDir, stagingDirPrefix+suffix)
+		candKey := s.markActiveStaging(candidate)
 		if err := renameDirNoReplace(initDir, candidate); err == nil {
-			finalPath = candidate
+			finalKey = candKey
 			renameErr = nil
 			break
 		} else {
+			s.unmarkActiveStaging(candKey)
 			renameErr = err
 			if !os.IsExist(err) {
 				break
@@ -93,8 +97,7 @@ func (s *Service) createClaimedStagingDir() (string, func(), stagingIdentity, er
 		return "", nil, stagingIdentity{}, renameErr
 	}
 
-	key := s.markActiveStaging(finalPath)
-	return key, releaseLock, id, nil
+	return finalKey, releaseLock, id, nil
 }
 
 func randomDigits() string {
@@ -163,12 +166,15 @@ func (s *Service) CleanupStaleStaging() (int, []error) {
 			if s.isStagingInUse(fullPath) {
 				continue
 			}
-			unlock, id, busy, _ := lockStagingDir(fullPath)
-			if busy {
+			unlock, id, busy, lockErr := lockStagingDir(fullPath)
+			if lockErr != nil || busy {
 				continue
 			}
 			// Release this probe FD; removeStagingOnce re-acquires flock on the dirFD while deleting children.
 			unlock()
+			if !identityMatchesFileInfo(id, info) {
+				continue
+			}
 
 			// Single non-sleeping pass on startup so persistent/stuck entries cannot stall startup.
 			if err := s.removeStagingOnce(fullPath, id); err != nil {
@@ -196,7 +202,8 @@ func (s *Service) CleanupStaleStaging() (int, []error) {
 }
 
 // canonicalRootDir resolves a configured root directory (StagingDir or OutputDir),
-// including symlinks on the root itself, for root deduplication.
+// resolving symlinks on the longest existing ancestor prefix so non-existent leaves
+// under a symlinked parent still canonicalize consistently.
 func canonicalRootDir(dir string) string {
 	if dir == "" {
 		return ""
@@ -205,10 +212,24 @@ func canonicalRootDir(dir string) string {
 	if err != nil {
 		abs = filepath.Clean(dir)
 	}
+	abs = filepath.Clean(abs)
 	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
 		return filepath.Clean(resolved)
 	}
-	return filepath.Clean(abs)
+	cur := abs
+	var tail []string
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return abs
+		}
+		tail = append([]string{filepath.Base(cur)}, tail...)
+		cur = parent
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := append([]string{filepath.Clean(resolved)}, tail...)
+			return filepath.Join(parts...)
+		}
+	}
 }
 
 // canonicalStagingPath canonicalizes a staging directory path by resolving symlinks
@@ -319,6 +340,14 @@ func (s *Service) markActiveStaging(path string) string {
 	s.activeStaging[key] = struct{}{}
 	s.mu.Unlock()
 	return key
+}
+
+func (s *Service) unmarkActiveStaging(path string) {
+	key := canonicalStagingPath(path)
+	s.mu.Lock()
+	delete(s.activeStaging, path)
+	delete(s.activeStaging, key)
+	s.mu.Unlock()
 }
 
 func (s *Service) initialPendingCooldown() time.Duration {
@@ -463,7 +492,9 @@ func (s *Service) retryPendingCleanups(ctx context.Context, force bool) int {
 		unlock, lockID, busy, permErr := lockStagingDir(p)
 		if permErr != nil {
 			s.removePendingCleanup(p)
-			s.addLog("Warning: skipping leftover staging directory %s: %v", p, permErr)
+			if !errors.Is(permErr, os.ErrNotExist) {
+				s.addLog("Warning: skipping leftover staging directory %s: %v", p, permErr)
+			}
 			continue
 		}
 		if busy {

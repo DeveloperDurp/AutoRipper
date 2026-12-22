@@ -349,6 +349,26 @@ func TestCleanupStaleStagingSkipsConfiguredLibraryOverlap(t *testing.T) {
 	if _, err := os.Stat(nestedStaging); err != nil {
 		t.Fatalf("expected nested StagingDir preserved, err=%v", err)
 	}
+
+	// Also protect when OutputDir is a not-yet-created leaf under a symlinked StagingDir alias.
+	realRoot := filepath.Join(t.TempDir(), "real")
+	aliasRoot := filepath.Join(t.TempDir(), "alias")
+	if err := os.MkdirAll(filepath.Join(realRoot, ".disc-rip-789"), 0o755); err != nil {
+		t.Fatalf("mkdir realRoot/.disc-rip-789: %v", err)
+	}
+	if err := os.Symlink(realRoot, aliasRoot); err != nil {
+		t.Fatalf("symlink aliasRoot: %v", err)
+	}
+	nonExistentLib := filepath.Join(aliasRoot, ".disc-rip-789", "library")
+	svc3 := New(Config{StagingDir: realRoot, OutputDir: nonExistentLib}, &fakeDriveManager{}, &fakeMKV{}, &fakeCatalog{}, fakeVerifier{})
+	defer svc3.Shutdown()
+	removed3, errs3 := svc3.CleanupStaleStaging()
+	if len(errs3) != 0 || removed3 != 0 {
+		t.Fatalf("expected symlink-aliased non-existent OutputDir ancestor preserved (0 removed), got removed=%d errs=%v", removed3, errs3)
+	}
+	if _, err := os.Stat(filepath.Join(realRoot, ".disc-rip-789")); err != nil {
+		t.Fatalf("expected .disc-rip-789 preserved, err=%v", err)
+	}
 }
 
 func TestTwoServicesSharingRootDoNotDeleteActiveRip(t *testing.T) {

@@ -23,6 +23,10 @@ func isOwnedByService(_, _ os.FileInfo) bool {
 	return true
 }
 
+func identityMatchesFileInfo(_ stagingIdentity, _ os.FileInfo) bool {
+	return true
+}
+
 func isPlatformNonTransientCleanupErr(_ error) bool {
 	return false
 }

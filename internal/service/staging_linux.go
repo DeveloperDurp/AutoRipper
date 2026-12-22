@@ -127,7 +127,7 @@ func isFlockUnsupported(err error) bool {
 // lockStagingDir acquires a best-effort non-blocking exclusive flock on dirPath using
 // O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC so symlinks and FIFOs are never followed or blocked on.
 // Returns (unlock, identity, busy, permanentErr).
-//   - If dirPath does not exist: (noop, zero, false, nil)
+//   - If dirPath does not exist: (nil, zero, false, os.ErrNotExist)
 //   - If dirPath is locked by another process: (nil, zero, true, nil)
 //   - If dirPath is a symlink, non-directory, or unreadable (ELOOP/ENOTDIR/EACCES/EPERM):
 //     fails closed with (nil, zero, true, err)
@@ -137,7 +137,7 @@ func lockStagingDir(dirPath string) (func(), stagingIdentity, bool, error) {
 	fd, err := syscall.Open(dirPath, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		if errors.Is(err, syscall.ENOENT) {
-			return func() {}, stagingIdentity{}, false, nil
+			return nil, stagingIdentity{}, false, &os.PathError{Op: "open", Path: dirPath, Err: os.ErrNotExist}
 		}
 		if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) ||
 			errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM) {
@@ -184,6 +184,17 @@ func isOwnedByService(entryInfo, rootInfo os.FileInfo) bool {
 		}
 	}
 	return isOwnedUIDFor(est.Uid, uint32(os.Geteuid()), rst)
+}
+
+func identityMatchesFileInfo(id stagingIdentity, info os.FileInfo) bool {
+	if !id.valid || info == nil {
+		return true
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return true
+	}
+	return uint64(st.Dev) == id.dev && uint64(st.Ino) == id.ino
 }
 
 func isOwnedUIDFor(entryUID, euid uint32, parentSt *syscall.Stat_t) bool {
@@ -264,7 +275,8 @@ func removeDirAt(parentFD int, parentSt *syscall.Stat_t, name, displayPath strin
 				_ = syscall.Close(dirFD)
 				return &os.PathError{Op: "fstat", Path: displayPath, Err: errStagingIdentityMismatch}
 			}
-		} else if !isOwnedUIDFor(st.Uid, uint32(os.Geteuid()), parentSt) {
+		}
+		if !expectedID.createdByService && !isOwnedUIDFor(st.Uid, uint32(os.Geteuid()), parentSt) {
 			_ = syscall.Close(dirFD)
 			return &os.PathError{Op: "fstat", Path: displayPath, Err: syscall.EPERM}
 		}
