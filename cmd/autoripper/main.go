@@ -217,20 +217,15 @@ func main() {
 		Notifier:     notifier,
 	}, dm, mk, cat, ver)
 
-	if removed, errs := svc.CleanupStaleStaging(); removed > 0 || len(errs) > 0 {
-		if removed > 0 {
-			log.Printf("Cleaned up %d leftover staging director(y/ies)", removed)
-		}
-		for _, cleanErr := range errs {
-			log.Printf("Warning: leftover staging cleanup failed: %v", cleanErr)
-		}
+	removed, errs := svc.CleanupStaleStaging()
+	if removed > 0 {
+		log.Printf("Cleaned up %d leftover staging director(y/ies)", removed)
+	}
+	for _, cleanErr := range errs {
+		log.Printf("Warning: leftover staging cleanup failed: %v", cleanErr)
 	}
 
-	watcherDone := make(chan struct{})
-	go func() {
-		defer close(watcherDone)
-		svc.StartWatcher(ctx)
-	}()
+	go svc.StartWatcher(ctx)
 
 	srv := &http.Server{
 		Addr:              cfg.addr,
@@ -256,15 +251,6 @@ func main() {
 			if err := svc.WaitWorkers(shutCtx); err != nil {
 				log.Printf("Warning: timed out waiting for background workers during shutdown: %v", err)
 			}
-			select {
-			case <-watcherDone:
-			case <-shutCtx.Done():
-			}
-			if !runBoundedCleanup(shutCtx, func(ctx context.Context) {
-				svc.RetryPendingCleanupsContext(ctx)
-			}) {
-				log.Printf("Warning: timed out waiting for final staging cleanup during shutdown")
-			}
 		}()
 		wg.Wait()
 	}()
@@ -277,21 +263,4 @@ func main() {
 		log.Fatalf("server error: %v", err)
 	}
 	<-shutdownDone
-}
-
-func runBoundedCleanup(ctx context.Context, fn func(context.Context)) bool {
-	if ctx.Err() != nil {
-		return false
-	}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		fn(ctx)
-	}()
-	select {
-	case <-done:
-		return true
-	case <-ctx.Done():
-		return false
-	}
 }

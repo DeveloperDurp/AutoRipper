@@ -8,33 +8,18 @@ import (
 	"strings"
 )
 
-func renameDirNoReplace(oldPath, newPath string) error {
-	if _, err := os.Lstat(newPath); err == nil {
-		return os.ErrExist
-	}
-	return os.Rename(oldPath, newPath)
-}
-
 func lockStagingDir(_ string) (func(), stagingIdentity, bool, error) {
 	return func() {}, stagingIdentity{}, false, nil
 }
 
-func isOwnedByService(_, _ os.FileInfo) bool {
-	return true
-}
-
-func identityMatchesFileInfo(_ stagingIdentity, _ os.FileInfo) bool {
-	return true
-}
-
-func isPlatformNonTransientCleanupErr(_ error) bool {
-	return false
-}
+func isOwnedByService(_, _ os.FileInfo) bool                        { return true }
+func identityMatchesFileInfo(_ stagingIdentity, _ os.FileInfo) bool { return true }
+func isPlatformNonTransientCleanupErr(_ error) bool                 { return false }
+func isStagingDirInUseByProc(_ string) bool                         { return false }
 
 func removeStagingDirOnce(path string, _ stagingIdentity) error {
 	clean := filepath.Clean(path)
-	base := filepath.Base(clean)
-	if !stagingDirNameRe.MatchString(base) || strings.ContainsRune(base, filepath.Separator) {
+	if !stagingDirNameRe.MatchString(filepath.Base(clean)) || strings.ContainsRune(filepath.Base(clean), filepath.Separator) {
 		return &os.PathError{Op: "remove", Path: path, Err: errInvalidStagingDir}
 	}
 	info, err := os.Lstat(clean)
@@ -51,8 +36,4 @@ func removeStagingDirOnce(path string, _ stagingIdentity) error {
 		return err
 	}
 	return nil
-}
-
-func isStagingDirInUseByProc(_ string) bool {
-	return false
 }

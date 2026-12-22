@@ -2,13 +2,11 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"strings"
 	"testing"
-	"time"
 
 	"gitlab.durp.info/durfy/apps/autoripper/internal/notify"
 )
@@ -213,30 +211,5 @@ func TestParseFlagsVersionFlag(t *testing.T) {
 	}
 	if !cfg.showVersion {
 		t.Fatalf("expected showVersion=true, got false")
-	}
-}
-
-func TestRunBoundedCleanupHonorsContextDeadline(t *testing.T) {
-	release := make(chan struct{})
-	defer close(release)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
-	defer cancel()
-
-	start := time.Now()
-	completed := runBoundedCleanup(ctx, func(_ context.Context) {
-		// Simulate a blocked network filesystem syscall ignoring context.
-		<-release
-	})
-	elapsed := time.Since(start)
-	if completed {
-		t.Fatal("expected runBoundedCleanup to return false on deadline expiry")
-	}
-	if elapsed > 500*time.Millisecond {
-		t.Fatalf("runBoundedCleanup blocked past deadline: elapsed=%v", elapsed)
-	}
-
-	if !runBoundedCleanup(context.Background(), func(_ context.Context) {}) {
-		t.Fatal("expected runBoundedCleanup to return true when cleanup completes")
 	}
 }
