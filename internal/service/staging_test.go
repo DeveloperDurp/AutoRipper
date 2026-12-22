@@ -25,7 +25,7 @@ func TestCleanupStaleStagingRemovesOrphansAndPreservesSafety(t *testing.T) {
 		t.Fatalf("write outside sentinel: %v", err)
 	}
 
-	// Leftover orphan dirs in stagingDir and outDir (including empty, non-empty, and read-only).
+	// Leftover orphan dirs in stagingDir and outDir (including empty, non-empty, and read-only 0500).
 	orphanEmpty := filepath.Join(stagingDir, ".disc-rip-10001")
 	orphanWithMKV := filepath.Join(stagingDir, ".disc-rip-10002")
 	orphanInOut := filepath.Join(outDir, ".disc-rip-10003")
@@ -78,9 +78,9 @@ func TestCleanupStaleStagingRemovesOrphansAndPreservesSafety(t *testing.T) {
 		t.Fatalf("symlink: %v", err)
 	}
 
-	unlockLocked, busy := lockStagingDir(lockedDir)
-	if busy {
-		t.Fatal("expected initial flock on lockedDir to succeed")
+	unlockLocked, busy, permErr := lockStagingDir(lockedDir)
+	if busy || permErr != nil {
+		t.Fatalf("expected initial flock on lockedDir to succeed, busy=%v err=%v", busy, permErr)
 	}
 	defer unlockLocked()
 
@@ -89,7 +89,7 @@ func TestCleanupStaleStagingRemovesOrphansAndPreservesSafety(t *testing.T) {
 	svc.cleanupSleep = func(time.Duration) {}
 	svc.markActiveStaging(activeDir)
 	svc.isStagingInUseFn = func(p string) bool {
-		return filepath.Clean(p) == filepath.Clean(procBusyDir)
+		return canonicalStagingPath(p) == canonicalStagingPath(procBusyDir)
 	}
 
 	removed, errs := svc.CleanupStaleStaging()
@@ -131,13 +131,14 @@ func TestCleanupStaleStagingRemovesOrphansAndPreservesSafety(t *testing.T) {
 	}
 }
 
-func TestRemoveStagingDirDoesNotFollowSymlinkChildren(t *testing.T) {
+func TestRemoveStagingDirRefusesTopLevelSymlinkAndDoesNotFollowChildSymlinks(t *testing.T) {
 	outside := t.TempDir()
 	sentinel := filepath.Join(outside, "do-not-delete.txt")
 	if err := os.WriteFile(sentinel, []byte("safe"), 0o644); err != nil {
 		t.Fatalf("write sentinel: %v", err)
 	}
 
+	// Child symlink inside a real staging dir: symlink is unlinked, target untouched.
 	staging := filepath.Join(t.TempDir(), ".disc-rip-99999")
 	if err := os.MkdirAll(staging, 0o700); err != nil {
 		t.Fatalf("mkdir staging: %v", err)
@@ -145,19 +146,74 @@ func TestRemoveStagingDirDoesNotFollowSymlinkChildren(t *testing.T) {
 	if err := os.Symlink(outside, filepath.Join(staging, "link")); err != nil {
 		t.Fatalf("symlink: %v", err)
 	}
-
-	if err := removeTreeWithoutOpenDirFD(staging); err != nil {
-		t.Fatalf("removeTreeWithoutOpenDirFD failed: %v", err)
+	if err := removeStagingDir(staging, func(time.Duration) {}); err != nil {
+		t.Fatalf("removeStagingDir failed: %v", err)
 	}
 	if _, err := os.Lstat(staging); !os.IsNotExist(err) {
 		t.Fatalf("expected staging dir removed, err=%v", err)
 	}
 	if _, err := os.Stat(sentinel); err != nil {
-		t.Fatalf("expected symlink target sentinel untouched, err=%v", err)
+		t.Fatalf("expected child symlink target sentinel untouched, err=%v", err)
+	}
+
+	// Top-level symlink swapped in place of staging dir: MUST be refused without unlinking.
+	topLink := filepath.Join(t.TempDir(), ".disc-rip-88888")
+	if err := os.Symlink(outside, topLink); err != nil {
+		t.Fatalf("top symlink: %v", err)
+	}
+	if err := removeStagingDir(topLink, func(time.Duration) {}); err == nil {
+		t.Fatal("expected removeStagingDir to refuse top-level symlink")
+	}
+	if _, err := os.Lstat(topLink); err != nil {
+		t.Fatalf("expected top-level symlink not to be unlinked, err=%v", err)
+	}
+	if _, err := os.Stat(sentinel); err != nil {
+		t.Fatalf("expected top-level symlink target sentinel untouched, err=%v", err)
 	}
 }
 
-func TestExtractCleansUpStagingOnSuccessFailureCancelAndRetriesPending(t *testing.T) {
+func TestActiveStagingCanonicalizesRelativeAndSymlinkAliases(t *testing.T) {
+	base := t.TempDir()
+	realDir := filepath.Join(base, "real")
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatalf("mkdir real: %v", err)
+	}
+	aliasDir := filepath.Join(base, "alias")
+	if err := os.Symlink(realDir, aliasDir); err != nil {
+		t.Fatalf("symlink alias: %v", err)
+	}
+
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("getwd: %v", err)
+	}
+	if err := os.Chdir(realDir); err != nil {
+		t.Fatalf("chdir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	svc := New(Config{OutputDir: aliasDir, StagingDir: "."}, &fakeDriveManager{}, &fakeMKV{}, &fakeCatalog{}, fakeVerifier{})
+	defer svc.Shutdown()
+
+	if roots := svc.stagingSearchRoots(); len(roots) != 1 {
+		t.Fatalf("expected symlinked/relative StagingDir and OutputDir to deduplicate to 1 root, got %v", roots)
+	}
+
+	relStaging := ".disc-rip-90001"
+	if err := os.MkdirAll(relStaging, 0o700); err != nil {
+		t.Fatalf("mkdir relStaging: %v", err)
+	}
+	svc.markActiveStaging(relStaging)
+
+	if !svc.isActiveStaging(filepath.Join(realDir, relStaging)) {
+		t.Fatal("expected absolute path to match active staging marked via relative path")
+	}
+	if !svc.isActiveStaging(filepath.Join(aliasDir, relStaging)) {
+		t.Fatal("expected symlinked alias path to match active staging marked via relative path")
+	}
+}
+
+func TestExtractCleansUpStagingOnSuccessFailureCancelShutdownAndRetriesPending(t *testing.T) {
 	assertNoStagingDirs := func(t *testing.T, dir string) {
 		t.Helper()
 		entries, err := os.ReadDir(dir)
@@ -203,6 +259,32 @@ func TestExtractCleansUpStagingOnSuccessFailureCancelAndRetriesPending(t *testin
 		assertNoStagingDirs(t, outDir)
 	})
 
+	t.Run("extraction failure removes staging dir with partial file", func(t *testing.T) {
+		outDir := t.TempDir()
+		dm := &fakeDriveManager{
+			props: model.DriveProps{Device: "/dev/sr0", DiskSeq: "1", FSUUID: "u-s-fail", FSLabel: "MOVIE", IsBluRay: true, HasMedia: true},
+		}
+		mk := &stagingWritingFailMKV{}
+		svc := New(Config{OutputDir: outDir, AutoEject: false}, dm, mk, &fakeCatalog{}, fakeVerifier{})
+		defer svc.Shutdown()
+		if err := svc.Scan(context.Background(), ""); err != nil {
+			t.Fatalf("Scan failed: %v", err)
+		}
+		if err := svc.Extract(context.Background(), model.ExtractRequest{
+			ScanID: svc.State().Scan.ScanID,
+			Items:  []model.ExtractItem{{TitleNumber: 0, Kind: "MainMovie", Media: "Failed Movie"}},
+		}); err != nil {
+			t.Fatalf("Extract failed: %v", err)
+		}
+		if err := svc.WaitWorkers(context.Background()); err != nil {
+			t.Fatalf("WaitWorkers: %v", err)
+		}
+		if st := svc.State(); st.Phase != "error" || len(st.Progress.Failed) != 1 {
+			t.Fatalf("expected error phase with 1 failed job, got phase=%q failed=%v", st.Phase, st.Progress.Failed)
+		}
+		assertNoStagingDirs(t, outDir)
+	})
+
 	t.Run("cancelled extraction removes staging dir created during rip", func(t *testing.T) {
 		outDir := t.TempDir()
 		dm := &fakeDriveManager{
@@ -229,6 +311,28 @@ func TestExtractCleansUpStagingOnSuccessFailureCancelAndRetriesPending(t *testin
 		assertNoStagingDirs(t, outDir)
 	})
 
+	t.Run("shutdown mid-extraction cleans up staging dir", func(t *testing.T) {
+		outDir := t.TempDir()
+		dm := &fakeDriveManager{
+			props: model.DriveProps{Device: "/dev/sr0", DiskSeq: "1", FSUUID: "u-s-shut", FSLabel: "MOVIE", IsBluRay: true, HasMedia: true},
+		}
+		started := make(chan struct{})
+		mk := &stagingWritingCancelMKV{started: started}
+		svc := New(Config{OutputDir: outDir, AutoEject: false}, dm, mk, &fakeCatalog{}, fakeVerifier{})
+		if err := svc.Scan(context.Background(), ""); err != nil {
+			t.Fatalf("Scan failed: %v", err)
+		}
+		if err := svc.Extract(context.Background(), model.ExtractRequest{
+			ScanID: svc.State().Scan.ScanID,
+			Items:  []model.ExtractItem{{TitleNumber: 0, Kind: "MainMovie", Media: "Shutdown Movie"}},
+		}); err != nil {
+			t.Fatalf("Extract failed: %v", err)
+		}
+		<-started
+		svc.Shutdown()
+		assertNoStagingDirs(t, outDir)
+	})
+
 	t.Run("transient removal failure is logged and retried by watcher", func(t *testing.T) {
 		outDir := t.TempDir()
 		dm := &fakeDriveManager{
@@ -244,8 +348,7 @@ func TestExtractCleansUpStagingOnSuccessFailureCancelAndRetriesPending(t *testin
 		svc := New(Config{OutputDir: outDir, AutoEject: false, AutoScan: false, PollInterval: 15 * time.Millisecond}, dm, mk, &fakeCatalog{}, fakeVerifier{})
 		defer svc.Shutdown()
 
-		// Fail the first two removal attempts (per-job cleanup + end-of-extract retry),
-		// then allow removal on the watcher's background retry.
+		// Fail the initial per-job cleanup attempt, then allow removal on the watcher's retry.
 		var attempts atomic.Int32
 		var mu sync.Mutex
 		var seenPath string
@@ -253,10 +356,10 @@ func TestExtractCleansUpStagingOnSuccessFailureCancelAndRetriesPending(t *testin
 			mu.Lock()
 			seenPath = p
 			mu.Unlock()
-			if attempts.Add(1) <= 2 {
+			if attempts.Add(1) == 1 {
 				return errors.New("simulated EBUSY")
 			}
-			return removeStagingDir(p, func(time.Duration) {})
+			return removeStagingDirOnce(p)
 		}
 
 		if err := svc.Scan(context.Background(), ""); err != nil {
@@ -272,7 +375,6 @@ func TestExtractCleansUpStagingOnSuccessFailureCancelAndRetriesPending(t *testin
 			t.Fatalf("WaitWorkers: %v", err)
 		}
 
-		// Warning must be surfaced in logs rather than silently ignored.
 		foundWarn := false
 		for _, line := range svc.State().Logs {
 			if strings.Contains(line, "failed to remove staging directory") {
@@ -309,6 +411,31 @@ func TestExtractCleansUpStagingOnSuccessFailureCancelAndRetriesPending(t *testin
 
 		assertNoStagingDirs(t, outDir)
 	})
+
+	t.Run("non-transient permission error is evicted from pending cleanups", func(t *testing.T) {
+		outDir := t.TempDir()
+		svc := New(Config{OutputDir: outDir}, &fakeDriveManager{}, &fakeMKV{}, &fakeCatalog{}, fakeVerifier{})
+		defer svc.Shutdown()
+
+		stuckDir := filepath.Join(outDir, ".disc-rip-70001")
+		if err := os.MkdirAll(stuckDir, 0o700); err != nil {
+			t.Fatalf("mkdir stuckDir: %v", err)
+		}
+		svc.removeStagingFn = func(string) error {
+			return os.ErrPermission
+		}
+		svc.enqueuePendingCleanup(stuckDir)
+
+		if got := svc.RetryPendingCleanups(); got != 0 {
+			t.Fatalf("expected 0 removed on permission error, got %d", got)
+		}
+		svc.mu.RLock()
+		remaining := len(svc.pendingCleanups)
+		svc.mu.RUnlock()
+		if remaining != 0 {
+			t.Fatalf("expected permission-denied path evicted from pendingCleanups, %d remaining", remaining)
+		}
+	})
 }
 
 type stagingWritingCancelMKV struct {
@@ -328,4 +455,19 @@ func (m *stagingWritingCancelMKV) ExtractMKV(ctx context.Context, _ string, _ in
 	close(m.started)
 	<-ctx.Done()
 	return "", ctx.Err()
+}
+
+type stagingWritingFailMKV struct{}
+
+func (m *stagingWritingFailMKV) Info(_ context.Context, _ string) (makemkv.InfoResult, error) {
+	return makemkv.InfoResult{
+		Label:  "MOVIE",
+		Medium: "Blu-ray disc",
+		Titles: []model.Title{{Number: 0, Seconds: 3600}},
+	}, nil
+}
+
+func (m *stagingWritingFailMKV) ExtractMKV(_ context.Context, _ string, _ int, staging string, _ makemkv.ProgressFunc) (string, error) {
+	_ = os.WriteFile(filepath.Join(staging, "partial.mkv"), []byte("partial-data"), 0o644)
+	return "", errors.New("simulated MakeMKV read error")
 }

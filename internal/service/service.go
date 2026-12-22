@@ -84,7 +84,7 @@ type Service struct {
 	dvdAliases       map[string][]int
 	discHistory      map[string]*discRipHistory
 	activeStaging    map[string]struct{}
-	pendingCleanups  map[string]struct{}
+	pendingCleanups  map[string]*pendingCleanup
 	cleanupSleep     func(time.Duration)
 	removeStagingFn  func(string) error
 	isStagingInUseFn func(string) bool
@@ -126,7 +126,7 @@ func New(cfg Config, dm drive.Manager, mk makemkv.Runner, cat catalog.Client, ve
 		subscribers:     make(map[chan model.AppState]struct{}),
 		discHistory:     make(map[string]*discRipHistory),
 		activeStaging:   make(map[string]struct{}),
-		pendingCleanups: make(map[string]struct{}),
+		pendingCleanups: make(map[string]*pendingCleanup),
 		state: model.AppState{
 			Version:    cfg.Version,
 			InstanceID: instID,
@@ -322,7 +322,7 @@ func (s *Service) StartWatcher(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		s.RetryPendingCleanups()
+		s.retryPendingCleanups(ctx, false)
 		s.mu.RLock()
 		phase := s.state.Phase
 		autoScan := s.state.AutoScan
@@ -1683,7 +1683,7 @@ func (s *Service) Extract(ctx context.Context, req model.ExtractRequest) error {
 	go func() {
 		defer s.workers.Done()
 		defer func() {
-			s.RetryPendingCleanups()
+			s.retryPendingCleanups(s.baseCtx, false)
 			s.mu.Lock()
 			if s.activeOpID == opID {
 				s.activeCancel = nil
@@ -1797,7 +1797,7 @@ func (s *Service) Extract(ctx context.Context, req model.ExtractRequest) error {
 					return outcomeFailed, err
 				}
 				s.markActiveStaging(staging)
-				releaseLock, _ := lockStagingDir(staging)
+				releaseLock, _, _ := lockStagingDir(staging)
 				defer s.cleanupStaging(staging, releaseLock)
 
 				s.addLog("Extracting MakeMKV title %d -> %s", mkvIndex, job.rel)

@@ -252,9 +252,9 @@ func main() {
 			if err := svc.WaitWorkers(shutCtx); err != nil {
 				log.Printf("Warning: timed out waiting for background workers during shutdown: %v", err)
 			}
+			svc.RetryPendingCleanupsContext(shutCtx)
 		}()
 		wg.Wait()
-		svc.RetryPendingCleanups()
 	}()
 
 	log.Printf("AutoRipper %s listening on http://%s (output=%s, auto-scan=%v, auto-eject=%v)",
