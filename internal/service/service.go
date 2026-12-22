@@ -1797,8 +1797,8 @@ func (s *Service) Extract(ctx context.Context, req model.ExtractRequest) error {
 					return outcomeFailed, err
 				}
 				stagingKey := s.markActiveStaging(staging)
-				releaseLock, _, permErr := lockStagingDir(stagingKey)
-				defer s.cleanupStaging(stagingKey, releaseLock)
+				releaseLock, stagingID, _, permErr := lockStagingDir(stagingKey)
+				defer s.cleanupStaging(stagingKey, releaseLock, stagingID)
 				if permErr != nil {
 					return outcomeFailed, fmt.Errorf("staging directory invalid: %w", permErr)
 				}

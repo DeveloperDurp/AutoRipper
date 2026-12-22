@@ -18,32 +18,37 @@ const atRemoveDir = 0x200 // Linux AT_REMOVEDIR
 
 // lockStagingDir acquires a best-effort non-blocking exclusive flock on dirPath using
 // O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC so symlinks and FIFOs are never followed or blocked on.
-// Returns (unlock, busy, permanentErr).
-//   - If dirPath does not exist: (noop, false, nil)
-//   - If dirPath is locked by another process: (nil, true, nil)
+// Returns (unlock, identity, busy, permanentErr).
+//   - If dirPath does not exist: (noop, zero, false, nil)
+//   - If dirPath is locked by another process: (nil, zero, true, nil)
 //   - If dirPath is a symlink, non-directory, or unreadable (ELOOP/ENOTDIR/EACCES/EPERM):
-//     fails closed with (nil, true, err)
+//     fails closed with (nil, zero, true, err)
 //   - If the filesystem does not support flock on directories (EOPNOTSUPP/ENOLCK/ENOSYS/EINVAL):
-//     degrades gracefully with (noop, false, nil)
-func lockStagingDir(dirPath string) (func(), bool, error) {
+//     degrades gracefully with (noop, identity, false, nil)
+func lockStagingDir(dirPath string) (func(), stagingIdentity, bool, error) {
 	fd, err := syscall.Open(dirPath, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		if errors.Is(err, syscall.ENOENT) {
-			return func() {}, false, nil
+			return func() {}, stagingIdentity{}, false, nil
 		}
 		if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) ||
 			errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM) {
-			return nil, true, &os.PathError{Op: "open", Path: dirPath, Err: err}
+			return nil, stagingIdentity{}, true, &os.PathError{Op: "open", Path: dirPath, Err: err}
 		}
-		return nil, true, nil
+		return nil, stagingIdentity{}, true, nil
+	}
+	var id stagingIdentity
+	var st syscall.Stat_t
+	if err := syscall.Fstat(fd, &st); err == nil {
+		id = stagingIdentity{dev: uint64(st.Dev), ino: uint64(st.Ino), valid: true}
 	}
 	if err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		_ = syscall.Close(fd)
 		if errors.Is(err, syscall.EOPNOTSUPP) || errors.Is(err, syscall.ENOLCK) ||
 			errors.Is(err, syscall.ENOSYS) || errors.Is(err, syscall.EINVAL) {
-			return func() {}, false, nil
+			return func() {}, id, false, nil
 		}
-		return nil, true, nil
+		return nil, stagingIdentity{}, true, nil
 	}
 	var once sync.Once
 	unlock := func() {
@@ -52,35 +57,33 @@ func lockStagingDir(dirPath string) (func(), bool, error) {
 			_ = syscall.Close(fd)
 		})
 	}
-	return unlock, false, nil
+	return unlock, id, false, nil
 }
 
-// isOwnedByService reports whether entryInfo is owned by the current effective UID.
-// When running as root (e.g. inside a container) against a UID-mapped mount such as
-// NFS root_squash/all_squash or SMB uid=N, entries matching the staging root's own
-// UID are also permitted so container-created directories remain cleanable, while
-// third-party user directories in root-owned shared roots (such as /tmp) are skipped.
+// isOwnedByService reports whether entryInfo is permitted to be cleaned up by this service.
+// It allows entries owned by the current effective UID, and on non-sticky parent directories
+// (such as NFS all_squash, SMB uid=N, exFAT/NTFS, or container bind mounts) also allows entries
+// matching the parent directory's UID, while protecting sticky shared roots (e.g. /tmp) and
+// third-party user directories.
 func isOwnedByService(entryInfo, rootInfo os.FileInfo) bool {
 	est, ok := entryInfo.Sys().(*syscall.Stat_t)
 	if !ok {
 		return true
 	}
-	var rootUID *uint32
+	var rst *syscall.Stat_t
 	if rootInfo != nil {
-		if rst, ok := rootInfo.Sys().(*syscall.Stat_t); ok {
-			uid := rst.Uid
-			rootUID = &uid
+		if st, ok := rootInfo.Sys().(*syscall.Stat_t); ok {
+			rst = st
 		}
 	}
-	return isOwnedUID(est.Uid, rootUID)
+	return isOwnedUIDFor(est.Uid, uint32(os.Geteuid()), rst)
 }
 
-func isOwnedUID(entryUID uint32, parentUID *uint32) bool {
-	euid := uint32(os.Geteuid())
+func isOwnedUIDFor(entryUID, euid uint32, parentSt *syscall.Stat_t) bool {
 	if entryUID == euid {
 		return true
 	}
-	if euid == 0 && parentUID != nil && entryUID == *parentUID {
+	if parentSt != nil && parentSt.Mode&syscall.S_ISVTX == 0 && entryUID == parentSt.Uid {
 		return true
 	}
 	return false
@@ -97,9 +100,9 @@ func isPlatformNonTransientCleanupErr(err error) bool {
 
 // removeStagingDirOnce removes a staging directory using FD-anchored openat/fstat/fchmod/unlinkat
 // syscalls. Top-level non-staging names, symlinks, non-directories, cross-mount entries, and
-// directories owned by another user are refused rather than followed or deleted; child symlinks
-// are unlinked without following; directory FDs are always closed before AT_REMOVEDIR.
-func removeStagingDirOnce(path string) error {
+// foreign-owned directories (unless matching expectedID created by this service) are refused;
+// child symlinks are unlinked without following; directory FDs are closed before AT_REMOVEDIR.
+func removeStagingDirOnce(path string, expectedID stagingIdentity) error {
 	clean := filepath.Clean(path)
 	parentDir := filepath.Dir(clean)
 	base := filepath.Base(clean)
@@ -121,10 +124,10 @@ func removeStagingDirOnce(path string) error {
 		return &os.PathError{Op: "fstat", Path: parentDir, Err: err}
 	}
 
-	return removeDirAt(parentFD, &parentSt, base, clean, true)
+	return removeDirAt(parentFD, &parentSt, base, clean, true, expectedID)
 }
 
-func removeDirAt(parentFD int, parentSt *syscall.Stat_t, name, displayPath string, checkOwner bool) error {
+func removeDirAt(parentFD int, parentSt *syscall.Stat_t, name, displayPath string, checkOwner bool, expectedID stagingIdentity) error {
 	dirFD, err := syscall.Openat(parentFD, name, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		if errors.Is(err, syscall.ENOENT) {
@@ -147,12 +150,8 @@ func removeDirAt(parentFD int, parentSt *syscall.Stat_t, name, displayPath strin
 		return &os.PathError{Op: "fstat", Path: displayPath, Err: syscall.EXDEV}
 	}
 	if checkOwner {
-		var pUID *uint32
-		if parentSt != nil {
-			uid := parentSt.Uid
-			pUID = &uid
-		}
-		if !isOwnedUID(st.Uid, pUID) {
+		matchesCreated := expectedID.valid && uint64(st.Dev) == expectedID.dev && uint64(st.Ino) == expectedID.ino
+		if !matchesCreated && !isOwnedUIDFor(st.Uid, uint32(os.Geteuid()), parentSt) {
 			_ = syscall.Close(dirFD)
 			return &os.PathError{Op: "fstat", Path: displayPath, Err: syscall.EPERM}
 		}
@@ -201,7 +200,7 @@ func removeChildAt(dirFD int, dirSt *syscall.Stat_t, name, displayPath string) e
 	if !errors.Is(err, syscall.EISDIR) && !errors.Is(err, syscall.EPERM) && !errors.Is(err, syscall.EACCES) {
 		return &os.PathError{Op: "unlinkat", Path: displayPath, Err: err}
 	}
-	subErr := removeDirAt(dirFD, dirSt, name, displayPath, false)
+	subErr := removeDirAt(dirFD, dirSt, name, displayPath, false, stagingIdentity{})
 	if subErr == nil {
 		return nil
 	}

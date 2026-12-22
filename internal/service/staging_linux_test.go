@@ -20,7 +20,7 @@ func TestLockStagingDirRefusesSymlinkAndFIFOWithoutBlocking(t *testing.T) {
 	if err := os.Symlink(target, sym); err != nil {
 		t.Fatalf("symlink: %v", err)
 	}
-	unlock, busy, permErr := lockStagingDir(sym)
+	unlock, _, busy, permErr := lockStagingDir(sym)
 	if unlock != nil {
 		unlock()
 	}
@@ -39,7 +39,7 @@ func TestLockStagingDirRefusesSymlinkAndFIFOWithoutBlocking(t *testing.T) {
 	go func() {
 		defer close(done)
 		var u func()
-		u, fifoBusy, fifoErr = lockStagingDir(fifo)
+		u, _, fifoBusy, fifoErr = lockStagingDir(fifo)
 		if u != nil {
 			u()
 		}
@@ -119,5 +119,54 @@ func TestIsStagingDirInUseByProcRelativeAndAbsolutePaths(t *testing.T) {
 	_ = cmd.Wait()
 	if isStagingDirInUseByProc(absStaging) {
 		t.Fatalf("expected isStagingDirInUseByProc(%q) to return false after process exit", absStaging)
+	}
+}
+
+func TestIsOwnedUIDForStickyAndMappedMounts(t *testing.T) {
+	nonStickyNFS := &syscall.Stat_t{Uid: 65534, Mode: syscall.S_IFDIR | 0o755}
+	nonStickySMB := &syscall.Stat_t{Uid: 0, Mode: syscall.S_IFDIR | 0o777}
+	stickyTmp := &syscall.Stat_t{Uid: 0, Mode: syscall.S_IFDIR | syscall.S_ISVTX | 0o777}
+	nonStickyNAS := &syscall.Stat_t{Uid: 1000, Mode: syscall.S_IFDIR | 0o755}
+
+	cases := []struct {
+		name     string
+		entryUID uint32
+		euid     uint32
+		parent   *syscall.Stat_t
+		want     bool
+	}{
+		{"same uid always allowed", 1000, 1000, stickyTmp, true},
+		{"non-root on non-sticky NFS all_squash allowed", 65534, 1000, nonStickyNFS, true},
+		{"non-root on non-sticky SMB/exFAT uid=0 allowed", 0, 1000, nonStickySMB, true},
+		{"non-root on sticky /tmp rejects root entry", 0, 1000, stickyTmp, false},
+		{"non-root on sticky /tmp rejects other user entry", 1001, 1000, stickyTmp, false},
+		{"root on sticky /tmp rejects other user entry", 1001, 0, stickyTmp, false},
+		{"root on non-sticky root-owned shared dir rejects third-party user", 1001, 0, nonStickySMB, false},
+		{"root on non-sticky NAS mount allows parent uid", 1000, 0, nonStickyNAS, true},
+		{"root on non-sticky NAS mount rejects unrelated third-party uid", 2000, 0, nonStickyNAS, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isOwnedUIDFor(tc.entryUID, tc.euid, tc.parent); got != tc.want {
+				t.Fatalf("isOwnedUIDFor(entry=%d, euid=%d, parent={uid:%d,mode:%o}) = %v, want %v",
+					tc.entryUID, tc.euid, tc.parent.Uid, tc.parent.Mode, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestLockStagingDirCapturesIdentity(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), ".disc-rip-61001")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	unlock, id, busy, permErr := lockStagingDir(dir)
+	if busy || permErr != nil {
+		t.Fatalf("expected lockStagingDir to succeed, busy=%v err=%v", busy, permErr)
+	}
+	defer unlock()
+	if !id.valid || id.ino == 0 {
+		t.Fatalf("expected valid stagingIdentity with non-zero inode, got %+v", id)
 	}
 }

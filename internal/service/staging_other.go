@@ -8,8 +8,8 @@ import (
 	"strings"
 )
 
-func lockStagingDir(_ string) (func(), bool, error) {
-	return func() {}, false, nil
+func lockStagingDir(_ string) (func(), stagingIdentity, bool, error) {
+	return func() {}, stagingIdentity{}, false, nil
 }
 
 func isOwnedByService(_, _ os.FileInfo) bool {
@@ -20,7 +20,7 @@ func isPlatformNonTransientCleanupErr(_ error) bool {
 	return false
 }
 
-func removeStagingDirOnce(path string) error {
+func removeStagingDirOnce(path string, _ stagingIdentity) error {
 	clean := filepath.Clean(path)
 	base := filepath.Base(clean)
 	if !stagingDirNameRe.MatchString(base) || strings.ContainsRune(base, filepath.Separator) {

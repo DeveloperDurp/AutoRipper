@@ -28,7 +28,14 @@ var (
 	}
 )
 
+type stagingIdentity struct {
+	dev   uint64
+	ino   uint64
+	valid bool
+}
+
 type pendingCleanup struct {
+	identity  stagingIdentity
 	attempts  int
 	nextRetry time.Time
 	inFlight  bool
@@ -89,7 +96,7 @@ func (s *Service) CleanupStaleStaging() (int, []error) {
 			if s.isStagingInUse(fullPath) {
 				continue
 			}
-			unlock, busy, _ := lockStagingDir(fullPath)
+			unlock, _, busy, _ := lockStagingDir(fullPath)
 			if busy {
 				continue
 			}
@@ -97,10 +104,10 @@ func (s *Service) CleanupStaleStaging() (int, []error) {
 			unlock()
 
 			// Single non-sleeping pass on startup so persistent/stuck entries cannot stall startup.
-			if err := s.removeStagingOnce(fullPath); err != nil {
+			if err := s.removeStagingOnce(fullPath, stagingIdentity{}); err != nil {
 				errs = append(errs, err)
 				if !isNonTransientCleanupErr(err) {
-					s.enqueuePendingCleanup(fullPath)
+					s.enqueuePendingCleanup(fullPath, stagingIdentity{})
 				}
 				continue
 			}
@@ -217,7 +224,7 @@ func (s *Service) pendingBackoff(attempts int) time.Duration {
 	return d
 }
 
-func (s *Service) enqueuePendingCleanup(path string) {
+func (s *Service) enqueuePendingCleanup(path string, id stagingIdentity) {
 	key := canonicalStagingPath(path)
 	now := time.Now()
 	s.mu.Lock()
@@ -229,6 +236,7 @@ func (s *Service) enqueuePendingCleanup(path string) {
 		return
 	}
 	s.pendingCleanups[key] = &pendingCleanup{
+		identity:  id,
 		nextRetry: now.Add(s.initialPendingCooldown()),
 	}
 }
@@ -241,18 +249,19 @@ func (s *Service) removePendingCleanup(path string) {
 	s.mu.Unlock()
 }
 
-func (s *Service) cleanupStaging(path string, releaseLock func()) {
+func (s *Service) cleanupStaging(path string, releaseLock func(), id stagingIdentity) {
 	if releaseLock != nil {
 		releaseLock()
 	}
 	key := canonicalStagingPath(path)
-	err := s.removeStagingWithRetries(key)
+	err := s.removeStagingWithRetries(key, id)
 	s.mu.Lock()
 	delete(s.activeStaging, path)
 	delete(s.activeStaging, key)
 	if err != nil && !isNonTransientCleanupErr(err) {
 		if _, exists := s.pendingCleanups[key]; !exists && len(s.pendingCleanups) < maxPendingCleanups {
 			s.pendingCleanups[key] = &pendingCleanup{
+				identity:  id,
 				nextRetry: time.Now().Add(s.initialPendingCooldown()),
 			}
 		}
@@ -288,7 +297,11 @@ func (s *Service) retryPendingCleanups(ctx context.Context, force bool) int {
 		s.mu.Unlock()
 		return 0
 	}
-	var paths []string
+	type pendingItem struct {
+		path string
+		id   stagingIdentity
+	}
+	var items []pendingItem
 	for p, entry := range s.pendingCleanups {
 		if entry.inFlight {
 			continue
@@ -300,18 +313,18 @@ func (s *Service) retryPendingCleanups(ctx context.Context, force bool) int {
 			continue
 		}
 		entry.inFlight = true
-		paths = append(paths, p)
+		items = append(items, pendingItem{path: p, id: entry.identity})
 	}
 	s.mu.Unlock()
 
-	if len(paths) == 0 {
+	if len(items) == 0 {
 		return 0
 	}
 
 	releaseRemaining := func(fromIdx int) {
 		s.mu.Lock()
-		for _, rem := range paths[fromIdx:] {
-			if entry, ok := s.pendingCleanups[rem]; ok {
+		for _, rem := range items[fromIdx:] {
+			if entry, ok := s.pendingCleanups[rem.path]; ok {
 				entry.inFlight = false
 			}
 		}
@@ -319,7 +332,8 @@ func (s *Service) retryPendingCleanups(ctx context.Context, force bool) int {
 	}
 
 	removed := 0
-	for i, p := range paths {
+	for i, item := range items {
+		p := item.path
 		if ctx.Err() != nil {
 			releaseRemaining(i)
 			return removed
@@ -328,7 +342,7 @@ func (s *Service) retryPendingCleanups(ctx context.Context, force bool) int {
 			s.deferPendingEntry(p)
 			continue
 		}
-		unlock, busy, permErr := lockStagingDir(p)
+		unlock, _, busy, permErr := lockStagingDir(p)
 		if permErr != nil {
 			s.removePendingCleanup(p)
 			s.addLog("Warning: skipping leftover staging directory %s: %v", p, permErr)
@@ -340,7 +354,7 @@ func (s *Service) retryPendingCleanups(ctx context.Context, force bool) int {
 		}
 		unlock()
 
-		err := s.removeStagingOnce(p)
+		err := s.removeStagingOnce(p, item.id)
 		if err == nil {
 			s.removePendingCleanup(p)
 			removed++
@@ -377,18 +391,18 @@ func (s *Service) deferPendingEntry(path string) {
 	s.mu.Unlock()
 }
 
-func (s *Service) removeStagingOnce(path string) error {
+func (s *Service) removeStagingOnce(path string, id stagingIdentity) error {
 	if s.removeStagingFn != nil {
 		return s.removeStagingFn(path)
 	}
-	return removeStagingDirOnce(path)
+	return removeStagingDirOnce(path, id)
 }
 
-func (s *Service) removeStagingWithRetries(path string) error {
+func (s *Service) removeStagingWithRetries(path string, id stagingIdentity) error {
 	if s.removeStagingFn != nil {
 		return s.removeStagingFn(path)
 	}
-	return removeStagingDir(path, s.cleanupSleep)
+	return removeStagingDirWithID(path, id, s.cleanupSleep)
 }
 
 func (s *Service) isStagingInUse(path string) bool {
@@ -401,6 +415,10 @@ func (s *Service) isStagingInUse(path string) bool {
 // removeStagingDir removes a temporary staging directory using FD-anchored removal
 // with short backoff retries for transient filesystem errors (e.g. SMB/NFS EBUSY/ENOTEMPTY).
 func removeStagingDir(path string, sleep func(time.Duration)) error {
+	return removeStagingDirWithID(path, stagingIdentity{}, sleep)
+}
+
+func removeStagingDirWithID(path string, id stagingIdentity, sleep func(time.Duration)) error {
 	if path == "" {
 		return nil
 	}
@@ -412,7 +430,7 @@ func removeStagingDir(path string, sleep func(time.Duration)) error {
 		if delay > 0 {
 			sleep(delay)
 		}
-		err := removeStagingDirOnce(path)
+		err := removeStagingDirOnce(path, id)
 		if err == nil || os.IsNotExist(err) {
 			return nil
 		}

@@ -80,7 +80,7 @@ func TestCleanupStaleStagingRemovesOrphansAndPreservesSafety(t *testing.T) {
 		t.Fatalf("symlink: %v", err)
 	}
 
-	unlockLocked, busy, permErr := lockStagingDir(lockedDir)
+	unlockLocked, _, busy, permErr := lockStagingDir(lockedDir)
 	if busy || permErr != nil {
 		t.Fatalf("expected initial flock on lockedDir to succeed, busy=%v err=%v", busy, permErr)
 	}
@@ -211,7 +211,7 @@ func TestCleanupStagingAndPendingRetryRefuseSwappedLeafSymlinkWithoutLeakingMaps
 		t.Fatalf("symlink activePath: %v", err)
 	}
 
-	svc.cleanupStaging(key, nil)
+	svc.cleanupStaging(key, nil, stagingIdentity{})
 
 	if _, err := os.Stat(sentinel); err != nil {
 		t.Fatalf("cleanupStaging followed swapped leaf symlink and deleted target: %v", err)
@@ -235,7 +235,7 @@ func TestCleanupStagingAndPendingRetryRefuseSwappedLeafSymlinkWithoutLeakingMaps
 	if err := os.MkdirAll(pendingPath, 0o700); err != nil {
 		t.Fatalf("mkdir pendingPath: %v", err)
 	}
-	svc.enqueuePendingCleanup(pendingPath)
+	svc.enqueuePendingCleanup(pendingPath, stagingIdentity{})
 	if err := os.Remove(pendingPath); err != nil {
 		t.Fatalf("remove pendingPath: %v", err)
 	}
@@ -436,18 +436,19 @@ func TestExtractCleansUpStagingOnSuccessFailureCancelShutdownAndRetriesPending(t
 		svc := New(Config{OutputDir: outDir, AutoEject: false, AutoScan: false, PollInterval: 15 * time.Millisecond}, dm, mk, &fakeCatalog{}, fakeVerifier{})
 		defer svc.Shutdown()
 
-		// Fail the initial per-job cleanup attempt, then allow removal on the watcher's retry.
-		var attempts atomic.Int32
+		// Keep removal failing until the test explicitly enables it before starting StartWatcher,
+		// avoiding timing races with the outer Extract defer under -race scheduling jitter.
+		var allowRemove atomic.Bool
 		var mu sync.Mutex
 		var seenPath string
 		svc.removeStagingFn = func(p string) error {
 			mu.Lock()
 			seenPath = p
 			mu.Unlock()
-			if attempts.Add(1) == 1 {
+			if !allowRemove.Load() {
 				return errors.New("simulated EBUSY")
 			}
-			return removeStagingDirOnce(p)
+			return removeStagingDirOnce(p, stagingIdentity{})
 		}
 
 		if err := svc.Scan(context.Background(), ""); err != nil {
@@ -480,6 +481,7 @@ func TestExtractCleansUpStagingOnSuccessFailureCancelShutdownAndRetriesPending(t
 			t.Fatalf("expected staging dir to still exist before watcher retry, err=%v", err)
 		}
 
+		allowRemove.Store(true)
 		watchCtx, watchCancel := context.WithCancel(context.Background())
 		watchDone := make(chan struct{})
 		go func() {
@@ -512,7 +514,7 @@ func TestExtractCleansUpStagingOnSuccessFailureCancelShutdownAndRetriesPending(t
 		svc.removeStagingFn = func(string) error {
 			return os.ErrPermission
 		}
-		svc.enqueuePendingCleanup(stuckDir)
+		svc.enqueuePendingCleanup(stuckDir, stagingIdentity{})
 
 		if got := svc.RetryPendingCleanups(); got != 0 {
 			t.Fatalf("expected 0 removed on permission error, got %d", got)
