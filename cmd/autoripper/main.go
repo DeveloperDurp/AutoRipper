@@ -226,7 +226,11 @@ func main() {
 		}
 	}
 
-	go svc.StartWatcher(ctx)
+	watcherDone := make(chan struct{})
+	go func() {
+		defer close(watcherDone)
+		svc.StartWatcher(ctx)
+	}()
 
 	srv := &http.Server{
 		Addr:              cfg.addr,
@@ -251,6 +255,10 @@ func main() {
 			defer wg.Done()
 			if err := svc.WaitWorkers(shutCtx); err != nil {
 				log.Printf("Warning: timed out waiting for background workers during shutdown: %v", err)
+			}
+			select {
+			case <-watcherDone:
+			case <-shutCtx.Done():
 			}
 			svc.RetryPendingCleanupsContext(shutCtx)
 		}()

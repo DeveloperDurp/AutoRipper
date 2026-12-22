@@ -46,16 +46,18 @@ func TestCleanupStaleStagingRemovesOrphansAndPreservesSafety(t *testing.T) {
 	if err := os.WriteFile(roFile, []byte("partial"), 0o400); err != nil {
 		t.Fatalf("write roFile: %v", err)
 	}
-	if err := os.Chmod(roSub, 0o500); err != nil {
-		t.Fatalf("chmod roSub: %v", err)
+	if runtime.GOOS == "linux" {
+		if err := os.Chmod(roSub, 0o500); err != nil {
+			t.Fatalf("chmod roSub: %v", err)
+		}
+		if err := os.Chmod(orphanReadOnly, 0o500); err != nil {
+			t.Fatalf("chmod orphanReadOnly: %v", err)
+		}
+		t.Cleanup(func() {
+			_ = os.Chmod(orphanReadOnly, 0o700)
+			_ = os.Chmod(roSub, 0o700)
+		})
 	}
-	if err := os.Chmod(orphanReadOnly, 0o500); err != nil {
-		t.Fatalf("chmod orphanReadOnly: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = os.Chmod(orphanReadOnly, 0o700)
-		_ = os.Chmod(roSub, 0o700)
-	})
 
 	// Entries that MUST NOT be deleted.
 	unrelatedMovie := filepath.Join(outDir, "The Matrix")
@@ -169,6 +171,92 @@ func TestRemoveStagingDirRefusesTopLevelSymlinkAndDoesNotFollowChildSymlinks(t *
 	}
 	if _, err := os.Stat(sentinel); err != nil {
 		t.Fatalf("expected top-level symlink target sentinel untouched, err=%v", err)
+	}
+
+	// Non-staging directory name must be refused by removeStagingDir as defense-in-depth.
+	nonStaging := filepath.Join(t.TempDir(), "not-a-staging-dir")
+	if err := os.MkdirAll(nonStaging, 0o700); err != nil {
+		t.Fatalf("mkdir nonStaging: %v", err)
+	}
+	if err := removeStagingDir(nonStaging, func(time.Duration) {}); err == nil {
+		t.Fatal("expected removeStagingDir to refuse non-staging directory name")
+	}
+	if _, err := os.Stat(nonStaging); err != nil {
+		t.Fatalf("expected non-staging dir untouched, err=%v", err)
+	}
+}
+
+func TestCleanupStagingAndPendingRetryRefuseSwappedLeafSymlinkWithoutLeakingMaps(t *testing.T) {
+	outDir := t.TempDir()
+	outside := t.TempDir()
+	sentinel := filepath.Join(outside, "precious-movie.mkv")
+	if err := os.WriteFile(sentinel, []byte("precious"), 0o644); err != nil {
+		t.Fatalf("write sentinel: %v", err)
+	}
+
+	svc := New(Config{OutputDir: outDir}, &fakeDriveManager{}, &fakeMKV{}, &fakeCatalog{}, fakeVerifier{})
+	defer svc.Shutdown()
+	svc.cleanupSleep = func(time.Duration) {}
+
+	// 1. Active staging dir swapped to symlink before cleanupStaging runs.
+	activePath := filepath.Join(outDir, ".disc-rip-54001")
+	if err := os.MkdirAll(activePath, 0o700); err != nil {
+		t.Fatalf("mkdir activePath: %v", err)
+	}
+	key := svc.markActiveStaging(activePath)
+	if err := os.Remove(activePath); err != nil {
+		t.Fatalf("remove activePath: %v", err)
+	}
+	if err := os.Symlink(outside, activePath); err != nil {
+		t.Fatalf("symlink activePath: %v", err)
+	}
+
+	svc.cleanupStaging(key, nil)
+
+	if _, err := os.Stat(sentinel); err != nil {
+		t.Fatalf("cleanupStaging followed swapped leaf symlink and deleted target: %v", err)
+	}
+	if _, err := os.Lstat(activePath); err != nil {
+		t.Fatalf("expected swapped leaf symlink not to be unlinked: %v", err)
+	}
+	svc.mu.RLock()
+	activeCount := len(svc.activeStaging)
+	pendingCount := len(svc.pendingCleanups)
+	svc.mu.RUnlock()
+	if activeCount != 0 {
+		t.Fatalf("expected activeStaging cleaned up, got %d remaining", activeCount)
+	}
+	if pendingCount != 0 {
+		t.Fatalf("expected refused symlink not enqueued in pendingCleanups, got %d", pendingCount)
+	}
+
+	// 2. Pending staging dir swapped to symlink before RetryPendingCleanups runs.
+	pendingPath := filepath.Join(outDir, ".disc-rip-54002")
+	if err := os.MkdirAll(pendingPath, 0o700); err != nil {
+		t.Fatalf("mkdir pendingPath: %v", err)
+	}
+	svc.enqueuePendingCleanup(pendingPath)
+	if err := os.Remove(pendingPath); err != nil {
+		t.Fatalf("remove pendingPath: %v", err)
+	}
+	if err := os.Symlink(outside, pendingPath); err != nil {
+		t.Fatalf("symlink pendingPath: %v", err)
+	}
+
+	if got := svc.RetryPendingCleanups(); got != 0 {
+		t.Fatalf("expected 0 removed on swapped pending symlink, got %d", got)
+	}
+	if _, err := os.Stat(sentinel); err != nil {
+		t.Fatalf("RetryPendingCleanups followed swapped leaf symlink and deleted target: %v", err)
+	}
+	if _, err := os.Lstat(pendingPath); err != nil {
+		t.Fatalf("expected swapped pending symlink not to be unlinked: %v", err)
+	}
+	svc.mu.RLock()
+	pendingAfter := len(svc.pendingCleanups)
+	svc.mu.RUnlock()
+	if pendingAfter != 0 {
+		t.Fatalf("expected swapped pending symlink evicted from pendingCleanups, got %d remaining", pendingAfter)
 	}
 }
 

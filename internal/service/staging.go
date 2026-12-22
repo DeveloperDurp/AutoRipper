@@ -18,6 +18,8 @@ const (
 
 var (
 	stagingDirNameRe     = regexp.MustCompile(`^\.disc-rip-[0-9]+$`)
+	errNonDirStagingPath = errors.New("refusing to remove non-directory or symlink staging path")
+	errInvalidStagingDir = errors.New("refusing to remove non-staging directory path")
 	stagingRetryBackoffs = []time.Duration{
 		0,
 		100 * time.Millisecond,
@@ -116,6 +118,25 @@ func (s *Service) CleanupStaleStaging() (int, []error) {
 	return removed, errs
 }
 
+// canonicalRootDir resolves a configured root directory (StagingDir or OutputDir),
+// including symlinks on the root itself, for root deduplication.
+func canonicalRootDir(dir string) string {
+	if dir == "" {
+		return ""
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		abs = filepath.Clean(dir)
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return filepath.Clean(resolved)
+	}
+	return filepath.Clean(abs)
+}
+
+// canonicalStagingPath canonicalizes a staging directory path by resolving symlinks
+// ONLY on the parent directory and rejoining the leaf basename verbatim. It must
+// never dereference a leaf symlink so O_NOFOLLOW protection cannot be bypassed.
 func canonicalStagingPath(path string) string {
 	if path == "" {
 		return ""
@@ -124,16 +145,13 @@ func canonicalStagingPath(path string) string {
 	if err != nil {
 		abs = filepath.Clean(path)
 	}
-	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
-		return filepath.Clean(resolved)
-	}
-	// If the leaf does not exist yet (or is a broken symlink), resolve its parent dir.
+	abs = filepath.Clean(abs)
 	dir := filepath.Dir(abs)
 	base := filepath.Base(abs)
 	if resolvedDir, err := filepath.EvalSymlinks(dir); err == nil {
 		return filepath.Join(filepath.Clean(resolvedDir), base)
 	}
-	return filepath.Clean(abs)
+	return abs
 }
 
 func (s *Service) stagingSearchRoots() []string {
@@ -143,7 +161,7 @@ func (s *Service) stagingSearchRoots() []string {
 		if dir == "" {
 			return
 		}
-		canon := canonicalStagingPath(dir)
+		canon := canonicalRootDir(dir)
 		info, statErr := os.Stat(canon)
 		for i, existing := range roots {
 			if existing == canon {
@@ -173,11 +191,12 @@ func (s *Service) isActiveStaging(path string) bool {
 	return active
 }
 
-func (s *Service) markActiveStaging(path string) {
+func (s *Service) markActiveStaging(path string) string {
 	key := canonicalStagingPath(path)
 	s.mu.Lock()
 	s.activeStaging[key] = struct{}{}
 	s.mu.Unlock()
+	return key
 }
 
 func (s *Service) initialPendingCooldown() time.Duration {
@@ -217,6 +236,7 @@ func (s *Service) enqueuePendingCleanup(path string) {
 func (s *Service) removePendingCleanup(path string) {
 	key := canonicalStagingPath(path)
 	s.mu.Lock()
+	delete(s.pendingCleanups, path)
 	delete(s.pendingCleanups, key)
 	s.mu.Unlock()
 }
@@ -228,6 +248,7 @@ func (s *Service) cleanupStaging(path string, releaseLock func()) {
 	key := canonicalStagingPath(path)
 	err := s.removeStagingWithRetries(key)
 	s.mu.Lock()
+	delete(s.activeStaging, path)
 	delete(s.activeStaging, key)
 	if err != nil && !isNonTransientCleanupErr(err) {
 		if _, exists := s.pendingCleanups[key]; !exists && len(s.pendingCleanups) < maxPendingCleanups {
@@ -236,6 +257,7 @@ func (s *Service) cleanupStaging(path string, releaseLock func()) {
 			}
 		}
 	} else {
+		delete(s.pendingCleanups, path)
 		delete(s.pendingCleanups, key)
 	}
 	s.mu.Unlock()
@@ -406,5 +428,8 @@ func isNonTransientCleanupErr(err error) bool {
 	if err == nil {
 		return false
 	}
-	return errors.Is(err, os.ErrPermission) || isPlatformNonTransientCleanupErr(err)
+	return errors.Is(err, os.ErrPermission) ||
+		errors.Is(err, errNonDirStagingPath) ||
+		errors.Is(err, errInvalidStagingDir) ||
+		isPlatformNonTransientCleanupErr(err)
 }

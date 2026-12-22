@@ -65,14 +65,23 @@ func isOwnedByService(entryInfo, rootInfo os.FileInfo) bool {
 	if !ok {
 		return true
 	}
+	var rootUID *uint32
+	if rootInfo != nil {
+		if rst, ok := rootInfo.Sys().(*syscall.Stat_t); ok {
+			uid := rst.Uid
+			rootUID = &uid
+		}
+	}
+	return isOwnedUID(est.Uid, rootUID)
+}
+
+func isOwnedUID(entryUID uint32, parentUID *uint32) bool {
 	euid := uint32(os.Geteuid())
-	if est.Uid == euid {
+	if entryUID == euid {
 		return true
 	}
-	if euid == 0 && rootInfo != nil {
-		if rst, ok := rootInfo.Sys().(*syscall.Stat_t); ok && est.Uid == rst.Uid {
-			return true
-		}
+	if euid == 0 && parentUID != nil && entryUID == *parentUID {
+		return true
 	}
 	return false
 }
@@ -82,19 +91,20 @@ func isPlatformNonTransientCleanupErr(err error) bool {
 		errors.Is(err, syscall.EPERM) ||
 		errors.Is(err, syscall.ELOOP) ||
 		errors.Is(err, syscall.ENOTDIR) ||
-		errors.Is(err, syscall.EROFS)
+		errors.Is(err, syscall.EROFS) ||
+		errors.Is(err, syscall.EXDEV)
 }
 
-// removeStagingDirOnce removes a staging directory using FD-anchored openat/fchmod/unlinkat
-// syscalls. Top-level symlinks and non-directories are refused rather than followed or
-// unlinked; child symlinks are unlinked without following; directory FDs are always closed
-// before removing the directory itself (avoiding open-FD conflicts on SMB/NFS).
+// removeStagingDirOnce removes a staging directory using FD-anchored openat/fstat/fchmod/unlinkat
+// syscalls. Top-level non-staging names, symlinks, non-directories, cross-mount entries, and
+// directories owned by another user are refused rather than followed or deleted; child symlinks
+// are unlinked without following; directory FDs are always closed before AT_REMOVEDIR.
 func removeStagingDirOnce(path string) error {
 	clean := filepath.Clean(path)
 	parentDir := filepath.Dir(clean)
 	base := filepath.Base(clean)
-	if base == "" || base == "." || base == ".." || strings.ContainsRune(base, filepath.Separator) {
-		return &os.PathError{Op: "remove", Path: path, Err: syscall.EINVAL}
+	if !stagingDirNameRe.MatchString(base) || strings.ContainsRune(base, filepath.Separator) {
+		return &os.PathError{Op: "remove", Path: path, Err: errInvalidStagingDir}
 	}
 
 	parentFD, err := syscall.Open(parentDir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
@@ -106,10 +116,15 @@ func removeStagingDirOnce(path string) error {
 	}
 	defer syscall.Close(parentFD)
 
-	return removeDirAt(parentFD, base, clean)
+	var parentSt syscall.Stat_t
+	if err := syscall.Fstat(parentFD, &parentSt); err != nil {
+		return &os.PathError{Op: "fstat", Path: parentDir, Err: err}
+	}
+
+	return removeDirAt(parentFD, &parentSt, base, clean, true)
 }
 
-func removeDirAt(parentFD int, name, displayPath string) error {
+func removeDirAt(parentFD int, parentSt *syscall.Stat_t, name, displayPath string, checkOwner bool) error {
 	dirFD, err := syscall.Openat(parentFD, name, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		if errors.Is(err, syscall.ENOENT) {
@@ -126,6 +141,21 @@ func removeDirAt(parentFD int, name, displayPath string) error {
 	if st.Mode&syscall.S_IFMT != syscall.S_IFDIR {
 		_ = syscall.Close(dirFD)
 		return &os.PathError{Op: "fstat", Path: displayPath, Err: syscall.ENOTDIR}
+	}
+	if parentSt != nil && st.Dev != parentSt.Dev {
+		_ = syscall.Close(dirFD)
+		return &os.PathError{Op: "fstat", Path: displayPath, Err: syscall.EXDEV}
+	}
+	if checkOwner {
+		var pUID *uint32
+		if parentSt != nil {
+			uid := parentSt.Uid
+			pUID = &uid
+		}
+		if !isOwnedUID(st.Uid, pUID) {
+			_ = syscall.Close(dirFD)
+			return &os.PathError{Op: "fstat", Path: displayPath, Err: syscall.EPERM}
+		}
 	}
 	if st.Mode&0o700 != 0o700 {
 		_ = syscall.Fchmod(dirFD, (st.Mode&0o777)|0o700)
@@ -146,7 +176,7 @@ func removeDirAt(parentFD int, name, displayPath string) error {
 		if child == "." || child == ".." {
 			continue
 		}
-		if err := removeChildAt(int(dirFile.Fd()), child, filepath.Join(displayPath, child)); err != nil && firstErr == nil {
+		if err := removeChildAt(int(dirFile.Fd()), &st, child, filepath.Join(displayPath, child)); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
@@ -163,7 +193,7 @@ func removeDirAt(parentFD int, name, displayPath string) error {
 	return firstErr
 }
 
-func removeChildAt(dirFD int, name, displayPath string) error {
+func removeChildAt(dirFD int, dirSt *syscall.Stat_t, name, displayPath string) error {
 	err := unlinkAtFlags(dirFD, name, 0)
 	if err == nil || errors.Is(err, syscall.ENOENT) {
 		return nil
@@ -171,7 +201,7 @@ func removeChildAt(dirFD int, name, displayPath string) error {
 	if !errors.Is(err, syscall.EISDIR) && !errors.Is(err, syscall.EPERM) && !errors.Is(err, syscall.EACCES) {
 		return &os.PathError{Op: "unlinkat", Path: displayPath, Err: err}
 	}
-	subErr := removeDirAt(dirFD, name, displayPath)
+	subErr := removeDirAt(dirFD, dirSt, name, displayPath, false)
 	if subErr == nil {
 		return nil
 	}

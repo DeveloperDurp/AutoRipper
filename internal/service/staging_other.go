@@ -3,8 +3,9 @@
 package service
 
 import (
-	"errors"
 	"os"
+	"path/filepath"
+	"strings"
 )
 
 func lockStagingDir(_ string) (func(), bool, error) {
@@ -20,7 +21,12 @@ func isPlatformNonTransientCleanupErr(_ error) bool {
 }
 
 func removeStagingDirOnce(path string) error {
-	info, err := os.Lstat(path)
+	clean := filepath.Clean(path)
+	base := filepath.Base(clean)
+	if !stagingDirNameRe.MatchString(base) || strings.ContainsRune(base, filepath.Separator) {
+		return &os.PathError{Op: "remove", Path: path, Err: errInvalidStagingDir}
+	}
+	info, err := os.Lstat(clean)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil
@@ -28,9 +34,9 @@ func removeStagingDirOnce(path string) error {
 		return err
 	}
 	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		return errors.New("refusing to remove non-directory or symlink staging path")
+		return &os.PathError{Op: "remove", Path: path, Err: errNonDirStagingPath}
 	}
-	if err := os.RemoveAll(path); err != nil && !os.IsNotExist(err) {
+	if err := os.RemoveAll(clean); err != nil && !os.IsNotExist(err) {
 		return err
 	}
 	return nil
