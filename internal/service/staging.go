@@ -67,7 +67,7 @@ func (s *Service) createClaimedStagingDir() (string, func(), stagingIdentity, er
 		_ = os.Remove(initDir)
 		return "", nil, stagingIdentity{}, errStagingBusy
 	}
-	id.createdByService = true
+	id.createdByService = id.valid
 
 	parentDir := filepath.Dir(initDir)
 	suffix := strings.TrimPrefix(filepath.Base(initDir), stagingInitPrefix)

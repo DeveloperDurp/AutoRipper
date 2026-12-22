@@ -147,9 +147,11 @@ func lockStagingDir(dirPath string) (func(), stagingIdentity, bool, error) {
 	}
 	var id stagingIdentity
 	var st syscall.Stat_t
-	if err := syscall.Fstat(fd, &st); err == nil {
-		id = stagingIdentity{dev: uint64(st.Dev), ino: uint64(st.Ino), valid: true}
+	if err := syscall.Fstat(fd, &st); err != nil {
+		_ = syscall.Close(fd)
+		return nil, stagingIdentity{}, true, &os.PathError{Op: "fstat", Path: dirPath, Err: err}
 	}
+	id = stagingIdentity{dev: uint64(st.Dev), ino: uint64(st.Ino), valid: true}
 	if err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		_ = syscall.Close(fd)
 		if isFlockUnsupported(err) {
@@ -276,7 +278,7 @@ func removeDirAt(parentFD int, parentSt *syscall.Stat_t, name, displayPath strin
 				return &os.PathError{Op: "fstat", Path: displayPath, Err: errStagingIdentityMismatch}
 			}
 		}
-		if !expectedID.createdByService && !isOwnedUIDFor(st.Uid, uint32(os.Geteuid()), parentSt) {
+		if !(expectedID.valid && expectedID.createdByService) && !isOwnedUIDFor(st.Uid, uint32(os.Geteuid()), parentSt) {
 			_ = syscall.Close(dirFD)
 			return &os.PathError{Op: "fstat", Path: displayPath, Err: syscall.EPERM}
 		}
