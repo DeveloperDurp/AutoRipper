@@ -211,8 +211,12 @@ func TestTwoServicesSharingRootAndExtractLifecycle(t *testing.T) {
 					return removeStagingDirOnce(p, stagingIdentity{})
 				}
 			}
-			_ = svc.Scan(context.Background(), "")
-			_ = svc.Extract(context.Background(), model.ExtractRequest{ScanID: svc.State().Scan.ScanID, Items: []model.ExtractItem{{TitleNumber: 0, Kind: "MainMovie", Media: "Movie"}}})
+			if err := svc.Scan(context.Background(), ""); err != nil {
+				t.Fatalf("Scan: %v", err)
+			}
+			if err := svc.Extract(context.Background(), model.ExtractRequest{ScanID: svc.State().Scan.ScanID, Items: []model.ExtractItem{{TitleNumber: 0, Kind: "MainMovie", Media: "Movie"}}}); err != nil {
+				t.Fatalf("Extract: %v", err)
+			}
 			switch mode {
 			case "cancel":
 				<-started
@@ -222,6 +226,9 @@ func TestTwoServicesSharingRootAndExtractLifecycle(t *testing.T) {
 				<-started
 			case "watcher-retry":
 				_ = svc.WaitWorkers(context.Background())
+				if !svc.retryStaleStaging.Load() {
+					t.Fatal("expected retryStaleStaging flag set after transient failure")
+				}
 				allow.Store(true)
 				ctx, cancel := context.WithCancel(context.Background())
 				done := make(chan struct{})
@@ -230,6 +237,10 @@ func TestTwoServicesSharingRootAndExtractLifecycle(t *testing.T) {
 				}
 				cancel()
 				<-done
+				if svc.retryStaleStaging.Load() {
+					t.Fatal("expected StartWatcher to clear retryStaleStaging")
+				}
+				assertNoStagingDirs(t, outDir)
 			default:
 				_ = svc.WaitWorkers(context.Background())
 			}

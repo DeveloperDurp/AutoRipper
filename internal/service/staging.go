@@ -78,7 +78,10 @@ func (s *Service) CleanupStaleStaging() (int, []error) {
 		return 0, nil
 	}
 	defer s.cleanupMu.Unlock()
+	return s.cleanupStaleStagingLocked()
+}
 
+func (s *Service) cleanupStaleStagingLocked() (int, []error) {
 	removed := 0
 	var errs []error
 	recordErr := func(err error) {
@@ -254,8 +257,12 @@ func (s *Service) cleanupStaging(path string, releaseLock func(), id stagingIden
 }
 
 func (s *Service) retryStaleStagingOnce() {
+	if !s.retryStaleStaging.Load() || !s.cleanupMu.TryLock() {
+		return
+	}
+	defer s.cleanupMu.Unlock()
 	if s.retryStaleStaging.CompareAndSwap(true, false) {
-		_, _ = s.CleanupStaleStaging()
+		_, _ = s.cleanupStaleStagingLocked()
 	}
 }
 
