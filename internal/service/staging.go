@@ -39,9 +39,9 @@ func (s *Service) createClaimedStagingDir() (string, func(), stagingIdentity, er
 	if err != nil {
 		return "", nil, stagingIdentity{}, err
 	}
-	releaseLock, id, busy, lockErr := lockStagingDir(initDir)
+	releaseLock, id, busy, lockErr := s.lockStaging(initDir, false)
 	if lockErr != nil || busy {
-		_ = os.Remove(initDir)
+		s.removeEmptyInitDir(initDir)
 		if lockErr != nil {
 			return "", nil, stagingIdentity{}, fmt.Errorf("staging directory invalid: %w", lockErr)
 		}
@@ -68,8 +68,32 @@ func (s *Service) createClaimedStagingDir() (string, func(), stagingIdentity, er
 		}
 	}
 	releaseLock()
-	_ = os.Remove(initDir)
+	s.removeEmptyInitDir(initDir)
 	return "", nil, stagingIdentity{}, renameErr
+}
+
+func (s *Service) removeEmptyInitDir(initDir string) {
+	sleep := s.cleanupSleep
+	if sleep == nil {
+		sleep = time.Sleep
+	}
+	var lastErr error
+	for _, delay := range stagingRetryBackoffs {
+		if delay > 0 {
+			sleep(delay)
+		}
+		err := os.Remove(initDir)
+		if err == nil || os.IsNotExist(err) {
+			return
+		}
+		lastErr = err
+		if isNonTransientCleanupErr(err) {
+			break
+		}
+	}
+	if lastErr != nil {
+		s.addLog("Warning: failed to remove temporary init directory %s: %v", initDir, lastErr)
+	}
 }
 
 // CleanupStaleStaging removes leftover top-level .disc-rip-<digits> dirs in StagingDir/OutputDir.
@@ -105,9 +129,6 @@ func (s *Service) cleanupStaleStagingLocked() (int, []error) {
 				continue
 			}
 			fullPath := filepath.Join(root, e.Name())
-			if s.overlapsConfiguredRoot(fullPath) {
-				continue
-			}
 			info, err := os.Lstat(fullPath)
 			if err != nil {
 				recordErr(err)
@@ -116,10 +137,10 @@ func (s *Service) cleanupStaleStagingLocked() (int, []error) {
 			if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() || !isOwnedByService(info, rootInfo) {
 				continue
 			}
-			if s.isActiveStaging(fullPath) || s.isStagingInUse(fullPath) {
+			if s.overlapsConfiguredRoot(fullPath, info) || s.isActiveStaging(fullPath) || s.isStagingInUse(fullPath) {
 				continue
 			}
-			unlock, id, busy, lockErr := lockStagingDir(fullPath)
+			unlock, id, busy, lockErr := s.lockStaging(fullPath, true)
 			if lockErr != nil || busy {
 				continue
 			}
@@ -182,7 +203,7 @@ func canonicalStagingPath(path string) string {
 	return abs
 }
 
-func (s *Service) overlapsConfiguredRoot(candidate string) bool {
+func (s *Service) overlapsConfiguredRoot(candidate string, candInfo os.FileInfo) bool {
 	cands := [2]string{canonicalStagingPath(candidate), absClean(candidate)}
 	for _, dir := range [2]string{s.cfg.StagingDir, s.cfg.OutputDir} {
 		if dir == "" {
@@ -193,6 +214,18 @@ func (s *Service) overlapsConfiguredRoot(candidate string) bool {
 				if rel, err := filepath.Rel(cand, root); err == nil && (rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))) {
 					return true
 				}
+			}
+		}
+		if candInfo != nil {
+			for cur := absClean(dir); ; {
+				if ri, err := os.Stat(cur); err == nil && os.SameFile(candInfo, ri) {
+					return true
+				}
+				parent := filepath.Dir(cur)
+				if parent == cur {
+					break
+				}
+				cur = parent
 			}
 		}
 	}
@@ -292,6 +325,10 @@ func (s *Service) removeStaging(path string, id stagingIdentity, retry bool) err
 		lastErr = err
 	}
 	return lastErr
+}
+
+func (s *Service) lockStaging(dirPath string, requireLock bool) (func(), stagingIdentity, bool, error) {
+	return lockStagingDir(dirPath, requireLock)
 }
 
 func (s *Service) isStagingInUse(path string) bool {

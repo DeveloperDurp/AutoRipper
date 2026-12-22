@@ -8,7 +8,7 @@ import (
 	"strings"
 )
 
-func lockStagingDir(_ string) (func(), stagingIdentity, bool, error) {
+func lockStagingDir(_ string, _ bool) (func(), stagingIdentity, bool, error) {
 	return func() {}, stagingIdentity{}, false, nil
 }
 

@@ -3,6 +3,7 @@
 package service
 
 import (
+	"context"
 	"errors"
 	"os"
 	"os/exec"
@@ -10,6 +11,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"gitlab.durp.info/durfy/apps/autoripper/internal/model"
 )
 
 func TestLockStagingDirAndProcDetection(t *testing.T) {
@@ -17,7 +20,7 @@ func TestLockStagingDirAndProcDetection(t *testing.T) {
 	sym, fifo := filepath.Join(tmp, ".disc-rip-50001"), filepath.Join(tmp, ".disc-rip-50002")
 	_ = os.Symlink(t.TempDir(), sym)
 	_ = syscall.Mkfifo(fifo, 0o600)
-	if u, _, busy, err := lockStagingDir(sym); !busy || err == nil {
+	if u, _, busy, err := lockStagingDir(sym, true); !busy || err == nil {
 		if u != nil {
 			u()
 		}
@@ -25,7 +28,7 @@ func TestLockStagingDirAndProcDetection(t *testing.T) {
 	}
 	done := make(chan bool, 1)
 	go func() {
-		u, _, busy, err := lockStagingDir(fifo)
+		u, _, busy, err := lockStagingDir(fifo, true)
 		if u != nil {
 			u()
 		}
@@ -39,7 +42,7 @@ func TestLockStagingDirAndProcDetection(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("lockStagingDir blocked on FIFO")
 	}
-	if u, id, busy, err := lockStagingDir(filepath.Join(tmp, ".disc-rip-50003")); !errors.Is(err, os.ErrNotExist) || id.valid || busy {
+	if u, id, busy, err := lockStagingDir(filepath.Join(tmp, ".disc-rip-50003"), true); !errors.Is(err, os.ErrNotExist) || id.valid || busy {
 		if u != nil {
 			u()
 		}
@@ -118,7 +121,7 @@ func TestIsOwnedUIDAndIdentityAndLockRemoval(t *testing.T) {
 	if _, err := os.Stat(sentinel); err != nil {
 		t.Fatalf("replacement dir deleted: %v", err)
 	}
-	unlock, id, busy, err := lockStagingDir(orig)
+	unlock, id, busy, err := lockStagingDir(orig, true)
 	if busy || err != nil || !id.valid {
 		t.Fatalf("lockStagingDir: id=%+v busy=%v err=%v", id, busy, err)
 	}
@@ -132,4 +135,55 @@ func TestIsOwnedUIDAndIdentityAndLockRemoval(t *testing.T) {
 	if err := removeStagingDirOnce(orig, id); err != nil {
 		t.Fatalf("removal after unlock failed: %v", err)
 	}
+
+	// ENOSYS from openat2 must fail closed without touching children.
+	enosysDir := filepath.Join(outDir, ".disc-rip-62002")
+	mustMkdir(t, enosysDir)
+	enoSentinel := filepath.Join(enosysDir, "keep.mkv")
+	_ = os.WriteFile(enoSentinel, []byte("keep"), 0o644)
+	origOpen := openDirNoXdevAtFn
+	openDirNoXdevAtFn = func(int, string) (int, error) { return -1, syscall.ENOSYS }
+	err = removeStagingDirOnce(enosysDir, stagingIdentity{})
+	openDirNoXdevAtFn = origOpen
+	if !errors.Is(err, syscall.ENOSYS) {
+		t.Fatalf("expected ENOSYS, got %v", err)
+	}
+	if _, err := os.Stat(enoSentinel); err != nil {
+		t.Fatalf("ENOSYS sentinel deleted: %v", err)
+	}
+
+	// Unsupported flock (EOPNOTSUPP) with no visible /proc writer must skip orphan sweep
+	// while still allowing the owning service to finish and clean up its own created rip.
+	shared := t.TempDir()
+	origFlock := flockDirFn
+	flockDirFn = func(int, int) error { return syscall.EOPNOTSUPP }
+	t.Cleanup(func() { flockDirFn = origFlock })
+
+	started, release := make(chan string, 1), make(chan struct{})
+	mk := scriptedStagingMKV{fn: func(ctx context.Context, staging string) (string, error) {
+		_ = os.WriteFile(filepath.Join(staging, "title_t00.mkv"), []byte("active"), 0o644)
+		started <- staging
+		<-release
+		return `MSG:5005,128,1,"1 titles saved","%1 titles saved","1"`, nil
+	}}
+	dm := &fakeDriveManager{props: model.DriveProps{Device: "/dev/sr0", DiskSeq: "1", FSUUID: "u-nolock", FSLabel: "MOVIE", IsBluRay: true, HasMedia: true}}
+	svcA := New(Config{OutputDir: shared, StagingDir: shared}, dm, mk, &fakeCatalog{}, fakeVerifier{})
+	svcB := New(Config{OutputDir: shared, StagingDir: shared}, dm, &fakeMKV{}, &fakeCatalog{}, fakeVerifier{})
+	defer svcA.Shutdown()
+	defer svcB.Shutdown()
+	svcB.isStagingInUseFn = func(string) bool { return false }
+	_ = svcA.Scan(context.Background(), "")
+	_ = svcA.Extract(context.Background(), model.ExtractRequest{ScanID: svcA.State().Scan.ScanID, Items: []model.ExtractItem{{TitleNumber: 0, Kind: "MainMovie", Media: "NoLock"}}})
+	activeDir := <-started
+	if n, errs := svcB.CleanupStaleStaging(); len(errs) != 0 || n != 0 {
+		t.Fatalf("expected EOPNOTSUPP sweep to skip active dir (0 removed), got (%d, %v)", n, errs)
+	}
+	if _, err := os.Stat(filepath.Join(activeDir, "title_t00.mkv")); err != nil {
+		t.Fatalf("active dir deleted on EOPNOTSUPP FS: %v", err)
+	}
+	close(release)
+	if err := svcA.WaitWorkers(context.Background()); err != nil || svcA.State().Phase != "done" {
+		t.Fatalf("svcA failed: err=%v phase=%q", err, svcA.State().Phase)
+	}
+	assertNoStagingDirs(t, shared)
 }

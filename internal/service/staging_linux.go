@@ -24,6 +24,11 @@ type linuxOpenHow struct{ flags, mode, resolve uint64 }
 
 func pathErr(op, path string, err error) error { return &os.PathError{Op: op, Path: path, Err: err} }
 
+var (
+	openDirNoXdevAtFn = openDirNoXdevAt
+	flockDirFn        = syscall.Flock
+)
+
 func openDirNoXdevAt(parentFD int, name string) (int, error) {
 	ptr, err := syscall.BytePtrFromString(name)
 	if err != nil {
@@ -46,9 +51,6 @@ func openDirNoXdevAt(parentFD int, name string) (int, error) {
 	if errno == 0 {
 		return int(r1), nil
 	}
-	if errno == syscall.ENOSYS {
-		return syscall.Openat(parentFD, name, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
-	}
 	return -1, errno
 }
 
@@ -56,7 +58,7 @@ func isFlockUnsupported(err error) bool {
 	return errors.Is(err, syscall.EOPNOTSUPP) || errors.Is(err, syscall.ENOLCK) || errors.Is(err, syscall.ENOSYS) || errors.Is(err, syscall.EINVAL)
 }
 
-func lockStagingDir(dirPath string) (func(), stagingIdentity, bool, error) {
+func lockStagingDir(dirPath string, requireLock bool) (func(), stagingIdentity, bool, error) {
 	fd, err := syscall.Open(dirPath, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		if errors.Is(err, syscall.ENOENT) {
@@ -73,16 +75,16 @@ func lockStagingDir(dirPath string) (func(), stagingIdentity, bool, error) {
 		return nil, stagingIdentity{}, true, pathErr("fstat", dirPath, err)
 	}
 	id := stagingIdentity{dev: uint64(st.Dev), ino: uint64(st.Ino), valid: true}
-	if err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if err := flockDirFn(fd, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		_ = syscall.Close(fd)
-		if isFlockUnsupported(err) {
+		if !requireLock && isFlockUnsupported(err) {
 			return func() {}, id, false, nil
 		}
 		return nil, stagingIdentity{}, true, nil
 	}
 	var once sync.Once
 	return func() {
-		once.Do(func() { _ = syscall.Flock(fd, syscall.LOCK_UN); _ = syscall.Close(fd) })
+		once.Do(func() { _ = flockDirFn(fd, syscall.LOCK_UN); _ = syscall.Close(fd) })
 	}, id, false, nil
 }
 
@@ -112,7 +114,8 @@ func isOwnedUIDFor(entryUID, euid uint32, parentSt *syscall.Stat_t) bool {
 
 func isPlatformNonTransientCleanupErr(err error) bool {
 	return errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.ELOOP) ||
-		errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.EROFS) || errors.Is(err, syscall.EXDEV)
+		errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.EROFS) || errors.Is(err, syscall.EXDEV) ||
+		errors.Is(err, syscall.ENOSYS)
 }
 
 func removeStagingDirOnce(path string, expectedID stagingIdentity) error {
@@ -137,7 +140,7 @@ func removeStagingDirOnce(path string, expectedID stagingIdentity) error {
 }
 
 func removeDirAt(parentFD int, parentSt *syscall.Stat_t, name, displayPath string, topLevel bool, expectedID stagingIdentity) error {
-	dirFD, err := openDirNoXdevAt(parentFD, name)
+	dirFD, err := openDirNoXdevAtFn(parentFD, name)
 	if err != nil {
 		if errors.Is(err, syscall.ENOENT) {
 			return nil
@@ -163,8 +166,10 @@ func removeDirAt(parentFD int, parentSt *syscall.Stat_t, name, displayPath strin
 		if !(expectedID.valid && expectedID.createdByService) && !isOwnedUIDFor(st.Uid, uint32(os.Geteuid()), parentSt) {
 			return failClose("fstat", syscall.EPERM)
 		}
-		if err := syscall.Flock(dirFD, syscall.LOCK_EX|syscall.LOCK_NB); err != nil && !isFlockUnsupported(err) {
-			return failClose("flock", errStagingBusy)
+		if err := flockDirFn(dirFD, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+			if !(expectedID.valid && expectedID.createdByService && isFlockUnsupported(err)) {
+				return failClose("flock", errStagingBusy)
+			}
 		}
 	}
 	if st.Mode&0o700 != 0o700 {

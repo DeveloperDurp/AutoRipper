@@ -74,7 +74,7 @@ func TestCleanupStaleStagingSafetySymlinksAndOverlap(t *testing.T) {
 	_ = os.WriteFile(regFile, []byte("keep"), 0o644)
 	_ = os.Symlink(outsideDir, symDir)
 
-	unlockLocked, _, busy, err := lockStagingDir(lockedDir)
+	unlockLocked, _, busy, err := lockStagingDir(lockedDir, true)
 	if busy || err != nil {
 		t.Fatalf("lockStagingDir: busy=%v err=%v", busy, err)
 	}
@@ -121,15 +121,16 @@ func TestCleanupStaleStagingSafetySymlinksAndOverlap(t *testing.T) {
 		t.Fatalf("swapped leaf symlink failed: sentinelErr=%v active=%v", err, svc.isActiveStaging(activeDir))
 	}
 
-	// Configured library nested inside .disc-rip-123 under StagingDir + symlinked non-existent OutputDir leaf.
+	// Configured library nested inside .disc-rip-123 under StagingDir + alias root identity overlap.
 	ripsDir, realRoot, aliasRoot := filepath.Join(t.TempDir(), "rips"), filepath.Join(t.TempDir(), "real"), filepath.Join(t.TempDir(), "alias")
-	libDir := filepath.Join(ripsDir, ".disc-rip-123", "library")
-	mustMkdir(t, libDir, filepath.Join(ripsDir, ".disc-rip-999"), filepath.Join(realRoot, ".disc-rip-789"))
-	libSentinel := filepath.Join(libDir, "Movie.mkv")
+	libDir, aliasTarget := filepath.Join(ripsDir, ".disc-rip-123", "library"), filepath.Join(realRoot, ".disc-rip-789")
+	mustMkdir(t, libDir, filepath.Join(ripsDir, ".disc-rip-999"), aliasTarget)
+	libSentinel, aliasSentinel := filepath.Join(libDir, "Movie.mkv"), filepath.Join(aliasTarget, "Movie.mkv")
 	_ = os.WriteFile(libSentinel, []byte("published"), 0o644)
-	_ = os.Symlink(realRoot, aliasRoot)
+	_ = os.WriteFile(aliasSentinel, []byte("keep"), 0o644)
+	_ = os.Symlink(aliasTarget, aliasRoot)
 	svcLib := New(Config{StagingDir: ripsDir, OutputDir: libDir}, &fakeDriveManager{}, &fakeMKV{}, &fakeCatalog{}, fakeVerifier{})
-	svcAlias := New(Config{StagingDir: realRoot, OutputDir: filepath.Join(aliasRoot, ".disc-rip-789", "library")}, &fakeDriveManager{}, &fakeMKV{}, &fakeCatalog{}, fakeVerifier{})
+	svcAlias := New(Config{StagingDir: realRoot, OutputDir: aliasRoot}, &fakeDriveManager{}, &fakeMKV{}, &fakeCatalog{}, fakeVerifier{})
 	defer svcLib.Shutdown()
 	defer svcAlias.Shutdown()
 	if n, errs := svcLib.CleanupStaleStaging(); len(errs) != 0 || n != 1 {
@@ -140,6 +141,9 @@ func TestCleanupStaleStagingSafetySymlinksAndOverlap(t *testing.T) {
 	}
 	if _, err := os.Stat(libSentinel); err != nil {
 		t.Fatalf("library sentinel removed: %v", err)
+	}
+	if _, err := os.Stat(aliasSentinel); err != nil {
+		t.Fatalf("alias sentinel removed: %v", err)
 	}
 }
 
