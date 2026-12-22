@@ -86,6 +86,7 @@ func (r *ExecRunner) Info(ctx context.Context, dev string) (InfoResult, error) {
 	base := r.baseCmd()
 	args := append(base[1:], "-r", "--noscan", "--minlength=0", "info", "dev:"+dev)
 	cmd := exec.CommandContext(ctx, base[0], args...)
+	configureProcessGroup(cmd)
 	if err := r.applyConfigEnv(cmd); err != nil {
 		return InfoResult{}, err
 	}
@@ -106,6 +107,7 @@ func (r *ExecRunner) ExtractMKV(ctx context.Context, dev string, titleIndex int,
 		"mkv", "dev:"+dev, strconv.Itoa(titleIndex), stagingDir,
 	)
 	cmd := exec.CommandContext(ctx, base[0], args...)
+	configureProcessGroup(cmd)
 	if err := r.applyConfigEnv(cmd); err != nil {
 		return "", err
 	}

@@ -80,9 +80,14 @@ type Service struct {
 	activeOpID    uint64
 	cancelledOpID uint64
 	activeCancel  context.CancelFunc
-	subscribers   map[chan model.AppState]struct{}
-	dvdAliases    map[string][]int
-	discHistory   map[string]*discRipHistory
+	subscribers      map[chan model.AppState]struct{}
+	dvdAliases       map[string][]int
+	discHistory      map[string]*discRipHistory
+	activeStaging    map[string]struct{}
+	pendingCleanups  map[string]struct{}
+	cleanupSleep     func(time.Duration)
+	removeStagingFn  func(string) error
+	isStagingInUseFn func(string) bool
 }
 
 func (s *Service) nextScanIDLocked() string {
@@ -118,8 +123,10 @@ func New(cfg Config, dm drive.Manager, mk makemkv.Runner, cat catalog.Client, ve
 		baseCtx:     baseCtx,
 		baseCancel:  baseCancel,
 		instanceID:  instID,
-		subscribers: make(map[chan model.AppState]struct{}),
-		discHistory: make(map[string]*discRipHistory),
+		subscribers:     make(map[chan model.AppState]struct{}),
+		discHistory:     make(map[string]*discRipHistory),
+		activeStaging:   make(map[string]struct{}),
+		pendingCleanups: make(map[string]struct{}),
 		state: model.AppState{
 			Version:    cfg.Version,
 			InstanceID: instID,
@@ -183,6 +190,7 @@ func (s *Service) WaitWorkers(ctx context.Context) error {
 func (s *Service) Shutdown() {
 	s.BeginShutdown()
 	s.workers.Wait()
+	s.RetryPendingCleanups()
 }
 
 // SetDVDReader overrides the DVD IFO reader (used in unit tests).
@@ -314,6 +322,7 @@ func (s *Service) StartWatcher(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
+		s.RetryPendingCleanups()
 		s.mu.RLock()
 		phase := s.state.Phase
 		autoScan := s.state.AutoScan
@@ -1674,6 +1683,7 @@ func (s *Service) Extract(ctx context.Context, req model.ExtractRequest) error {
 	go func() {
 		defer s.workers.Done()
 		defer func() {
+			s.RetryPendingCleanups()
 			s.mu.Lock()
 			if s.activeOpID == opID {
 				s.activeCancel = nil
@@ -1772,82 +1782,91 @@ func (s *Service) Extract(ctx context.Context, req model.ExtractRequest) error {
 				recordFailure(job, err)
 				continue
 			}
-			staging, err := os.MkdirTemp(s.cfg.StagingDir, ".disc-rip-*")
-			if err != nil {
-				recordFailure(job, err)
-				continue
-			}
 
-			s.addLog("Extracting MakeMKV title %d -> %s", mkvIndex, job.rel)
-			out, err := s.mkv.ExtractMKV(extCtx, scan.Device, mkvIndex, staging, func(_, totPct float64, phaseMsg string) {
-				overall := (float64(idx)*100.0 + totPct) / float64(len(jobs))
-				s.mu.Lock()
-				s.state.Progress.TitlePercent = totPct
-				s.state.Progress.TotalPercent = overall
-				if phaseMsg != "" {
-					s.state.Message = fmt.Sprintf("(%d/%d) %s — %.1f%%", idx+1, len(jobs), job.label, totPct)
+			type jobOutcome int
+			const (
+				outcomeOK jobOutcome = iota
+				outcomeFailed
+				outcomeCancelled
+				outcomeSwapError
+			)
+
+			outcome, jobErr := func() (jobOutcome, error) {
+				staging, err := os.MkdirTemp(s.cfg.StagingDir, stagingDirPrefix+"*")
+				if err != nil {
+					return outcomeFailed, err
 				}
-				s.broadcastLocked()
-				s.mu.Unlock()
-			})
+				s.markActiveStaging(staging)
+				releaseLock, _ := lockStagingDir(staging)
+				defer s.cleanupStaging(staging, releaseLock)
 
-			// Check disc swap after rip completes.
-			if fresh, refErr := s.drives.RefreshAfterEvent(extCtx, scan.Device, curSeq, scan.FSUUID); refErr != nil {
-				os.RemoveAll(staging)
-				s.failExtractionAndNotify(opID, extCtx, scan, "Discarded output: %v", refErr)
-				return
-			} else if fresh != nil {
-				curSeq = fresh.DiskSeq
-				scan.DiskSeq = fresh.DiskSeq
-			}
-
-			if err != nil {
-				os.RemoveAll(staging)
-				if extCtx.Err() != nil {
-					s.failState(opID, "Extraction cancelled.")
-					return
-				}
-				recordFailure(job, err)
-				continue
-			}
-			if err := makemkv.ValidateExtractionOutput(out); err != nil {
-				os.RemoveAll(staging)
-				recordFailure(job, err)
-				continue
-			}
-
-			mkvFile, err := findSingleMKV(staging)
-			if err != nil {
-				os.RemoveAll(staging)
-				recordFailure(job, err)
-				continue
-			}
-			if s.verifier != nil {
-				if err := s.verifier.Verify(extCtx, mkvFile, job.title); err != nil {
-					os.RemoveAll(staging)
-					if extCtx.Err() != nil {
-						s.failState(opID, "Extraction cancelled.")
-						return
+				s.addLog("Extracting MakeMKV title %d -> %s", mkvIndex, job.rel)
+				out, err := s.mkv.ExtractMKV(extCtx, scan.Device, mkvIndex, staging, func(_, totPct float64, phaseMsg string) {
+					overall := (float64(idx)*100.0 + totPct) / float64(len(jobs))
+					s.mu.Lock()
+					s.state.Progress.TitlePercent = totPct
+					s.state.Progress.TotalPercent = overall
+					if phaseMsg != "" {
+						s.state.Message = fmt.Sprintf("(%d/%d) %s — %.1f%%", idx+1, len(jobs), job.label, totPct)
 					}
-					recordFailure(job, fmt.Errorf("verification failed: %w", err))
-					continue
+					s.broadcastLocked()
+					s.mu.Unlock()
+				})
+
+				if extCtx.Err() != nil {
+					return outcomeCancelled, extCtx.Err()
 				}
-			}
-			if extCtx.Err() != nil {
-				os.RemoveAll(staging)
+
+				// Check disc swap after rip completes.
+				if fresh, refErr := s.drives.RefreshAfterEvent(extCtx, scan.Device, curSeq, scan.FSUUID); refErr != nil {
+					return outcomeSwapError, refErr
+				} else if fresh != nil {
+					curSeq = fresh.DiskSeq
+					scan.DiskSeq = fresh.DiskSeq
+				}
+
+				if err != nil {
+					return outcomeFailed, err
+				}
+				if err := makemkv.ValidateExtractionOutput(out); err != nil {
+					return outcomeFailed, err
+				}
+
+				mkvFile, err := findSingleMKV(staging)
+				if err != nil {
+					return outcomeFailed, err
+				}
+				if s.verifier != nil {
+					if err := s.verifier.Verify(extCtx, mkvFile, job.title); err != nil {
+						if extCtx.Err() != nil {
+							return outcomeCancelled, extCtx.Err()
+						}
+						return outcomeFailed, fmt.Errorf("verification failed: %w", err)
+					}
+				}
+				if extCtx.Err() != nil {
+					return outcomeCancelled, extCtx.Err()
+				}
+				if err := plex.PublishContext(extCtx, s.cfg.OutputDir, mkvFile, job.rel); err != nil {
+					if extCtx.Err() != nil {
+						return outcomeCancelled, extCtx.Err()
+					}
+					return outcomeFailed, err
+				}
+				return outcomeOK, nil
+			}()
+
+			switch outcome {
+			case outcomeCancelled:
 				s.failState(opID, "Extraction cancelled.")
 				return
-			}
-			if err := plex.PublishContext(extCtx, s.cfg.OutputDir, mkvFile, job.rel); err != nil {
-				os.RemoveAll(staging)
-				if extCtx.Err() != nil {
-					s.failState(opID, "Extraction cancelled.")
-					return
-				}
-				recordFailure(job, err)
+			case outcomeSwapError:
+				s.failExtractionAndNotify(opID, extCtx, scan, "Discarded output: %v", jobErr)
+				return
+			case outcomeFailed:
+				recordFailure(job, jobErr)
 				continue
 			}
-			os.RemoveAll(staging)
 
 			s.addLog("Saved %s", job.dest)
 			hadOutcome = true

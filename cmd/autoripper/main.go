@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -216,6 +217,15 @@ func main() {
 		Notifier:     notifier,
 	}, dm, mk, cat, ver)
 
+	if removed, errs := svc.CleanupStaleStaging(); removed > 0 || len(errs) > 0 {
+		if removed > 0 {
+			log.Printf("Cleaned up %d leftover staging director(y/ies)", removed)
+		}
+		for _, cleanErr := range errs {
+			log.Printf("Warning: leftover staging cleanup failed: %v", cleanErr)
+		}
+	}
+
 	go svc.StartWatcher(ctx)
 
 	srv := &http.Server{
@@ -228,13 +238,23 @@ func main() {
 	go func() {
 		defer close(shutdownDone)
 		<-ctx.Done()
-		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		shutCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		defer cancel()
 		svc.BeginShutdown()
-		_ = srv.Shutdown(shutCtx)
-		if err := svc.WaitWorkers(shutCtx); err != nil {
-			log.Printf("Warning: timed out waiting for background workers during shutdown: %v", err)
-		}
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_ = srv.Shutdown(shutCtx)
+		}()
+		go func() {
+			defer wg.Done()
+			if err := svc.WaitWorkers(shutCtx); err != nil {
+				log.Printf("Warning: timed out waiting for background workers during shutdown: %v", err)
+			}
+		}()
+		wg.Wait()
+		svc.RetryPendingCleanups()
 	}()
 
 	log.Printf("AutoRipper %s listening on http://%s (output=%s, auto-scan=%v, auto-eject=%v)",

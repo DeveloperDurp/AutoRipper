@@ -1,0 +1,331 @@
+package service
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"gitlab.durp.info/durfy/apps/autoripper/internal/makemkv"
+	"gitlab.durp.info/durfy/apps/autoripper/internal/model"
+)
+
+func TestCleanupStaleStagingRemovesOrphansAndPreservesSafety(t *testing.T) {
+	outDir := t.TempDir()
+	stagingDir := t.TempDir()
+	outsideDir := t.TempDir()
+	outsideSentinel := filepath.Join(outsideDir, "keep.mkv")
+	if err := os.WriteFile(outsideSentinel, []byte("precious"), 0o644); err != nil {
+		t.Fatalf("write outside sentinel: %v", err)
+	}
+
+	// Leftover orphan dirs in stagingDir and outDir (including empty, non-empty, and read-only).
+	orphanEmpty := filepath.Join(stagingDir, ".disc-rip-10001")
+	orphanWithMKV := filepath.Join(stagingDir, ".disc-rip-10002")
+	orphanInOut := filepath.Join(outDir, ".disc-rip-10003")
+	orphanReadOnly := filepath.Join(stagingDir, ".disc-rip-10004")
+	for _, d := range []string{orphanEmpty, orphanWithMKV, orphanInOut, orphanReadOnly} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(orphanWithMKV, "title_t00.mkv"), []byte("partial"), 0o644); err != nil {
+		t.Fatalf("write partial mkv: %v", err)
+	}
+	roSub := filepath.Join(orphanReadOnly, "sub")
+	if err := os.MkdirAll(roSub, 0o700); err != nil {
+		t.Fatalf("mkdir roSub: %v", err)
+	}
+	roFile := filepath.Join(roSub, "locked.mkv")
+	if err := os.WriteFile(roFile, []byte("partial"), 0o400); err != nil {
+		t.Fatalf("write roFile: %v", err)
+	}
+	if err := os.Chmod(roSub, 0o500); err != nil {
+		t.Fatalf("chmod roSub: %v", err)
+	}
+	if err := os.Chmod(orphanReadOnly, 0o500); err != nil {
+		t.Fatalf("chmod orphanReadOnly: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(orphanReadOnly, 0o700)
+		_ = os.Chmod(roSub, 0o700)
+	})
+
+	// Entries that MUST NOT be deleted.
+	unrelatedMovie := filepath.Join(outDir, "The Matrix")
+	unrelatedHidden := filepath.Join(outDir, ".plex")
+	nonNumericDir := filepath.Join(stagingDir, ".disc-rip-abc")
+	regularFile := filepath.Join(stagingDir, ".disc-rip-20001")
+	symlinkDir := filepath.Join(stagingDir, ".disc-rip-20002")
+	activeDir := filepath.Join(stagingDir, ".disc-rip-20003")
+	procBusyDir := filepath.Join(stagingDir, ".disc-rip-20004")
+	lockedDir := filepath.Join(stagingDir, ".disc-rip-20005")
+	for _, d := range []string{unrelatedMovie, unrelatedHidden, nonNumericDir, activeDir, procBusyDir, lockedDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	if err := os.WriteFile(regularFile, []byte("keep"), 0o644); err != nil {
+		t.Fatalf("write regular file: %v", err)
+	}
+	if err := os.Symlink(outsideDir, symlinkDir); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	unlockLocked, busy := lockStagingDir(lockedDir)
+	if busy {
+		t.Fatal("expected initial flock on lockedDir to succeed")
+	}
+	defer unlockLocked()
+
+	svc := New(Config{OutputDir: outDir, StagingDir: stagingDir}, &fakeDriveManager{}, &fakeMKV{}, &fakeCatalog{}, fakeVerifier{})
+	defer svc.Shutdown()
+	svc.cleanupSleep = func(time.Duration) {}
+	svc.markActiveStaging(activeDir)
+	svc.isStagingInUseFn = func(p string) bool {
+		return filepath.Clean(p) == filepath.Clean(procBusyDir)
+	}
+
+	removed, errs := svc.CleanupStaleStaging()
+	if len(errs) != 0 {
+		t.Fatalf("unexpected cleanup errors: %v", errs)
+	}
+	wantRemoved := 4
+	if runtime.GOOS != "linux" {
+		// On non-Linux, lockStagingDir is a no-op so lockedDir is also eligible.
+		wantRemoved = 5
+	}
+	if removed != wantRemoved {
+		t.Fatalf("CleanupStaleStaging removed %d, want %d", removed, wantRemoved)
+	}
+
+	for _, gone := range []string{orphanEmpty, orphanWithMKV, orphanInOut, orphanReadOnly} {
+		if _, err := os.Lstat(gone); !os.IsNotExist(err) {
+			t.Fatalf("expected orphan %s to be removed, stat err=%v", gone, err)
+		}
+	}
+	for _, keep := range []string{unrelatedMovie, unrelatedHidden, nonNumericDir, regularFile, symlinkDir, outsideSentinel, activeDir, procBusyDir} {
+		if _, err := os.Lstat(keep); err != nil {
+			t.Fatalf("expected %s to remain untouched, stat err=%v", keep, err)
+		}
+	}
+	if runtime.GOOS == "linux" {
+		if _, err := os.Lstat(lockedDir); err != nil {
+			t.Fatalf("expected flock-locked %s to be skipped, stat err=%v", lockedDir, err)
+		}
+		// Once unlocked, a subsequent cleanup removes it.
+		unlockLocked()
+		removed2, errs2 := svc.CleanupStaleStaging()
+		if len(errs2) != 0 || removed2 != 1 {
+			t.Fatalf("expected 1 removal after unlock, got removed=%d errs=%v", removed2, errs2)
+		}
+		if _, err := os.Lstat(lockedDir); !os.IsNotExist(err) {
+			t.Fatalf("expected %s to be removed after unlock, err=%v", lockedDir, err)
+		}
+	}
+}
+
+func TestRemoveStagingDirDoesNotFollowSymlinkChildren(t *testing.T) {
+	outside := t.TempDir()
+	sentinel := filepath.Join(outside, "do-not-delete.txt")
+	if err := os.WriteFile(sentinel, []byte("safe"), 0o644); err != nil {
+		t.Fatalf("write sentinel: %v", err)
+	}
+
+	staging := filepath.Join(t.TempDir(), ".disc-rip-99999")
+	if err := os.MkdirAll(staging, 0o700); err != nil {
+		t.Fatalf("mkdir staging: %v", err)
+	}
+	if err := os.Symlink(outside, filepath.Join(staging, "link")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	if err := removeTreeWithoutOpenDirFD(staging); err != nil {
+		t.Fatalf("removeTreeWithoutOpenDirFD failed: %v", err)
+	}
+	if _, err := os.Lstat(staging); !os.IsNotExist(err) {
+		t.Fatalf("expected staging dir removed, err=%v", err)
+	}
+	if _, err := os.Stat(sentinel); err != nil {
+		t.Fatalf("expected symlink target sentinel untouched, err=%v", err)
+	}
+}
+
+func TestExtractCleansUpStagingOnSuccessFailureCancelAndRetriesPending(t *testing.T) {
+	assertNoStagingDirs := func(t *testing.T, dir string) {
+		t.Helper()
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatalf("readdir %s: %v", dir, err)
+		}
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), stagingDirPrefix) {
+				t.Fatalf("unexpected leftover staging dir %q in %s", e.Name(), dir)
+			}
+		}
+	}
+
+	t.Run("success removes staging dir", func(t *testing.T) {
+		outDir := t.TempDir()
+		dm := &fakeDriveManager{
+			props: model.DriveProps{Device: "/dev/sr0", DiskSeq: "1", FSUUID: "u-s1", FSLabel: "MOVIE", IsBluRay: true, HasMedia: true},
+		}
+		mk := &fakeMKV{
+			info: makemkv.InfoResult{
+				Label:  "MOVIE",
+				Medium: "Blu-ray disc",
+				Titles: []model.Title{{Number: 0, Seconds: 3600}},
+			},
+		}
+		svc := New(Config{OutputDir: outDir, AutoEject: false}, dm, mk, &fakeCatalog{}, fakeVerifier{})
+		defer svc.Shutdown()
+		if err := svc.Scan(context.Background(), ""); err != nil {
+			t.Fatalf("Scan failed: %v", err)
+		}
+		if err := svc.Extract(context.Background(), model.ExtractRequest{
+			ScanID: svc.State().Scan.ScanID,
+			Items:  []model.ExtractItem{{TitleNumber: 0, Kind: "MainMovie", Media: "Clean Movie"}},
+		}); err != nil {
+			t.Fatalf("Extract failed: %v", err)
+		}
+		if err := svc.WaitWorkers(context.Background()); err != nil {
+			t.Fatalf("WaitWorkers: %v", err)
+		}
+		if st := svc.State(); st.Phase != "done" {
+			t.Fatalf("expected done phase, got %q (%s)", st.Phase, st.Message)
+		}
+		assertNoStagingDirs(t, outDir)
+	})
+
+	t.Run("cancelled extraction removes staging dir created during rip", func(t *testing.T) {
+		outDir := t.TempDir()
+		dm := &fakeDriveManager{
+			props: model.DriveProps{Device: "/dev/sr0", DiskSeq: "1", FSUUID: "u-s2", FSLabel: "MOVIE", IsBluRay: true, HasMedia: true},
+		}
+		started := make(chan struct{})
+		mk := &stagingWritingCancelMKV{started: started}
+		svc := New(Config{OutputDir: outDir, AutoEject: false}, dm, mk, &fakeCatalog{}, fakeVerifier{})
+		defer svc.Shutdown()
+		if err := svc.Scan(context.Background(), ""); err != nil {
+			t.Fatalf("Scan failed: %v", err)
+		}
+		if err := svc.Extract(context.Background(), model.ExtractRequest{
+			ScanID: svc.State().Scan.ScanID,
+			Items:  []model.ExtractItem{{TitleNumber: 0, Kind: "MainMovie", Media: "Cancel Movie"}},
+		}); err != nil {
+			t.Fatalf("Extract failed: %v", err)
+		}
+		<-started
+		svc.Cancel()
+		if err := svc.WaitWorkers(context.Background()); err != nil {
+			t.Fatalf("WaitWorkers: %v", err)
+		}
+		assertNoStagingDirs(t, outDir)
+	})
+
+	t.Run("transient removal failure is logged and retried by watcher", func(t *testing.T) {
+		outDir := t.TempDir()
+		dm := &fakeDriveManager{
+			props: model.DriveProps{Device: "/dev/sr0", DiskSeq: "1", FSUUID: "u-s3", FSLabel: "MOVIE", IsBluRay: true, HasMedia: true},
+		}
+		mk := &fakeMKV{
+			info: makemkv.InfoResult{
+				Label:  "MOVIE",
+				Medium: "Blu-ray disc",
+				Titles: []model.Title{{Number: 0, Seconds: 3600}},
+			},
+		}
+		svc := New(Config{OutputDir: outDir, AutoEject: false, AutoScan: false, PollInterval: 15 * time.Millisecond}, dm, mk, &fakeCatalog{}, fakeVerifier{})
+		defer svc.Shutdown()
+
+		// Fail the first two removal attempts (per-job cleanup + end-of-extract retry),
+		// then allow removal on the watcher's background retry.
+		var attempts atomic.Int32
+		var mu sync.Mutex
+		var seenPath string
+		svc.removeStagingFn = func(p string) error {
+			mu.Lock()
+			seenPath = p
+			mu.Unlock()
+			if attempts.Add(1) <= 2 {
+				return errors.New("simulated EBUSY")
+			}
+			return removeStagingDir(p, func(time.Duration) {})
+		}
+
+		if err := svc.Scan(context.Background(), ""); err != nil {
+			t.Fatalf("Scan failed: %v", err)
+		}
+		if err := svc.Extract(context.Background(), model.ExtractRequest{
+			ScanID: svc.State().Scan.ScanID,
+			Items:  []model.ExtractItem{{TitleNumber: 0, Kind: "MainMovie", Media: "Retry Movie"}},
+		}); err != nil {
+			t.Fatalf("Extract failed: %v", err)
+		}
+		if err := svc.WaitWorkers(context.Background()); err != nil {
+			t.Fatalf("WaitWorkers: %v", err)
+		}
+
+		// Warning must be surfaced in logs rather than silently ignored.
+		foundWarn := false
+		for _, line := range svc.State().Logs {
+			if strings.Contains(line, "failed to remove staging directory") {
+				foundWarn = true
+				break
+			}
+		}
+		if !foundWarn {
+			t.Fatalf("expected staging cleanup warning in logs, got %v", svc.State().Logs)
+		}
+		mu.Lock()
+		stagingPath := seenPath
+		mu.Unlock()
+		if _, err := os.Stat(stagingPath); err != nil {
+			t.Fatalf("expected staging dir to still exist before watcher retry, err=%v", err)
+		}
+
+		watchCtx, watchCancel := context.WithCancel(context.Background())
+		watchDone := make(chan struct{})
+		go func() {
+			defer close(watchDone)
+			svc.StartWatcher(watchCtx)
+		}()
+
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := os.Lstat(stagingPath); os.IsNotExist(err) {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		watchCancel()
+		<-watchDone
+
+		assertNoStagingDirs(t, outDir)
+	})
+}
+
+type stagingWritingCancelMKV struct {
+	started chan struct{}
+}
+
+func (m *stagingWritingCancelMKV) Info(_ context.Context, _ string) (makemkv.InfoResult, error) {
+	return makemkv.InfoResult{
+		Label:  "MOVIE",
+		Medium: "Blu-ray disc",
+		Titles: []model.Title{{Number: 0, Seconds: 3600}},
+	}, nil
+}
+
+func (m *stagingWritingCancelMKV) ExtractMKV(ctx context.Context, _ string, _ int, staging string, _ makemkv.ProgressFunc) (string, error) {
+	_ = os.WriteFile(filepath.Join(staging, "partial.mkv"), []byte("partial-data"), 0o644)
+	close(m.started)
+	<-ctx.Done()
+	return "", ctx.Err()
+}
