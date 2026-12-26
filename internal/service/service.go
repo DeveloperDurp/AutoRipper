@@ -279,23 +279,25 @@ func (s *Service) broadcastLocked() {
 			case <-ch:
 			default:
 			}
-			select {
-			case ch <- snap:
-			default:
-			}
+			ch <- snap // Only the lock holder can send, and the drain made room.
 		}
 	}
 }
 
 func (s *Service) addLog(format string, args ...any) {
-	line := fmt.Sprintf("[%s] %s", time.Now().Format("15:04:05"), fmt.Sprintf(format, args...))
+	msg := fmt.Sprintf(format, args...)
 	s.mu.Lock()
+	s.addLogLocked(msg)
+	s.mu.Unlock()
+}
+
+func (s *Service) addLogLocked(msg string) {
+	line := fmt.Sprintf("[%s] %s", time.Now().Format("15:04:05"), msg)
 	s.state.Logs = append(s.state.Logs, line)
 	if len(s.state.Logs) > 200 {
 		s.state.Logs = s.state.Logs[len(s.state.Logs)-200:]
 	}
 	s.broadcastLocked()
-	s.mu.Unlock()
 }
 
 func isBusyPhase(phase string) bool {
@@ -314,6 +316,7 @@ func (s *Service) StartWatcher(ctx context.Context) {
 	ticker := time.NewTicker(s.cfg.PollInterval)
 	defer ticker.Stop()
 
+	var lastProbeError string
 	checkOnce := func() {
 		if ctx.Err() != nil {
 			return
@@ -331,13 +334,28 @@ func (s *Service) StartWatcher(ctx context.Context) {
 			return
 		}
 		props, err := s.drives.Detect(ctx, s.cfg.RequestedDev)
-		if err != nil {
-			if ctx.Err() != nil {
-				return
+		if ctx.Err() != nil {
+			return
+		}
+		unchangedLocked := func() bool {
+			return s.scanSeq == startSeq && s.activeOpID == startOpID && !isBusyPhase(s.state.Phase)
+		}
+		if err != nil && !errors.Is(err, drive.ErrNoDisc) && !errors.Is(err, drive.ErrTrayOpen) {
+			if msg := err.Error(); msg != lastProbeError {
+				s.mu.Lock()
+				if unchangedLocked() {
+					lastProbeError = msg
+					s.addLogLocked("Drive detection failed: " + msg)
+				}
+				s.mu.Unlock()
 			}
+			return
+		}
+		lastProbeError = ""
+		if err != nil {
 			if lastKey != "" {
 				s.mu.Lock()
-				if s.scanSeq == startSeq && s.activeOpID == startOpID && !isBusyPhase(s.state.Phase) {
+				if unchangedLocked() {
 					s.lastSeenKey = ""
 					if s.state.Phase == "ready" || s.state.Phase == "done" || s.state.Phase == "error" || s.state.Scan != nil {
 						s.scanSeq++
@@ -359,7 +377,7 @@ func (s *Service) StartWatcher(ctx context.Context) {
 				s.startAutoScanIfUnchanged(startSeq, startOpID, key, props.Device)
 			} else {
 				s.mu.Lock()
-				if s.scanSeq != startSeq || s.activeOpID != startOpID || isBusyPhase(s.state.Phase) {
+				if !unchangedLocked() {
 					s.mu.Unlock()
 					return
 				}
@@ -389,13 +407,12 @@ func (s *Service) StartWatcher(ctx context.Context) {
 }
 
 // startAutoScanIfUnchanged atomically verifies that neither scanSeq nor activeOpID changed
-// since the watcher probe began, reserves the scan, updates watcher metadata, and launches
-// the background worker — all within a single write-locked transaction.
-func (s *Service) startAutoScanIfUnchanged(startSeq, startOpID uint64, key, dev string) bool {
+// since the watcher probe began before reserving the scan and updating watcher metadata.
+func (s *Service) startAutoScanIfUnchanged(startSeq, startOpID uint64, key, dev string) {
 	s.mu.Lock()
 	if s.shuttingDown || isBusyPhase(s.state.Phase) || s.scanSeq != startSeq || s.activeOpID != startOpID {
 		s.mu.Unlock()
-		return false
+		return
 	}
 	scanCtx, cancel, opID := s.reserveScanLocked(s.baseCtx, true)
 	s.lastSeenKey = key
@@ -406,7 +423,6 @@ func (s *Service) startAutoScanIfUnchanged(startSeq, startOpID uint64, key, dev 
 		defer s.workers.Done()
 		_ = s.runScan(scanCtx, cancel, opID, "")
 	}()
-	return true
 }
 
 // StartScan validates that no operation is in progress and launches a disc scan in the
@@ -472,15 +488,17 @@ func (s *Service) reserveScanLocked(parentCtx context.Context, trackWorker bool)
 	return scanCtx, cancel, opID
 }
 
+func (s *Service) finishOperation(opID uint64, cancel context.CancelFunc) {
+	s.mu.Lock()
+	if s.activeOpID == opID {
+		s.activeCancel = nil
+	}
+	s.mu.Unlock()
+	cancel()
+}
+
 func (s *Service) runScan(scanCtx context.Context, cancel context.CancelFunc, opID uint64, overrideTitle string) error {
-	defer func() {
-		s.mu.Lock()
-		if s.activeOpID == opID {
-			s.activeCancel = nil
-		}
-		s.mu.Unlock()
-		cancel()
-	}()
+	defer s.finishOperation(opID, cancel)
 
 	props, err := s.drives.Detect(scanCtx, s.cfg.RequestedDev)
 	if err != nil {
@@ -505,14 +523,21 @@ func (s *Service) runScan(scanCtx context.Context, cancel context.CancelFunc, op
 	}
 
 	s.applyCatalog(scanCtx, scan, overrideTitle, 0)
-	if scanCtx.Err() != nil {
-		s.failState(opID, "Scan cancelled.")
-		return scanCtx.Err()
-	}
 
 	s.mu.Lock()
-	if s.activeOpID == opID {
-		s.activeCancel = nil
+	if s.activeOpID != opID {
+		s.mu.Unlock()
+		return errors.New("disc state changed during scan")
+	}
+	s.activeCancel = nil
+	// Cancel and BeginShutdown record their intent before cancelling the context.
+	if err := scanCtx.Err(); err != nil || s.cancelledOpID == opID || s.shuttingDown {
+		s.mu.Unlock()
+		s.failState(opID, "Scan cancelled.")
+		if err == nil {
+			return context.Canceled
+		}
+		return err
 	}
 	scan.ScanID = s.nextScanIDLocked()
 	s.dvdAliases = aliases
@@ -569,38 +594,25 @@ func (s *Service) readDiscMetadata(ctx context.Context, props model.DriveProps) 
 					warnings = append(warnings, fmt.Sprintf("Direct DVD IFO read fell back to MakeMKV: %v", err))
 				}
 				s.addLog("Scanning %s with MakeMKV...", props.Device)
-				info, err2 := s.mkv.Info(ctx, props.Device)
-				if err2 != nil {
-					readErr = err2
-				} else {
-					if info.Label != "" {
-						if label != "" && label != info.Label && alt == "" {
-							alt = label
-						}
-						label = info.Label
-					}
-					if info.AltLabel != "" && alt == "" {
-						alt = info.AltLabel
-					}
-					medium, gid, titles, warnings = info.Medium, info.GlobalDiscID, info.Titles, append(warnings, info.Warnings...)
-				}
 			}
 		} else {
 			s.addLog("Scanning %s with MakeMKV (this may take ~30–60s on Blu-ray)...", props.Device)
-			info, err2 := s.mkv.Info(ctx, props.Device)
-			if err2 != nil {
-				readErr = err2
-			} else {
+		}
+		if !nativeDVD {
+			var info makemkv.InfoResult
+			info, readErr = s.mkv.Info(ctx, props.Device)
+			if readErr == nil {
 				if info.Label != "" {
-					if label != "" && label != info.Label {
+					if label != "" && label != info.Label && (!props.IsDVD || alt == "") {
 						alt = label
 					}
 					label = info.Label
 				}
-				if info.AltLabel != "" && alt == "" {
+				if alt == "" {
 					alt = info.AltLabel
 				}
-				medium, gid, titles, warnings = info.Medium, info.GlobalDiscID, info.Titles, info.Warnings
+				medium, gid, titles = info.Medium, info.GlobalDiscID, info.Titles
+				warnings = append(warnings, info.Warnings...)
 			}
 		}
 
@@ -618,7 +630,10 @@ func (s *Service) readDiscMetadata(ctx context.Context, props model.DriveProps) 
 		}
 		if fresh != nil {
 			props = *fresh
-			if nativeDVD && attempt == 0 {
+			if nativeDVD {
+				if attempt == 1 {
+					break
+				}
 				s.addLog("Drive event during DVD IFO read; rescanning once...")
 				continue
 			}
@@ -668,15 +683,17 @@ func (s *Service) Relookup(ctx context.Context, queryTitle string, seasonOverrid
 	s.applyCatalog(ctx, scanCopy, queryTitle, seasonOverride)
 
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if s.scanSeq != origSeq || s.activeOpID != origOpID || s.state.Scan == nil || isBusyPhase(s.state.Phase) {
-		s.mu.Unlock()
 		return errors.New("disc state changed during catalog lookup")
 	}
 	scanCopy.ScanID = s.nextScanIDLocked()
 	s.state.Scan = scanCopy
 	s.state.Message = fmt.Sprintf("Updated suggestions for %q", scanCopy.QueryTitle)
 	s.broadcastLocked()
-	s.mu.Unlock()
 	return nil
 }
 
@@ -1653,14 +1670,7 @@ func (s *Service) Extract(ctx context.Context, req model.ExtractRequest) error {
 
 	go func() {
 		defer s.workers.Done()
-		defer func() {
-			s.mu.Lock()
-			if s.activeOpID == opID {
-				s.activeCancel = nil
-			}
-			s.mu.Unlock()
-			cancel()
-		}()
+		defer s.finishOperation(opID, cancel)
 
 		var dvdScan []model.Title
 		var skippedItems []confirmedTitle
@@ -2070,18 +2080,19 @@ func (s *Service) Eject(ctx context.Context) error {
 
 	restore := func() {
 		s.mu.Lock()
-		if s.state.Phase == "ejecting" {
-			s.state.Phase = prevPhase
-			s.state.Message = prevMsg
-			s.broadcastLocked()
-		}
+		s.state.Phase = prevPhase
+		s.state.Message = prevMsg
+		s.broadcastLocked()
 		s.mu.Unlock()
 	}
 
 	if dev == "" {
-		if props, err := s.drives.Detect(ctx, s.cfg.RequestedDev); err == nil {
-			dev = props.Device
+		props, err := s.drives.Detect(ctx, s.cfg.RequestedDev)
+		if err != nil {
+			restore()
+			return err
 		}
+		dev = props.Device
 	}
 	if dev == "" {
 		restore()
