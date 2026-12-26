@@ -56,7 +56,7 @@ Compiled Go web service that automatically detects inserted DVDs and Blu-rays, i
 | `AUTORIPPER_ADDR` | `:8080` | HTTP listen address |
 | `AUTORIPPER_ALLOWED_HOSTS` | *(empty)* | Extra trusted `Host` names (comma-separated, e.g. reverse-proxy FQDN); literal IPs, `localhost`, and OS hostname are always allowed |
 | `AUTORIPPER_OUTPUT` | `~/Videos` (`/output` in container) | Plex media library root |
-| `AUTORIPPER_STAGING` | *(same as output)* | Temporary MakeMKV staging directory |
+| `AUTORIPPER_STAGING` | *(same as output)* | Temporary MakeMKV staging directory. For Compose, use a writable path inside the container, such as `/state/staging`. |
 | `AUTORIPPER_DRIVE` | *(auto)* | Optional device path (e.g., `/dev/sr0`) |
 | `AUTORIPPER_CACHE` | `~/.cache/autoripper/thediscdb` (`/state/cache` in container) | Local TheDiscDB response cache directory |
 | `AUTORIPPER_AUTO_SCAN` | `true` | Automatically scan newly inserted discs |
