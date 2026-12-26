@@ -735,28 +735,26 @@ func (s *Service) applyCatalog(ctx context.Context, scan *model.DiscScan, overri
 	var nodes []catalog.MediaNode
 	var lookupErr error
 	if s.catalog != nil && (hint != "" || scan.GlobalDiscID != "") {
-		if scan.GlobalDiscID != "" && overrideTitle == "" {
-			if n, src, e := s.catalog.Lookup(ctx, scan.GlobalDiscID, true); e == nil && len(n) > 0 {
-				nodes, scan.CatalogSource = n, src
+		lookup := func(value string, byID bool) {
+			n, src, err := s.catalog.Lookup(ctx, value, byID)
+			if err != nil {
+				lookupErr = errors.Join(lookupErr, err)
+			} else if len(n) > 0 {
+				nodes, scan.CatalogSource, lookupErr = n, src, nil
+				if !byID {
+					hint, scan.QueryTitle = value, value
+				}
 			}
+		}
+		if scan.GlobalDiscID != "" && overrideTitle == "" {
+			lookup(scan.GlobalDiscID, true)
 		}
 		if len(nodes) == 0 && hint != "" {
-			n, src, e := s.catalog.Lookup(ctx, hint, false)
-			if e != nil {
-				lookupErr = e
-			} else if len(n) > 0 {
-				nodes, scan.CatalogSource = n, src
-			}
+			lookup(hint, false)
 		}
 		if len(nodes) == 0 && overrideTitle == "" && scan.AltLabel != "" {
-			altHint := catalog.TitleHint(scan.AltLabel)
-			if altHint != "" && !strings.EqualFold(altHint, hint) {
-				if n, src, e := s.catalog.Lookup(ctx, altHint, false); e == nil && len(n) > 0 {
-					nodes, scan.CatalogSource = n, src
-					scan.QueryTitle = altHint
-					hint = altHint
-					lookupErr = nil
-				}
+			if altHint := catalog.TitleHint(scan.AltLabel); altHint != "" && !strings.EqualFold(altHint, hint) {
+				lookup(altHint, false)
 			}
 		}
 	}
@@ -812,10 +810,7 @@ func (s *Service) applyCatalog(ctx context.Context, scan *model.DiscScan, overri
 	if needEpisodeFallback && s.catalog != nil && hint != "" && isTVContext(season, order, scan.Titles, scan.PlayAllNumber) {
 		if epLookup, ok := s.catalog.(catalog.EpisodeLookup); ok {
 			queriedEpisodeFallback = true
-			tvNodes, tvSrc, tvErr := epLookup.LookupEpisodes(ctx, hint, pickerSeason)
-			if tvErr == nil {
-				tvNodes = filterCompatibleFallbackNodes(nodes, tvNodes, pickerSeason)
-			}
+			tvNodes, tvSrc, tvErr := lookupCompatibleEpisodes(ctx, epLookup, nodes, hint, pickerSeason)
 			if tvErr == nil && len(tvNodes) > 0 {
 				if len(nodes) == 0 {
 					nodes = tvNodes
@@ -869,10 +864,7 @@ func (s *Service) applyCatalog(ctx context.Context, scan *model.DiscScan, overri
 	if !queriedEpisodeFallback && seasonEpisodesNeedSupplement(scan.SeasonEpisodes, pickerSeason, discNum, existingEps) &&
 		s.catalog != nil && hint != "" && isTVContext(season, order, scan.Titles, scan.PlayAllNumber) {
 		if epLookup, ok := s.catalog.(catalog.EpisodeLookup); ok {
-			tvNodes, tvSrc, tvErr := epLookup.LookupEpisodes(ctx, hint, pickerSeason)
-			if tvErr == nil {
-				tvNodes = filterCompatibleFallbackNodes(nodes, tvNodes, pickerSeason)
-			}
+			tvNodes, tvSrc, tvErr := lookupCompatibleEpisodes(ctx, epLookup, nodes, hint, pickerSeason)
 			if tvErr == nil && len(tvNodes) > 0 {
 				combined := make([]catalog.MediaNode, 0, len(nodes)+len(tvNodes))
 				combined = append(combined, nodes...)
@@ -1335,10 +1327,7 @@ func hasPrimaryMatch(choices catalog.Choices) bool {
 	return false
 }
 
-func filterCompatibleFallbackNodes(primary, fallback []catalog.MediaNode, season int) []catalog.MediaNode {
-	if len(primary) == 0 || len(fallback) == 0 {
-		return fallback
-	}
+func lookupCompatibleEpisodes(ctx context.Context, lookup catalog.EpisodeLookup, primary []catalog.MediaNode, title string, season int) ([]catalog.MediaNode, string, error) {
 	wantSeason := ""
 	if season > 0 {
 		wantSeason = strconv.Itoa(season)
@@ -1375,36 +1364,17 @@ func filterCompatibleFallbackNodes(primary, fallback []catalog.MediaNode, season
 			}
 		}
 	}
-	allowedYears := seasonYears
-	if len(allowedYears) == 0 {
-		allowedYears = anyTVYears
-	}
-	if len(allowedYears) == 0 {
-		// When no usable TV episodes exist yet (e.g. a disc-ID lookup whose season only has a
-		// 7-second stub), retain a unique primary TV year while still allowing movie-only fallback
-		// (where stubSeasonYears and stubAnyTVYears are both empty).
-		if len(stubSeasonYears) == 1 {
-			allowedYears = stubSeasonYears
-		} else if len(stubSeasonYears) == 0 && len(stubAnyTVYears) == 1 {
-			allowedYears = stubAnyTVYears
+	// Prefer usable entries over short stubs, then the requested season over other seasons.
+	// Movie-only hits provide no evidence for a TV premiere year.
+	for _, years := range []map[int]bool{seasonYears, anyTVYears, stubSeasonYears, stubAnyTVYears} {
+		if len(years) > 1 {
+			return nil, "error", errors.New("ambiguous primary TV premiere years")
+		}
+		for year := range years {
+			return catalog.LookupEpisodesForYear(ctx, lookup, title, season, year)
 		}
 	}
-	if len(allowedYears) == 0 {
-		return fallback
-	}
-	// If primary catalog has multiple distinct usable TV years for this context (e.g. both
-	// UK 2001 and US 2005 with valid Season 1 episodes), reject ambiguous TVMaze rematching
-	// rather than injecting the wrong namesake show.
-	if len(allowedYears) > 1 {
-		return nil
-	}
-	out := make([]catalog.MediaNode, 0, len(fallback))
-	for _, n := range fallback {
-		if n.Year == 0 || allowedYears[n.Year] {
-			out = append(out, n)
-		}
-	}
-	return out
+	return catalog.LookupEpisodesForYear(ctx, lookup, title, season, 0)
 }
 
 func seasonEpisodesNeedSupplement(eps []model.CatalogEpisode, season, discNum int, existingEps map[int]bool) bool {

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -81,12 +82,14 @@ func (c *TheDiscDBClient) Lookup(ctx context.Context, value string, byID bool) (
 	nodes, err := c.fetchLive(ctx, value, byID)
 	if err == nil {
 		if len(nodes) > 0 && c.CacheDir != "" {
-			_ = c.writeCache(value, byID, nodes)
+			if err := writeCache(c.cachePath(value, byID), ".cache-*.tmp", nodes); err != nil {
+				log.Printf("Warning: TheDiscDB cache write failed: %v", err)
+			}
 		}
 		return nodes, "live", nil
 	}
 	if c.CacheDir != "" {
-		if cached, ok := c.readCache(value, byID); ok {
+		if cached := readCache[MediaNode](c.cachePath(value, byID)); cached != nil {
 			return cached, "cache", nil
 		}
 	}
@@ -156,6 +159,9 @@ func (c *TheDiscDBClient) fetchLive(ctx context.Context, value string, byID bool
 	if len(parsed.Errors) > 0 {
 		return nil, errors.New(parsed.Errors[0].Message)
 	}
+	if parsed.Data.MediaItems.Nodes == nil {
+		return nil, errors.New("TheDiscDB response missing mediaItems.nodes array")
+	}
 	return parsed.Data.MediaItems.Nodes, nil
 }
 
@@ -168,16 +174,16 @@ func (c *TheDiscDBClient) cachePath(value string, byID bool) string {
 	return filepath.Join(c.CacheDir, hex.EncodeToString(sum[:16])+".json")
 }
 
-func (c *TheDiscDBClient) writeCache(value string, byID bool, nodes []MediaNode) error {
-	if err := os.MkdirAll(c.CacheDir, 0o755); err != nil {
+func writeCache[T any](path, pattern string, nodes []T) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
 	b, err := json.Marshal(nodes)
 	if err != nil {
 		return err
 	}
-	path := c.cachePath(value, byID)
-	f, err := os.CreateTemp(c.CacheDir, ".cache-*.tmp")
+	f, err := os.CreateTemp(dir, pattern)
 	if err != nil {
 		return err
 	}
@@ -198,14 +204,14 @@ func (c *TheDiscDBClient) writeCache(value string, byID bool, nodes []MediaNode)
 	return nil
 }
 
-func (c *TheDiscDBClient) readCache(value string, byID bool) ([]MediaNode, bool) {
-	b, err := os.ReadFile(c.cachePath(value, byID))
+func readCache[T any](path string) []T {
+	b, err := os.ReadFile(path)
 	if err != nil {
-		return nil, false
+		return nil
 	}
-	var nodes []MediaNode
+	var nodes []T
 	if err := json.Unmarshal(b, &nodes); err != nil {
-		return nil, false
+		return nil
 	}
-	return nodes, true
+	return nodes
 }

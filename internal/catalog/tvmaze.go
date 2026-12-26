@@ -1,25 +1,29 @@
 package catalog
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
-	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 const (
 	defaultTVMazeBaseURL = "https://api.tvmaze.com"
 	maxTVMazeBodyBytes   = 4 * 1024 * 1024
+	maxTVMazeCandidates  = 3
 )
 
 // EpisodeLookup is an optional fallback interface for fetching TV episode lists
@@ -50,10 +54,35 @@ func (c *CompositeClient) Lookup(ctx context.Context, value string, byID bool) (
 }
 
 func (c *CompositeClient) LookupEpisodes(ctx context.Context, title string, season int) ([]MediaNode, string, error) {
-	if c.Fallback == nil {
+	return LookupEpisodesForYear(ctx, c.Fallback, title, season, 0)
+}
+
+func (c *CompositeClient) LookupEpisodesForYear(ctx context.Context, title string, season, year int) ([]MediaNode, string, error) {
+	return LookupEpisodesForYear(ctx, c.Fallback, title, season, year)
+}
+
+// LookupEpisodesForYear lets a provider use year evidence before selecting and caching a guide.
+// Older providers are filtered after lookup as before.
+func LookupEpisodesForYear(ctx context.Context, provider EpisodeLookup, title string, season, year int) ([]MediaNode, string, error) {
+	if provider == nil {
 		return nil, "none", nil
 	}
-	return c.Fallback.LookupEpisodes(ctx, title, season)
+	if p, ok := provider.(interface {
+		LookupEpisodesForYear(context.Context, string, int, int) ([]MediaNode, string, error)
+	}); ok {
+		return p.LookupEpisodesForYear(ctx, title, season, year)
+	}
+	nodes, src, err := provider.LookupEpisodes(ctx, title, season)
+	if err != nil || year == 0 {
+		return nodes, src, err
+	}
+	var compatible []MediaNode
+	for _, n := range nodes {
+		if n.Year == 0 || n.Year == year {
+			compatible = append(compatible, n)
+		}
+	}
+	return compatible, src, nil
 }
 
 // TVMazeClient queries the public TVMaze API (no API key required) with an optional local disk cache.
@@ -76,8 +105,7 @@ func NewTVMazeClient(cacheDir string) *TVMazeClient {
 }
 
 type tvmazeSearchHit struct {
-	Score float64    `json:"score"`
-	Show  tvmazeShow `json:"show"`
+	Show tvmazeShow `json:"show"`
 }
 
 type tvmazeShow struct {
@@ -87,7 +115,6 @@ type tvmazeShow struct {
 }
 
 type tvmazeEpisode struct {
-	ID     int    `json:"id"`
 	Name   string `json:"name"`
 	Season int    `json:"season"`
 	Number int    `json:"number"`
@@ -96,29 +123,76 @@ type tvmazeEpisode struct {
 // LookupEpisodes fetches episode titles for title (optionally filtered/selected for season > 0)
 // from TVMaze, falling back to local cache on network/HTTP errors.
 func (c *TVMazeClient) LookupEpisodes(ctx context.Context, title string, season int) ([]MediaNode, string, error) {
-	title = strings.TrimSpace(title)
-	if title == "" {
-		return nil, "none", nil
-	}
-	nodes, err := c.fetchLive(ctx, title, season)
-	if err == nil {
-		if len(nodes) > 0 && c.CacheDir != "" {
-			_ = c.writeCache(title, season, nodes)
-		}
-		if len(nodes) == 0 {
-			return nil, "none", nil
-		}
-		return nodes, "tvmaze", nil
-	}
-	if c.CacheDir != "" {
-		if cached, ok := c.readCache(title, season); ok {
-			return cached, "tvmaze-cache", nil
-		}
-	}
-	return nil, "error", err
+	return c.LookupEpisodesForYear(ctx, title, season, 0)
 }
 
-func (c *TVMazeClient) fetchLive(ctx context.Context, title string, season int) ([]MediaNode, error) {
+var errAmbiguousTVMaze = errors.New("ambiguous TVMaze episode guides")
+
+// Legacy entries and guides chosen by year alone cannot resolve a yearless lookup.
+type tvmazeCachedGuide struct {
+	MediaNode
+	Unique bool `json:"tvmazeUnique,omitempty"`
+}
+
+func (g tvmazeCachedGuide) matches(query string, season, year int) bool {
+	if (year == 0 && !g.Unique) || (year > 0 && year != g.Year) {
+		return false
+	}
+	return plausibleTVMazeTitle(query, normalizeTVMazeTitle(g.Title)) && HasSeasonEpisodes([]MediaNode{g.MediaNode}, season)
+}
+
+func (c *TVMazeClient) LookupEpisodesForYear(ctx context.Context, title string, season, year int) ([]MediaNode, string, error) {
+	title = strings.TrimSpace(title)
+	query := normalizeTVMazeTitle(title)
+	if query == "" {
+		return nil, "none", nil
+	}
+	node, err := c.fetchLive(ctx, title, query, season, year)
+	if err != nil {
+		if c.CacheDir != "" && !errors.Is(err, errAmbiguousTVMaze) {
+			cached := readCache[tvmazeCachedGuide](c.cachePath(title, season, year))
+			if year > 0 && len(cached) == 0 {
+				// The original title/season key can still supply a confirmed year match.
+				cached = readCache[tvmazeCachedGuide](c.cachePath(title, season, 0))
+			}
+			if len(cached) == 1 && cached[0].matches(query, season, year) {
+				return []MediaNode{cached[0].MediaNode}, "tvmaze-cache", nil
+			}
+		}
+		return nil, "error", err
+	}
+	if node == nil {
+		return nil, "none", nil
+	}
+	if c.CacheDir != "" {
+		cache := []tvmazeCachedGuide{{MediaNode: *node, Unique: year == 0}}
+		if err := writeCache(c.cachePath(title, season, year), ".tvmaze-cache-*.tmp", cache); err != nil {
+			log.Printf("Warning: TVMaze cache write failed: %v", err)
+		}
+	}
+	return []MediaNode{*node}, "tvmaze", nil
+}
+
+// Keep Unicode for TVMaze search without changing how primary releases are grouped.
+func normalizeTVMazeTitle(s string) string {
+	return strings.Join(strings.FieldsFunc(strings.ToLower(s), func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	}), " ")
+}
+
+func plausibleTVMazeTitle(query, name string) bool {
+	return name != "" && (strings.Contains(name, query) || strings.Contains(query, name))
+}
+
+func (show tvmazeShow) year() int {
+	if len(show.Premiered) < 4 {
+		return 0
+	}
+	year, _ := strconv.Atoi(show.Premiered[:4])
+	return year
+}
+
+func (c *TVMazeClient) fetchLive(ctx context.Context, title, query string, season, year int) (*MediaNode, error) {
 	base := strings.TrimRight(c.BaseURL, "/")
 	if base == "" {
 		base = defaultTVMazeBaseURL
@@ -129,45 +203,35 @@ func (c *TVMazeClient) fetchLive(ctx context.Context, title string, season int) 
 	if err := c.getJSON(ctx, searchURL, &hits); err != nil {
 		return nil, err
 	}
-	if len(hits) == 0 {
-		return nil, nil
-	}
-
-	// Filter to plausible matches: exact case-insensitive title match first, otherwise top hit if close.
+	// Keep the first plausible title and its namesakes until an exact title takes precedence.
 	var candidates []tvmazeShow
-	lowerQuery := normalizeTitleCompare(title)
-	for _, h := range hits {
-		if h.Show.ID <= 0 || strings.TrimSpace(h.Show.Name) == "" {
+	var selected string
+	for _, hit := range hits {
+		show := hit.Show
+		name := normalizeTVMazeTitle(show.Name)
+		if show.ID <= 0 || !plausibleTVMazeTitle(query, name) {
 			continue
 		}
-		if normalizeTitleCompare(h.Show.Name) == lowerQuery {
-			candidates = append(candidates, h.Show)
+		if year > 0 && show.year() != year {
+			continue
 		}
-		if len(candidates) >= 3 {
-			break
+		if name == query && selected != query {
+			selected, candidates = query, nil
 		}
-	}
-	if len(candidates) == 0 {
-		// Fall back to the top-ranked search result only when its normalized name starts with
-		// or contains the query (avoids wildly unrelated TVMaze fuzzy matches).
-		for _, h := range hits {
-			if h.Show.ID <= 0 || strings.TrimSpace(h.Show.Name) == "" {
-				continue
-			}
-			normName := normalizeTitleCompare(h.Show.Name)
-			if strings.Contains(normName, lowerQuery) || strings.Contains(lowerQuery, normName) {
-				candidates = append(candidates, h.Show)
-				break
-			}
+		if selected == "" {
+			selected = name
+		}
+		if name == selected && len(candidates) <= maxTVMazeCandidates {
+			candidates = append(candidates, show)
 		}
 	}
-	if len(candidates) == 0 {
-		return nil, nil
+	// A fourth namesake prevents a unique choice within the episode request limit.
+	if len(candidates) > maxTVMazeCandidates {
+		return nil, errAmbiguousTVMaze
 	}
 
-	// Fetch episodes for candidate shows. When season > 0, require the candidate to actually have
-	// episodes in that season (never cache unrelated seasons under a season-specific key), and
-	// propagate fetch errors so offline cache fallback still triggers if any candidate fails.
+	// A missing season rules out a namesake. A failed request cannot.
+	var match *MediaNode
 	var lastErr error
 	for _, show := range candidates {
 		epURL := fmt.Sprintf("%s/shows/%d/episodes", base, show.ID)
@@ -180,12 +244,18 @@ func (c *TVMazeClient) fetchLive(ctx context.Context, title string, season int) 
 		if node == nil {
 			continue
 		}
-		return []MediaNode{*node}, nil
+		if match != nil {
+			return nil, errAmbiguousTVMaze
+		}
+		match = node
 	}
 	if lastErr != nil {
+		if match != nil {
+			return nil, errors.Join(errAmbiguousTVMaze, lastErr)
+		}
 		return nil, lastErr
 	}
-	return nil, nil
+	return match, nil
 }
 
 func buildTVMazeMediaNode(show tvmazeShow, eps []tvmazeEpisode, wantSeason int) *MediaNode {
@@ -220,13 +290,9 @@ func buildTVMazeMediaNode(show tvmazeShow, eps []tvmazeEpisode, wantSeason int) 
 			},
 		})
 	}
-	year := 0
-	if len(show.Premiered) >= 4 {
-		year, _ = strconv.Atoi(show.Premiered[:4])
-	}
 	return &MediaNode{
 		Title: strings.TrimSpace(show.Name),
-		Year:  year,
+		Year:  show.year(),
 		Releases: []ReleaseNode{{
 			Title: "TVMaze Episode Guide",
 			Discs: []DiscNode{{
@@ -274,53 +340,17 @@ func (c *TVMazeClient) getJSON(ctx context.Context, rawURL string, dst any) erro
 	if err != nil {
 		return err
 	}
+	if bytes.Equal(bytes.TrimSpace(body), []byte("null")) {
+		return errors.New("TVMaze returned null instead of an array")
+	}
 	return json.Unmarshal(body, dst)
 }
 
-func (c *TVMazeClient) cachePath(title string, season int) string {
+func (c *TVMazeClient) cachePath(title string, season, year int) string {
 	key := fmt.Sprintf("tvmaze:%s:s%d", strings.ToLower(strings.TrimSpace(title)), season)
+	if year > 0 {
+		key += fmt.Sprintf(":y%d", year)
+	}
 	sum := sha256.Sum256([]byte(key))
 	return filepath.Join(c.CacheDir, "tvmaze-"+hex.EncodeToString(sum[:16])+".json")
-}
-
-func (c *TVMazeClient) writeCache(title string, season int, nodes []MediaNode) error {
-	if err := os.MkdirAll(c.CacheDir, 0o755); err != nil {
-		return err
-	}
-	b, err := json.Marshal(nodes)
-	if err != nil {
-		return err
-	}
-	path := c.cachePath(title, season)
-	f, err := os.CreateTemp(c.CacheDir, ".tvmaze-cache-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmp := f.Name()
-	if _, err := f.Write(b); err != nil {
-		f.Close()
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
-}
-
-func (c *TVMazeClient) readCache(title string, season int) ([]MediaNode, bool) {
-	b, err := os.ReadFile(c.cachePath(title, season))
-	if err != nil {
-		return nil, false
-	}
-	var nodes []MediaNode
-	if err := json.Unmarshal(b, &nodes); err != nil {
-		return nil, false
-	}
-	return nodes, true
 }
