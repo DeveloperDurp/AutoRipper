@@ -7,6 +7,7 @@ import importlib.util
 import subprocess
 import tempfile
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 
 MODULE_PATH = Path(__file__).resolve().with_name("tag-release.py")
@@ -28,10 +29,14 @@ def run_git(repo: Path, *args: str) -> str:
     )
 
 
-def init_repo(repo: Path) -> None:
-    run_git(repo, "init", "-b", "main")
-    run_git(repo, "config", "user.name", "Test")
-    run_git(repo, "config", "user.email", "test@example.com")
+@contextmanager
+def temporary_repo():
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp)
+        run_git(repo, "init", "-b", "main")
+        run_git(repo, "config", "user.name", "Test")
+        run_git(repo, "config", "user.email", "test@example.com")
+        yield repo
 
 
 def commit_file(repo: Path, rel: str, content: str, msg: str) -> str:
@@ -57,20 +62,12 @@ class FakeJobTokenGitLabAPI:
         self.releases: dict[str, dict] = dict(existing_releases or {})
         self._fail_first_release_post = fail_first_release_post
         self._fail_verify_tag_get_status = fail_verify_tag_get_status
-        self._tag_gets = 0
-        self.deleted_releases: list[str] = []
+        self.calls: list[tuple[str, str]] = []
 
     def __call__(self, method: str, path: str, payload: dict | None = None) -> tuple[int, dict]:
-        if method == "POST" and path == "/repository/tags":
-            return 403, {"message": "403 Forbidden for CI_JOB_TOKEN"}
-        if method == "DELETE" and path.startswith("/releases/"):
-            name = path.split("/releases/", 1)[1]
-            self.deleted_releases.append(name)
-            self.releases.pop(name, None)
-            return 200, {}
+        self.calls.append((method, path))
         if method == "GET" and path.startswith("/repository/tags/"):
-            self._tag_gets += 1
-            if self._tag_gets >= 2 and self._fail_verify_tag_get_status is not None:
+            if self._fail_verify_tag_get_status is not None and len(self.calls) == 3:
                 return self._fail_verify_tag_get_status, {}
             name = path.split("/repository/tags/", 1)[1]
             if name not in self.tags:
@@ -98,19 +95,15 @@ class FakeJobTokenGitLabAPI:
 
 class TagReleaseTests(unittest.TestCase):
     def test_initial_release_starts_at_v0_1_0(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp)
-            init_repo(repo)
+        with temporary_repo() as repo:
             c1 = commit_file(repo, "main.go", "package main\n", "init")
             self.assertEqual(tag_release.plan(c1, cwd=str(repo)), ("v0.1.0", False))
 
     def test_increments_patch_and_ignores_non_semver_tags(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp)
-            init_repo(repo)
+        with temporary_repo() as repo:
             c0 = commit_file(repo, "main.go", "v0\n", "c0")
             c1 = commit_file(repo, "main.go", "v1\n", "c1")
-            run_git(repo, "tag", "v0.1.0", c1)
+            run_git(repo, "tag", "-a", "v0.1.0", "-m", "release", c1)
             run_git(repo, "tag", "notes-2026", c1)
             self.assertEqual(tag_release.plan(c0, cwd=str(repo)), (None, False))
             self.assertEqual(tag_release.plan(c1, cwd=str(repo)), ("v0.1.0", True))
@@ -123,23 +116,18 @@ class TagReleaseTests(unittest.TestCase):
             self.assertEqual(tag_release.plan(c3, cwd=str(repo)), ("v0.2.1", False))
 
     def test_rejects_divergent_latest_tag(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp)
-            init_repo(repo)
-            c1 = commit_file(repo, "main.go", "base\n", "base")
+        with temporary_repo() as repo:
+            commit_file(repo, "main.go", "base\n", "base")
             run_git(repo, "checkout", "-b", "other")
             side = commit_file(repo, "side.txt", "side\n", "side")
             run_git(repo, "tag", "v0.1.0", side)
             run_git(repo, "checkout", "main")
             c2 = commit_file(repo, "main.go", "main\n", "main")
-            self.assertNotEqual(c1, c2)
             with self.assertRaises(ValueError):
                 tag_release.plan(c2, cwd=str(repo))
 
     def test_failed_release_post_after_existing_tag_reconciled_on_retry(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp)
-            init_repo(repo)
+        with temporary_repo() as repo:
             c1 = commit_file(repo, "main.go", "v1\n", "c1")
             run_git(repo, "tag", "v0.1.0", c1)
             api = FakeJobTokenGitLabAPI(
@@ -165,7 +153,6 @@ class TagReleaseTests(unittest.TestCase):
             self.assertEqual(tag, "v0.1.0")
             self.assertIn("v0.1.0", api.releases)
 
-            # Subsequent retry sees the Release already exists and exits cleanly.
             self.assertIsNone(
                 tag_release.release_commit(
                     ref=c1,
@@ -176,25 +163,24 @@ class TagReleaseTests(unittest.TestCase):
             )
 
     def test_409_and_inconclusive_verify_does_not_delete_existing_release(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp)
-            init_repo(repo)
-            c1 = commit_file(repo, "main.go", "v1\n", "c1")
-            api = FakeJobTokenGitLabAPI(
-                existing_tags={"v0.1.0": c1},
-                existing_releases={"v0.1.0": {"tag_name": "v0.1.0", "name": "v0.1.0"}},
-                fail_verify_tag_get_status=502,
-            )
+        c1 = "a" * 40
+        api = FakeJobTokenGitLabAPI(
+            existing_tags={"v0.1.0": c1},
+            existing_releases={"v0.1.0": {"tag_name": "v0.1.0", "name": "v0.1.0"}},
+            fail_verify_tag_get_status=502,
+        )
 
-            with self.assertRaises(ValueError):
-                tag_release.publish_release(api, c1, "v0.1.0")
-            self.assertEqual(api.deleted_releases, [])
-            self.assertIn("v0.1.0", api.releases)
+        with self.assertRaisesRegex(ValueError, r"^Tag verification failed \(HTTP 502\)$"):
+            tag_release.publish_release(api, c1, "v0.1.0")
+        self.assertEqual(api.calls, [
+            ("GET", "/repository/tags/v0.1.0"),
+            ("POST", "/releases"),
+            ("GET", "/repository/tags/v0.1.0"),
+        ])
+        self.assertEqual(set(api.releases), {"v0.1.0"})
 
     def test_newer_branch_tip_without_newer_release_still_releases_commit(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp)
-            init_repo(repo)
+        with temporary_repo() as repo:
             c1 = commit_file(repo, "main.go", "v1\n", "feature")
             c2 = commit_file(repo, "README.md", "docs\n", "docs [ci skip]")
             api = FakeJobTokenGitLabAPI()
@@ -210,9 +196,7 @@ class TagReleaseTests(unittest.TestCase):
             self.assertIn("v0.1.0", api.releases)
 
     def test_conflicting_tag_aborts_before_creating_release(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp)
-            init_repo(repo)
+        with temporary_repo() as repo:
             c1 = commit_file(repo, "main.go", "v1\n", "c1")
             c2 = commit_file(repo, "main.go", "v2\n", "c2")
             api = FakeJobTokenGitLabAPI(existing_tags={"v0.1.0": c2})

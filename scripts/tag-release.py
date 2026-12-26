@@ -30,10 +30,6 @@ def is_ancestor(older: str, newer: str, cwd: str | None = None) -> bool:
     )
 
 
-def commit_of(rev: str, cwd: str | None = None) -> str:
-    return git("rev-parse", f"{rev}^{{commit}}", cwd=cwd)
-
-
 def plan(ref: str, cwd: str | None = None) -> tuple[str | None, bool]:
     """Return (tag, existing_same_commit) for ref, or (None, False) if superseded."""
     tags = [t for t in git("tag", "--list", cwd=cwd).splitlines() if t]
@@ -44,7 +40,7 @@ def plan(ref: str, cwd: str | None = None) -> tuple[str | None, bool]:
         if match:
             ver = tuple(int(part) for part in match.groups())
             versions.append((ver, tag))
-            if commit_of(tag, cwd=cwd) == ref:
+            if git("rev-parse", f"{tag}^{{commit}}", cwd=cwd) == ref:
                 exact_matches.append((ver, tag))
 
     if exact_matches:
