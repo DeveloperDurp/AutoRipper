@@ -709,15 +709,6 @@ func compatibleShowReleases(a, b releaseExtrasMatch) bool {
 	return sameShowIdentity(a.mediaTitle, a.mediaYear, a.isTVMaze, b.mediaTitle, b.mediaYear, b.isTVMaze)
 }
 
-// MatchCatalog cross-references scanned titles against TheDiscDB nodes across all confidence tiers.
-func MatchCatalog(nodes []MediaNode, titles []model.Title, order []model.Title, season int, gid string, playAllNum int) Choices {
-	return MatchCatalogWithOptions(nodes, titles, order, MatchOptions{
-		Season:       season,
-		GlobalDiscID: gid,
-		PlayAllNum:   playAllNum,
-	})
-}
-
 // MatchCatalogWithOptions cross-references scanned titles against catalog nodes using disc number,
 // native DVD structure, extras corroboration, and already-ripped episodes in the output library.
 func MatchCatalogWithOptions(nodes []MediaNode, titles []model.Title, order []model.Title, opts MatchOptions) Choices {
@@ -2770,16 +2761,6 @@ func matchRuns(choices Choices, observed []model.Title, hasOrder bool, seasons m
 			}
 		}
 	}
-}
-
-// BuildSuggestions turns scanned titles + catalog choices into editable UI rows,
-// pre-selecting only unambiguous, unique Episode/MainMovie targets.
-func BuildSuggestions(titles, order []model.Title, playAllNum int, choices Choices, label, fallbackMedia, outputDir string) []model.Suggestion {
-	return BuildSuggestionsWithOptions(titles, order, playAllNum, choices, BuildOptions{
-		Label:         label,
-		FallbackMedia: fallbackMedia,
-		OutputDir:     outputDir,
-	})
 }
 
 // BuildSuggestionsWithOptions builds UI suggestion rows with Play All sequence metadata,

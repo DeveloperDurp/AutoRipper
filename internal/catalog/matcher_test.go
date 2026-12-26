@@ -81,8 +81,8 @@ func TestCrossEditionTwoEpisodeBluRay(t *testing.T) {
 		{Number: 11, Seconds: 19, Source: "01065.m2ts", Size: 14751744},
 	}
 
-	choices := MatchCatalog(nodes, scan1080p, nil, 3, "", 0)
-	sugs := BuildSuggestions(scan1080p, nil, 0, choices, "House of the Dragon The Complete Third Season: Disc 1", "House of the Dragon", "")
+	choices := MatchCatalogWithOptions(nodes, scan1080p, nil, MatchOptions{Season: 3})
+	sugs := BuildSuggestionsWithOptions(scan1080p, nil, 0, choices, BuildOptions{Label: "House of the Dragon The Complete Third Season: Disc 1", FallbackMedia: "House of the Dragon"})
 
 	selected := map[int]string{}
 	for _, s := range sugs {
@@ -152,8 +152,8 @@ func TestDuplicatePlaylistSafetyAndEqualRuntimeRejection(t *testing.T) {
 		{Number: 5, Seconds: 3939, Source: "00905.mpls"},
 		{Number: 8, Seconds: 3841, Source: "00902.mpls"},
 	}
-	ch := MatchCatalog(nodes, dupScan, nil, 3, "", 0)
-	sugs := BuildSuggestions(dupScan, nil, 0, ch, "HOTD", "House of the Dragon", "")
+	ch := MatchCatalogWithOptions(nodes, dupScan, nil, MatchOptions{Season: 3})
+	sugs := BuildSuggestionsWithOptions(dupScan, nil, 0, ch, BuildOptions{Label: "HOTD", FallbackMedia: "House of the Dragon"})
 	requireSuggestions(t, sugs, 4, 5, 8)
 	for _, s := range sugs {
 		if (s.Title.Number == 4 || s.Title.Number == 5) && s.Selected {
@@ -177,7 +177,7 @@ func TestDuplicatePlaylistSafetyAndEqualRuntimeRejection(t *testing.T) {
 		}},
 	}}
 	eqScan := []model.Title{{Number: 6, Seconds: 1298}, {Number: 9, Seconds: 1298}}
-	if got := MatchCatalog(eqNodes, eqScan, nil, 5, "", 0); len(got) != 0 {
+	if got := MatchCatalogWithOptions(eqNodes, eqScan, nil, MatchOptions{Season: 5}); len(got) != 0 {
 		t.Fatalf("expected empty match for equal-runtime disc without Play All, got %+v", got)
 	}
 
@@ -202,15 +202,15 @@ func TestDiscIDPriorityOverIdenticalPlaylistSize(t *testing.T) {
 	scan := []model.Title{{Number: 3, Seconds: 1260, Source: "00001.mpls", Segments: "42", Size: 5000}}
 
 	// With matching GID, S01E01 wins cleanly at RankDiscID.
-	ch := MatchCatalog(nodes, scan, nil, 0, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", 0)
-	sugs := BuildSuggestions(scan, nil, 0, ch, "SAMPLE", "Sample", "")
+	ch := MatchCatalogWithOptions(nodes, scan, nil, MatchOptions{GlobalDiscID: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"})
+	sugs := BuildSuggestionsWithOptions(scan, nil, 0, ch, BuildOptions{Label: "SAMPLE", FallbackMedia: "Sample"})
 	if len(sugs) != 1 || !sugs[0].Selected || sugs[0].Episode != "1" {
 		t.Fatalf("expected S01E01 selected via GID, got %+v", sugs)
 	}
 
 	// Without GID, both tie at RankCatalog -> must be flagged ambiguous!
-	ch2 := MatchCatalog(nodes, scan, nil, 0, "", 0)
-	sugs2 := BuildSuggestions(scan, nil, 0, ch2, "SAMPLE", "Sample", "")
+	ch2 := MatchCatalogWithOptions(nodes, scan, nil, MatchOptions{})
+	sugs2 := BuildSuggestionsWithOptions(scan, nil, 0, ch2, BuildOptions{Label: "SAMPLE", FallbackMedia: "Sample"})
 	if len(sugs2) != 1 || sugs2[0].Selected || sugs2[0].Confidence != "ambiguous" {
 		t.Fatalf("expected ambiguous without GID, got %+v", sugs2)
 	}
@@ -300,8 +300,8 @@ func TestTitleZeroIncludedWhenNoPlayAll(t *testing.T) {
 		}},
 	}}
 	movieScan := []model.Title{{Number: 0, Seconds: 10143, Source: "00000.mpls"}}
-	ch := MatchCatalog(movieNodes, movieScan, nil, 0, "", 0)
-	sugs := BuildSuggestions(movieScan, nil, 0, ch, "INTERSTELLAR", "Interstellar", "")
+	ch := MatchCatalogWithOptions(movieNodes, movieScan, nil, MatchOptions{})
+	sugs := BuildSuggestionsWithOptions(movieScan, nil, 0, ch, BuildOptions{Label: "INTERSTELLAR", FallbackMedia: "Interstellar"})
 	if len(sugs) != 1 || sugs[0].Title.Number != 0 || !sugs[0].Selected || sugs[0].IsPlayAll {
 		t.Fatalf("expected Title #0 movie suggestion selected, got %+v", sugs)
 	}
@@ -322,8 +322,8 @@ func TestTitleZeroIncludedWhenNoPlayAll(t *testing.T) {
 		{Number: 0, Seconds: 3000, Source: "00000.mpls"},
 		{Number: 1, Seconds: 3300, Source: "00001.mpls"},
 	}
-	ch2 := MatchCatalog(epNodes, epScan, nil, 1, "", 0)
-	sugs2 := BuildSuggestions(epScan, nil, 0, ch2, "MINI_SERIES_S1_D1", "Mini Series", "")
+	ch2 := MatchCatalogWithOptions(epNodes, epScan, nil, MatchOptions{Season: 1})
+	sugs2 := BuildSuggestionsWithOptions(epScan, nil, 0, ch2, BuildOptions{Label: "MINI_SERIES_S1_D1", FallbackMedia: "Mini Series"})
 	if len(sugs2) != 2 || sugs2[0].Title.Number != 0 || !sugs2[0].Selected || sugs2[0].Episode != "1" {
 		t.Fatalf("expected Title #0 episode S01E01 selected, got %+v", sugs2)
 	}
