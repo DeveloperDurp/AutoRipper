@@ -2,10 +2,15 @@ package catalog
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"gitlab.durp.info/durfy/apps/autoripper/internal/model"
@@ -96,6 +101,39 @@ func TestCrossEditionTwoEpisodeBluRay(t *testing.T) {
 	}
 }
 
+func requireSuggestions(t *testing.T, sugs []model.Suggestion, want ...int) map[int]model.Suggestion {
+	t.Helper()
+	byNum := make(map[int]model.Suggestion, len(sugs))
+	for _, s := range sugs {
+		byNum[s.Title.Number] = s
+	}
+	if len(sugs) != len(want) {
+		t.Fatalf("got %d suggestions, want titles %v: %+v", len(sugs), want, sugs)
+	}
+	for _, num := range want {
+		if _, ok := byNum[num]; !ok {
+			t.Fatalf("missing suggestion for T%d: %+v", num, sugs)
+		}
+	}
+	return byNum
+}
+
+func requireEpisodeChoices(t *testing.T, choices Choices, rank, firstTitle int, episodes ...string) {
+	t.Helper()
+	for i, ep := range episodes {
+		num := firstTitle + i
+		matches := choices[num][rank]
+		if len(matches) != 1 {
+			t.Fatalf("T%d: want one match at rank %d, got %+v", num, rank, choices[num])
+		}
+		for m := range matches {
+			if m.Kind != "Episode" || m.Episode != ep {
+				t.Fatalf("T%d at rank %d: want E%s, got %+v", num, rank, ep, m)
+			}
+		}
+	}
+}
+
 func TestDuplicatePlaylistSafetyAndEqualRuntimeRejection(t *testing.T) {
 	// Duplicate playlist with identical runtime for S03E01 must NOT be auto-selected!
 	nodes := []MediaNode{{
@@ -116,6 +154,7 @@ func TestDuplicatePlaylistSafetyAndEqualRuntimeRejection(t *testing.T) {
 	}
 	ch := MatchCatalog(nodes, dupScan, nil, 3, "", 0)
 	sugs := BuildSuggestions(dupScan, nil, 0, ch, "HOTD", "House of the Dragon", "")
+	requireSuggestions(t, sugs, 4, 5, 8)
 	for _, s := range sugs {
 		if (s.Title.Number == 4 || s.Title.Number == 5) && s.Selected {
 			t.Fatalf("duplicate playlist title #%d should NOT be auto-selected", s.Title.Number)
@@ -140,6 +179,14 @@ func TestDuplicatePlaylistSafetyAndEqualRuntimeRejection(t *testing.T) {
 	eqScan := []model.Title{{Number: 6, Seconds: 1298}, {Number: 9, Seconds: 1298}}
 	if got := MatchCatalog(eqNodes, eqScan, nil, 5, "", 0); len(got) != 0 {
 		t.Fatalf("expected empty match for equal-runtime disc without Play All, got %+v", got)
+	}
+
+	// At the tolerance boundary each scan matches only one episode, so a shared hit
+	// cannot mask a missing rejection of near-equal catalog durations.
+	eqNodes[0].Releases[0].Discs[0].Titles[1].Duration = "0:21:41"
+	nearScan := []model.Title{{Number: 6, Seconds: 1295}, {Number: 9, Seconds: 1304}}
+	if got := MatchCatalogWithOptions(eqNodes, nearScan, nil, MatchOptions{Season: 5}); len(got) != 0 {
+		t.Fatalf("expected no runtime match for 1298s and 1301s episodes, got %+v", got)
 	}
 }
 
@@ -170,28 +217,71 @@ func TestDiscIDPriorityOverIdenticalPlaylistSize(t *testing.T) {
 }
 
 func TestTheDiscDBCacheFallback(t *testing.T) {
-	fail := false
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if fail {
-			http.Error(w, "gateway timeout", http.StatusGatewayTimeout)
-			return
-		}
-		_, _ = w.Write([]byte(`{"data":{"mediaItems":{"nodes":[{"title":"Interstellar","year":2014,"releases":[]}]}}}`))
-	}))
-	defer srv.Close()
+	const discID = "1FAC30DB9A1B25577584BAB0EB37668510F9B9DD"
+	for _, tc := range []struct {
+		name, value, filter string
+		byID                bool
+	}{
+		{"title", "Interstellar", "title:{eq:$q}", false},
+		{"disc ID", discID, "releases:{some:{discs:{some:{globalDiscId:{eq:$q}}}}}", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req struct {
+					Query     string
+					Variables map[string]string
+				}
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Errorf("decode GraphQL request: %v", err)
+				}
+				query := strings.Join(strings.Fields(req.Query), "")
+				if r.Method != http.MethodPost || !strings.Contains(query, "mediaItems(where:{"+tc.filter+"})") ||
+					len(req.Variables) != 1 || req.Variables["q"] != tc.value {
+					t.Errorf("unexpected %s lookup: %s %+v", tc.name, r.Method, req)
+				}
+				if requests.Add(1) > 1 {
+					http.Error(w, "gateway timeout", http.StatusGatewayTimeout)
+					return
+				}
+				if tc.byID {
+					_, _ = w.Write([]byte(`{"data":{"mediaItems":{"nodes":[{"title":"The Office","year":2005,"releases":[{"discs":[{"titles":[
+						{"duration":"0:21:39","item":{"type":"Episode","title":"Cafe Disco","season":"5","episode":"25"}},
+						{"duration":"0:21:00","item":{"type":"Episode","title":"Job Fair","season":"4","episode":"17"}},
+						{"duration":"0:21:38","item":{"type":"Episode","title":"Invalid","season":"5","episode":"bad"}},
+						{"duration":"0:21:38","item":{"type":"Episode","title":"Broke","season":"5","episode":"23"}}
+					]}]}]}]}}}`))
+					return
+				}
+				_, _ = w.Write([]byte(`{"data":{"mediaItems":{"nodes":[{"title":"Interstellar","year":2014,"releases":[]}]}}}`))
+			}))
+			defer srv.Close()
 
-	client := NewTheDiscDBClient(t.TempDir())
-	client.Endpoint = srv.URL
-
-	nodes, src, err := client.Lookup(context.Background(), "Interstellar", false)
-	if err != nil || src != "live" || len(nodes) != 1 {
-		t.Fatalf("live lookup failed: nodes=%v src=%q err=%v", nodes, src, err)
-	}
-
-	fail = true
-	nodes, src, err = client.Lookup(context.Background(), "Interstellar", false)
-	if err != nil || src != "cache" || len(nodes) != 1 || nodes[0].Title != "Interstellar" {
-		t.Fatalf("cache fallback failed: nodes=%v src=%q err=%v", nodes, src, err)
+			cacheDir := t.TempDir()
+			for _, wantSource := range []string{"live", "cache"} {
+				client := NewTheDiscDBClient(cacheDir)
+				client.Endpoint = srv.URL
+				nodes, src, err := client.Lookup(context.Background(), tc.value, tc.byID)
+				if err != nil || src != wantSource || len(nodes) != 1 {
+					t.Fatalf("want %s lookup, got nodes=%v src=%q err=%v", wantSource, nodes, src, err)
+				}
+				if tc.byID {
+					media, eps := ExtractSeasonEpisodes(nodes, 5, "")
+					want := []model.CatalogEpisode{
+						{Season: "5", Episode: "23", Title: "Broke", Seconds: 1298},
+						{Season: "5", Episode: "25", Title: "Cafe Disco", Seconds: 1299},
+					}
+					if media != "The Office" || !slices.Equal(eps, want) {
+						t.Fatalf("%s disc lookup: got %q %+v", src, media, eps)
+					}
+				} else if nodes[0].Title != "Interstellar" || nodes[0].Year != 2014 {
+					t.Fatalf("%s title lookup: got %+v", src, nodes)
+				}
+			}
+			if got := requests.Load(); got != 2 {
+				t.Fatalf("got %d requests, want live lookup and failed retry", got)
+			}
+		})
 	}
 }
 
@@ -312,9 +402,20 @@ func officeSeason5Nodes() []MediaNode {
 	}}
 }
 
-func TestFlatRuntimeOfficeSeason5Disc5WithExtrasAndOutputDir(t *testing.T) {
-	nodes := officeSeason5Nodes()
-	titles := []model.Title{
+func writeEpisodeFiles(t *testing.T, dir string, names ...string) {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range names {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("ok"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func officeSeason5Scan() (titles, order []model.Title) {
+	titles = []model.Title{
 		{Number: 1, Seconds: 1300, Chapters: 5, Source: "01"},
 		{Number: 2, Seconds: 1299, Chapters: 5, Source: "02"},
 		{Number: 3, Seconds: 1300, Chapters: 5, Source: "03"},
@@ -326,7 +427,12 @@ func TestFlatRuntimeOfficeSeason5Disc5WithExtrasAndOutputDir(t *testing.T) {
 		{Number: 22, Seconds: 152, Chapters: 3, Source: "22"},
 		{Number: 30, Seconds: 1218, Chapters: 3, Source: "30"},
 	}
-	order := []model.Title{titles[0], titles[1], titles[2], titles[4]}
+	return titles, []model.Title{titles[0], titles[1], titles[2], titles[4]}
+}
+
+func TestFlatRuntimeOfficeSeason5Disc5WithExtrasAndOutputDir(t *testing.T) {
+	nodes := officeSeason5Nodes()
+	titles, order := officeSeason5Scan()
 
 	// 1. Empty outputDir: extras corroborate final Blu-ray disc + Disc 5 -> pre-fills E23..E26 as "possible" (unselected) + labels extras.
 	ch := MatchCatalogWithOptions(nodes, titles, order, MatchOptions{
@@ -342,10 +448,7 @@ func TestFlatRuntimeOfficeSeason5Disc5WithExtrasAndOutputDir(t *testing.T) {
 		DiscNumber:    5,
 		CatalogSource: "live",
 	})
-	byNum := make(map[int]model.Suggestion)
-	for _, s := range sugs {
-		byNum[s.Title.Number] = s
-	}
+	byNum := requireSuggestions(t, sugs, 1, 2, 3, 4, 6, 17, 18, 19, 22, 30)
 	wantEps := map[int]struct{ ep, title string }{
 		1: {"23", "Broke"},
 		2: {"24", "Casual Friday"},
@@ -371,22 +474,14 @@ func TestFlatRuntimeOfficeSeason5Disc5WithExtrasAndOutputDir(t *testing.T) {
 		t.Fatalf("expected T30 labeled as Webisodes extra, got %+v", byNum[30])
 	}
 
-	// 2. With S05e01..S05e22 already in outputDir: E23..E26 is the ONLY unripped runtime-verified window -> likely + auto-selected!
+	// E16, E17, E21 and E22 leave E23..E26 as the only unripped runtime-verified window.
 	outDir := t.TempDir()
-	s5Dir := filepath.Join(outDir, "The Office", "Season 05")
-	if err := os.MkdirAll(s5Dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	for _, f := range []string{
+	writeEpisodeFiles(t, filepath.Join(outDir, "The Office", "Season 05"),
 		"The Office - S05e16 - Blood Drive.mkv",
 		"The Office - S05e17 - Golden Ticket.mkv",
 		"The Office - S05e21 - Michael Scott Paper Company.mkv",
 		"The Office - S05e22 - Heavy Competition.mkv",
-	} {
-		if err := os.WriteFile(filepath.Join(s5Dir, f), []byte("ok"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
+	)
 	existing := ScanExistingEpisodes(outDir, "The Office", 5)
 	if !existing[16] || !existing[22] || existing[23] {
 		t.Fatalf("unexpected ScanExistingEpisodes result: %+v", existing)
@@ -407,6 +502,7 @@ func TestFlatRuntimeOfficeSeason5Disc5WithExtrasAndOutputDir(t *testing.T) {
 		CatalogSource:    "live",
 		ExistingEpisodes: existing,
 	})
+	requireSuggestions(t, sugs2, 1, 2, 3, 4, 6, 17, 18, 19, 22, 30)
 	for _, s := range sugs2 {
 		if want, ok := wantEps[s.Title.Number]; ok {
 			if s.Episode != want.ep || !s.Selected || s.Confidence != "likely" {
@@ -418,7 +514,7 @@ func TestFlatRuntimeOfficeSeason5Disc5WithExtrasAndOutputDir(t *testing.T) {
 
 func TestFlatRuntimeNextAfterDoesNotAutoSelectWhenMultipleUnrippedRemain(t *testing.T) {
 	nodes := officeSeason5Nodes()
-	// Play All 4 flat episodes without extras; only E16..E19 ripped so E21-24, E22-25, E23-26 all remain unripped.
+	// With E16..E20 ripped and no extras, E21-24, E22-25 and E23-26 all remain unripped.
 	titles := []model.Title{
 		{Number: 1, Seconds: 1298, Chapters: 5, Source: "01"},
 		{Number: 2, Seconds: 1298, Chapters: 5, Source: "02"},
@@ -432,6 +528,7 @@ func TestFlatRuntimeNextAfterDoesNotAutoSelectWhenMultipleUnrippedRemain(t *test
 		NativeDVD:        true,
 		ExistingEpisodes: existing,
 	})
+	requireEpisodeChoices(t, ch, model.RankFlatCorroborated, 1, "21", "22", "23", "24")
 	sugs := BuildSuggestionsWithOptions(titles, titles, 0, ch, BuildOptions{
 		Label:            "THE_OFFICE",
 		FallbackMedia:    "The Office",
@@ -439,6 +536,7 @@ func TestFlatRuntimeNextAfterDoesNotAutoSelectWhenMultipleUnrippedRemain(t *test
 		DiscNumber:       4,
 		ExistingEpisodes: existing,
 	})
+	requireSuggestions(t, sugs, 1, 2, 3, 4)
 	if sugs[0].Episode != "21" || sugs[0].Selected || sugs[0].Confidence != "possible" {
 		t.Fatalf("expected nextAfter E21 suggested as possible + unselected, got %+v", sugs[0])
 	}
@@ -463,6 +561,7 @@ func TestFlatRuntimeAmbiguousWhenNoDisambiguatingSignals(t *testing.T) {
 		Season:        5,
 		DiscNumber:    3,
 	})
+	requireSuggestions(t, sugs, 1, 2, 3, 4)
 	for _, s := range sugs {
 		if s.Confidence != "ambiguous" || s.Selected || s.Media != "The Office" || s.Season != "5" {
 			t.Fatalf("expected ambiguous unselected suggestion with canonical show/season, got %+v", s)
@@ -583,13 +682,7 @@ func TestZeroDBPlayAllAndEpisodeClusterHeuristics(t *testing.T) {
 func TestExtractSeasonEpisodesDeprioritizesExtendedAndMarksExisting(t *testing.T) {
 	nodes := officeSeason5Nodes()
 	outDir := t.TempDir()
-	s5Dir := filepath.Join(outDir, "The Office", "Season 05")
-	if err := os.MkdirAll(s5Dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(s5Dir, "The Office - S05e23 - Broke.mkv"), []byte("ok"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	writeEpisodeFiles(t, filepath.Join(outDir, "The Office", "Season 05"), "The Office - S05e23 - Broke.mkv")
 	media, eps := ExtractSeasonEpisodes(nodes, 5, outDir)
 	if media != "The Office" {
 		t.Fatalf("expected canonical media 'The Office', got %q", media)
@@ -645,19 +738,7 @@ func TestScanExistingEpisodesRejectsSymlinksEscapingOutputDir(t *testing.T) {
 
 func TestFlatRuntimeConflictingExtrasAndExistingEpisodesNeverAutoSelectsWrongDisc(t *testing.T) {
 	nodes := officeSeason5Nodes()
-	titles := []model.Title{
-		{Number: 1, Seconds: 1300, Chapters: 5, Source: "01"},
-		{Number: 2, Seconds: 1299, Chapters: 5, Source: "02"},
-		{Number: 3, Seconds: 1300, Chapters: 5, Source: "03"},
-		{Number: 4, Seconds: 5193, Chapters: 17, Source: "04"},
-		{Number: 6, Seconds: 1298, Chapters: 5, Source: "06"},
-		{Number: 17, Seconds: 889, Chapters: 2, Source: "17"},
-		{Number: 18, Seconds: 526, Chapters: 2, Source: "18"},
-		{Number: 19, Seconds: 1801, Chapters: 2, Source: "19"},
-		{Number: 22, Seconds: 152, Chapters: 3, Source: "22"},
-		{Number: 30, Seconds: 1218, Chapters: 3, Source: "30"},
-	}
-	order := []model.Title{titles[0], titles[1], titles[2], titles[4]}
+	titles, order := officeSeason5Scan()
 
 	// Only E23 already exists in outputDir -> E16-19 is the sole completely unripped window in the season,
 	// contradicting all 5 extras matching Disc 4 (E20-26). Include a second copy of the release WITHOUT
@@ -694,6 +775,7 @@ func TestFlatRuntimeConflictingExtrasAndExistingEpisodesNeverAutoSelectsWrongDis
 		CatalogSource:    "live",
 		ExistingEpisodes: existing,
 	})
+	requireSuggestions(t, sugs, 1, 2, 3, 4, 6, 17, 18, 19, 22, 30)
 	for _, s := range sugs {
 		if s.Title.Number == 1 || s.Title.Number == 2 || s.Title.Number == 3 || s.Title.Number == 6 {
 			if s.Selected {
@@ -748,6 +830,11 @@ func TestFlatRuntimeRejectsNonConsecutiveEpisodeGaps(t *testing.T) {
 	if len(ch2) != 2 {
 		t.Fatalf("expected continuous E1-2 -> E3 sequence to match, got %+v", ch2)
 	}
+
+	// Equal durations bypass disc-runtime matching and force the flat Play All path.
+	rangeNodes[0].Releases[0].Discs[0].Titles[0].Duration = "0:22:00"
+	flat := MatchCatalogWithOptions(rangeNodes, scan, scan, MatchOptions{Season: 1, DiscNumber: 1, NativeDVD: true})
+	requireEpisodeChoices(t, flat, model.RankFlatLikely, 1, "1-2", "3")
 }
 
 func TestNativeDVDSourceMatchingRejectsIncompleteDiscCatalog(t *testing.T) {
@@ -831,20 +918,12 @@ func TestReinsertingDisc1AndLibraryOnlyGapNeverAutoSelectWrongEpisodes(t *testin
 		Releases: []ReleaseNode{{Discs: []DiscNode{{Name: "Disc 1", Titles: entries[:4]}, {Name: "Disc 2", Titles: entries[4:]}}}},
 	}}
 	outDir := t.TempDir()
-	s1Dir := filepath.Join(outDir, "Flat Eight", "Season 01")
-	if err := os.MkdirAll(s1Dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	for _, f := range []string{
+	writeEpisodeFiles(t, filepath.Join(outDir, "Flat Eight", "Season 01"),
 		"Flat Eight - S01e01 - Episode.mkv",
 		"Flat Eight - S01e02 - Episode.mkv",
 		"Flat Eight - S01e03 - Episode.mkv",
 		"Flat Eight - S01e04 - Episode.mkv",
-	} {
-		if err := os.WriteFile(filepath.Join(s1Dir, f), []byte("ok"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
+	)
 	existing := ScanExistingEpisodes(outDir, "Flat Eight", 1)
 	titles := []model.Title{
 		{Number: 1, Seconds: 1298, Chapters: 5, Source: "01"},
@@ -860,6 +939,7 @@ func TestReinsertingDisc1AndLibraryOnlyGapNeverAutoSelectWrongEpisodes(t *testin
 		NativeDVD:        true,
 		ExistingEpisodes: existing,
 	})
+	requireEpisodeChoices(t, ch1, model.RankFlatLikely, 1, "1", "2", "3", "4")
 	sugs1 := BuildSuggestionsWithOptions(titles, titles, 0, ch1, BuildOptions{
 		Label:            "FLAT_EIGHT_S1_D1",
 		FallbackMedia:    "Flat Eight",
@@ -868,6 +948,7 @@ func TestReinsertingDisc1AndLibraryOnlyGapNeverAutoSelectWrongEpisodes(t *testin
 		DiscNumber:       1,
 		ExistingEpisodes: existing,
 	})
+	requireSuggestions(t, sugs1, 1, 2, 3, 4)
 	for i, s := range sugs1 {
 		wantEp := string(rune('1' + i))
 		if s.Episode != wantEp || !s.Exists || s.Selected {
@@ -882,6 +963,7 @@ func TestReinsertingDisc1AndLibraryOnlyGapNeverAutoSelectWrongEpisodes(t *testin
 		NativeDVD:        true,
 		ExistingEpisodes: existing,
 	})
+	requireEpisodeChoices(t, ch2, model.RankFlatCorroborated, 1, "5", "6", "7", "8")
 	sugs2 := BuildSuggestionsWithOptions(titles, titles, 0, ch2, BuildOptions{
 		Label:            "FLAT_EIGHT_S1",
 		FallbackMedia:    "Flat Eight",
@@ -889,8 +971,9 @@ func TestReinsertingDisc1AndLibraryOnlyGapNeverAutoSelectWrongEpisodes(t *testin
 		Season:           1,
 		ExistingEpisodes: existing,
 	})
+	requireSuggestions(t, sugs2, 1, 2, 3, 4)
 	for i, s := range sugs2 {
-		if s.Selected || s.Confidence != "possible" {
+		if s.Episode != string(rune('5'+i)) || s.Selected || s.Confidence != "possible" {
 			t.Fatalf("library-only gap row %d must stay possible+unselected without inserted-disc corroboration, got %+v", i, s)
 		}
 	}
@@ -950,11 +1033,21 @@ func TestNativeDVDOverlappingDiscCandidatesNeverAutoSelectMixedTitles(t *testing
 		{Number: 5, Seconds: 1330, Chapters: 5, Source: "05"},
 	}
 	ch2 := MatchCatalogWithOptions(makeOverlapNodes("0:20:50", "0:21:30", "0:22:10"), distinctScan, nil, MatchOptions{Season: 1, NativeDVD: true})
+	// Duplicate destinations can suppress selection even if runtime choices leaked through.
+	if len(ch2) != 3 {
+		t.Fatalf("DVD tie must leave only T1..T3, got %+v", ch2)
+	}
+	for num, count := range map[int]int{1: 1, 2: 2, 3: 1} {
+		if ranks := ch2[num]; len(ranks) != 1 || len(ranks[model.RankFlatAmbiguous]) != count {
+			t.Fatalf("T%d: want %d ambiguous DVD matches only, got %+v", num, count, ranks)
+		}
+	}
 	sugs2 := BuildSuggestionsWithOptions(distinctScan, nil, 0, ch2, BuildOptions{
 		Label:         "OVERLAP_SHOW_S1",
 		FallbackMedia: "Overlap Show",
 		Season:        1,
 	})
+	requireSuggestions(t, sugs2, 1, 2, 3, 4, 5)
 	for _, s := range sugs2 {
 		if s.Selected {
 			t.Fatalf("distinct-runtime overlap title #%d must NOT be auto-selected: %+v", s.Title.Number, s)
@@ -1113,21 +1206,14 @@ func TestExtractSeasonEpisodesCombinedRangeRequiresFullSpanCoverage(t *testing.T
 	}}
 	outDir := t.TempDir()
 	s1Dir := filepath.Join(outDir, "Range Show", "Season 01")
-	if err := os.MkdirAll(s1Dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
 	// Only E01 exists -> combined E01-E02 must NOT be marked Exists=true!
-	if err := os.WriteFile(filepath.Join(s1Dir, "Range Show - S01e01 - Part 1.mkv"), []byte("ok"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	writeEpisodeFiles(t, s1Dir, "Range Show - S01e01 - Part 1.mkv")
 	_, eps := ExtractSeasonEpisodes(nodes, 1, outDir)
 	if len(eps) != 1 || eps[0].Exists {
 		t.Fatalf("expected E01-E02 Exists=false when only E01 is on disk, got %+v", eps)
 	}
 	// Once E02 also exists -> full span covered, Exists=true.
-	if err := os.WriteFile(filepath.Join(s1Dir, "Range Show - S01e02 - Part 2.mkv"), []byte("ok"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	writeEpisodeFiles(t, s1Dir, "Range Show - S01e02 - Part 2.mkv")
 	_, eps2 := ExtractSeasonEpisodes(nodes, 1, outDir)
 	if len(eps2) != 1 || !eps2[0].Exists {
 		t.Fatalf("expected E01-E02 Exists=true once both E01 and E02 are on disk, got %+v", eps2)
@@ -1195,13 +1281,14 @@ func TestDisc1NeverIncrementsPastExistingEpisodesInZeroDBOrFlatFallback(t *testi
 	order := titles[:6]
 
 	existing := map[int]bool{1: true, 2: true, 3: true, 5: true, 6: true}
-	sugs := BuildSuggestionsWithOptions(titles, order, 7, make(Choices), BuildOptions{
+	buildOpts := BuildOptions{
 		Label:            "SIX_EP_SHOW_S1_D1",
 		FallbackMedia:    "Six Ep Show",
 		Season:           1,
 		DiscNumber:       1,
 		ExistingEpisodes: existing,
-	})
+	}
+	sugs := BuildSuggestionsWithOptions(titles, order, 7, make(Choices), buildOpts)
 	for i := 0; i < 6; i++ {
 		wantEp := string(rune('1' + i))
 		if sugs[i].Episode != wantEp {
@@ -1213,90 +1300,48 @@ func TestDisc1NeverIncrementsPastExistingEpisodesInZeroDBOrFlatFallback(t *testi
 		}
 	}
 
-	// 2. Flat-runtime catalog missing Episode 1 (only has E07..E18) with DiscNumber=1 and
-	// E01..E06 already on disk: Disc 1 must NOT fall through to ExistingEpisodes and map onto E07..E12!
+	matchDisc1 := func(name string, entries []EntryNode, scan []model.Title, existing map[int]bool) Choices {
+		nodes := []MediaNode{{
+			Title:    "Six Ep Show",
+			Releases: []ReleaseNode{{Discs: []DiscNode{{Name: name, Titles: entries}}}},
+		}}
+		return MatchCatalogWithOptions(nodes, scan, scan[:6], MatchOptions{
+			Season: 1, DiscNumber: 1, PlayAllNum: 7, NativeDVD: true, ExistingEpisodes: existing,
+		})
+	}
+	reject := func(name string, entries []EntryNode, scan []model.Title) {
+		t.Helper()
+		if ch := matchDisc1(name, entries, scan, nil); len(ch) != 0 {
+			t.Fatalf("Disc 1 must not match E07..E12 on %q, got %+v", name, ch)
+		}
+	}
+
+	// 2. With E04 missing on disk and only E07..E18 in the catalog, stay anchored at E01.
 	var entries []EntryNode
 	for ep := 7; ep <= 18; ep++ {
 		entries = append(entries, EntryNode{
 			Duration: "0:22:00",
-			Item:     &ItemNode{Type: "Episode", Title: "Ep", Season: "1", Episode: string(rune('0'+ep/10)) + string(rune('0'+ep%10))},
+			Item:     &ItemNode{Type: "Episode", Title: "Ep", Season: "1", Episode: fmt.Sprintf("%02d", ep)},
 		})
 	}
-	nodes := []MediaNode{{
-		Title:    "Six Ep Show",
-		Releases: []ReleaseNode{{Discs: []DiscNode{{Name: "Disc 2-3", Titles: entries}}}},
-	}}
-	ch := MatchCatalogWithOptions(nodes, titles, order, MatchOptions{
-		Season:           1,
-		DiscNumber:       1,
-		PlayAllNum:       7,
-		NativeDVD:        true,
-		ExistingEpisodes: existing,
-	})
-	sugs2 := BuildSuggestionsWithOptions(titles, order, 7, ch, BuildOptions{
-		Label:            "SIX_EP_SHOW_S1_D1",
-		FallbackMedia:    "Six Ep Show",
-		Season:           1,
-		DiscNumber:       1,
-		ExistingEpisodes: existing,
-	})
-	for i := 0; i < 6; i++ {
-		if sugs2[i].Episode == "7" || sugs2[i].Episode == "07" || sugs2[i].Episode == "13" {
+	ch := matchDisc1("Disc 2-3", entries, titles, existing)
+	sugs2 := BuildSuggestionsWithOptions(titles, order, 7, ch, buildOpts)
+	for i := range order {
+		if sugs2[i].Episode != string(rune('1'+i)) {
 			t.Fatalf("Disc 1 row %d erroneously jumped to episode %q: %+v", i, sugs2[i].Episode, sugs2[i])
 		}
 	}
 
-	// 3. Incomplete catalog containing ONLY a single 6-episode window (E07..E12) with matching
-	// runtimes: Disc 1 must NOT promote that sole window to RankFlatLikely!
-	singleWindowNodes := []MediaNode{{
-		Title:    "Six Ep Show",
-		Releases: []ReleaseNode{{Discs: []DiscNode{{Name: "Disc 2", Titles: entries[:6]}}}},
-	}}
-	ch3 := MatchCatalogWithOptions(singleWindowNodes, titles, order, MatchOptions{
-		Season:     1,
-		DiscNumber: 1,
-		PlayAllNum: 7,
-		NativeDVD:  true,
-	})
-	if len(ch3) != 0 {
-		t.Fatalf("Disc 1 must not match a sole E07..E12 runtime window, got %+v", ch3)
-	}
+	// 3. The only flat window starts at E07.
+	reject("Disc 2", entries[:6], titles)
 
-	// 4. Native DVD catalog disc labeled Disc 2 (E07..E12) with matching numeric SourceFile
-	// values: Disc 1 must NOT auto-select E07..E12 via matchDVDSources!
-	var dvdSourceEntries []EntryNode
-	for i := 0; i < 6; i++ {
-		ep := 7 + i
-		dvdSourceEntries = append(dvdSourceEntries, EntryNode{
-			SourceFile: "0" + string(rune('1'+i)),
-			Duration:   "0:22:00",
-			Item:       &ItemNode{Type: "Episode", Title: "Ep", Season: "1", Episode: string(rune('0'+ep/10)) + string(rune('0'+ep%10))},
-		})
+	// 4. Matching DVD sources with and without a catalog disc number.
+	dvdSourceEntries := append([]EntryNode(nil), entries[:6]...)
+	for i := range dvdSourceEntries {
+		dvdSourceEntries[i].SourceFile = fmt.Sprintf("%02d", i+1)
 	}
-	dvdDisc2Nodes := []MediaNode{{
-		Title:    "Six Ep Show",
-		Releases: []ReleaseNode{{Discs: []DiscNode{{Name: "Disc 2", Titles: dvdSourceEntries}}}},
-	}}
-	ch4 := MatchCatalogWithOptions(dvdDisc2Nodes, titles, order, MatchOptions{
-		Season:     1,
-		DiscNumber: 1,
-		PlayAllNum: 7,
-		NativeDVD:  true,
-	})
-	if len(ch4) != 0 {
-		t.Fatalf("Disc 1 must not match Disc 2 via native DVD source matching, got %+v", ch4)
-	}
-	// Even if the catalog disc omits a disc number in its name, Disc 1 must not match E07..E12.
-	dvdDisc2Nodes[0].Releases[0].Discs[0].Name = "Season 1"
-	ch5 := MatchCatalogWithOptions(dvdDisc2Nodes, titles, order, MatchOptions{
-		Season:     1,
-		DiscNumber: 1,
-		PlayAllNum: 7,
-		NativeDVD:  true,
-	})
-	if len(ch5) != 0 {
-		t.Fatalf("Disc 1 must not match unnamed E07..E12 DVD catalog disc, got %+v", ch5)
-	}
+	reject("Disc 2", dvdSourceEntries, titles)
+	reject("Season 1", dvdSourceEntries, titles)
 
 	// 5. Distinct runtimes (22:00..22:25 in 5s increments) matching Disc 2 (E07..E12):
 	// Disc 1 must NOT match via matchDiscRuntimes or matchRuns!
@@ -1309,28 +1354,15 @@ func TestDisc1NeverIncrementsPastExistingEpisodesInZeroDBOrFlatFallback(t *testi
 		{Number: 6, Seconds: 1345, Chapters: 5, Source: "06"},
 		{Number: 7, Seconds: 7995, Chapters: 30, Source: "07"},
 	}
-	distinctDisc2Nodes := []MediaNode{{
-		Title: "Six Ep Show",
-		Releases: []ReleaseNode{{Discs: []DiscNode{{
-			Name: "Disc 2",
-			Titles: []EntryNode{
-				{SourceFile: "01", Duration: "0:22:00", Item: &ItemNode{Type: "Episode", Title: "Ep 7", Season: "1", Episode: "7"}},
-				{SourceFile: "02", Duration: "0:22:05", Item: &ItemNode{Type: "Episode", Title: "Ep 8", Season: "1", Episode: "8"}},
-				{SourceFile: "03", Duration: "0:22:10", Item: &ItemNode{Type: "Episode", Title: "Ep 9", Season: "1", Episode: "9"}},
-				{SourceFile: "04", Duration: "0:22:15", Item: &ItemNode{Type: "Episode", Title: "Ep 10", Season: "1", Episode: "10"}},
-				{SourceFile: "05", Duration: "0:22:20", Item: &ItemNode{Type: "Episode", Title: "Ep 11", Season: "1", Episode: "11"}},
-				{SourceFile: "06", Duration: "0:22:25", Item: &ItemNode{Type: "Episode", Title: "Ep 12", Season: "1", Episode: "12"}},
-			},
-		}}}},
-	}}
-	if ch6 := MatchCatalogWithOptions(distinctDisc2Nodes, distinctTitles, distinctTitles[:6], MatchOptions{
-		Season:     1,
-		DiscNumber: 1,
-		PlayAllNum: 7,
-		NativeDVD:  true,
-	}); len(ch6) != 0 {
-		t.Fatalf("Disc 1 must not match Disc 2 via matchDiscRuntimes/matchRuns, got %+v", ch6)
+	distinctEntries := []EntryNode{
+		{SourceFile: "01", Duration: "0:22:00", Item: &ItemNode{Type: "Episode", Title: "Ep 7", Season: "1", Episode: "7"}},
+		{SourceFile: "02", Duration: "0:22:05", Item: &ItemNode{Type: "Episode", Title: "Ep 8", Season: "1", Episode: "8"}},
+		{SourceFile: "03", Duration: "0:22:10", Item: &ItemNode{Type: "Episode", Title: "Ep 9", Season: "1", Episode: "9"}},
+		{SourceFile: "04", Duration: "0:22:15", Item: &ItemNode{Type: "Episode", Title: "Ep 10", Season: "1", Episode: "10"}},
+		{SourceFile: "05", Duration: "0:22:20", Item: &ItemNode{Type: "Episode", Title: "Ep 11", Season: "1", Episode: "11"}},
+		{SourceFile: "06", Duration: "0:22:25", Item: &ItemNode{Type: "Episode", Title: "Ep 12", Season: "1", Episode: "12"}},
 	}
+	reject("Disc 2", distinctEntries, distinctTitles)
 
 	// 6. Five equal runtimes (22:00) + one 22:05 matching Disc 2 (E07..E12):
 	// Disc 1 must NOT match via matchRuns!
@@ -1343,28 +1375,15 @@ func TestDisc1NeverIncrementsPastExistingEpisodesInZeroDBOrFlatFallback(t *testi
 		{Number: 6, Seconds: 1325, Chapters: 5, Source: "06"},
 		{Number: 7, Seconds: 7925, Chapters: 30, Source: "07"},
 	}
-	runDisc2Nodes := []MediaNode{{
-		Title: "Six Ep Show",
-		Releases: []ReleaseNode{{Discs: []DiscNode{{
-			Name: "Disc 2",
-			Titles: []EntryNode{
-				{Duration: "0:22:00", Item: &ItemNode{Type: "Episode", Title: "Ep 7", Season: "1", Episode: "7"}},
-				{Duration: "0:22:00", Item: &ItemNode{Type: "Episode", Title: "Ep 8", Season: "1", Episode: "8"}},
-				{Duration: "0:22:00", Item: &ItemNode{Type: "Episode", Title: "Ep 9", Season: "1", Episode: "9"}},
-				{Duration: "0:22:00", Item: &ItemNode{Type: "Episode", Title: "Ep 10", Season: "1", Episode: "10"}},
-				{Duration: "0:22:00", Item: &ItemNode{Type: "Episode", Title: "Ep 11", Season: "1", Episode: "11"}},
-				{Duration: "0:22:05", Item: &ItemNode{Type: "Episode", Title: "Ep 12", Season: "1", Episode: "12"}},
-			},
-		}}}},
-	}}
-	if ch7 := MatchCatalogWithOptions(runDisc2Nodes, runTitles, runTitles[:6], MatchOptions{
-		Season:     1,
-		DiscNumber: 1,
-		PlayAllNum: 7,
-		NativeDVD:  true,
-	}); len(ch7) != 0 {
-		t.Fatalf("Disc 1 must not match Disc 2 run via matchRuns, got %+v", ch7)
+	runEntries := []EntryNode{
+		{Duration: "0:22:00", Item: &ItemNode{Type: "Episode", Title: "Ep 7", Season: "1", Episode: "7"}},
+		{Duration: "0:22:00", Item: &ItemNode{Type: "Episode", Title: "Ep 8", Season: "1", Episode: "8"}},
+		{Duration: "0:22:00", Item: &ItemNode{Type: "Episode", Title: "Ep 9", Season: "1", Episode: "9"}},
+		{Duration: "0:22:00", Item: &ItemNode{Type: "Episode", Title: "Ep 10", Season: "1", Episode: "10"}},
+		{Duration: "0:22:00", Item: &ItemNode{Type: "Episode", Title: "Ep 11", Season: "1", Episode: "11"}},
+		{Duration: "0:22:05", Item: &ItemNode{Type: "Episode", Title: "Ep 12", Season: "1", Episode: "12"}},
 	}
+	reject("Disc 2", runEntries, runTitles)
 
 	// 7. Disc 1 with an extended 1390s premiere and alternating [1325,1320,1325,1320,1325]
 	// against catalog [1320,1325,1320,1325,1320,1325]: matchRuns must map titles 2..6 to
@@ -1398,12 +1417,15 @@ func TestDisc1NeverIncrementsPastExistingEpisodesInZeroDBOrFlatFallback(t *testi
 		PlayAllNum: 7,
 		NativeDVD:  true,
 	})
+	// matchRuns ranks the matching T2..T6 suffix by its length.
+	requireEpisodeChoices(t, ch8, 5, 2, "2", "3", "4", "5", "6")
 	sugs8 := BuildSuggestionsWithOptions(extPremiereTitles, extPremiereTitles[:6], 7, ch8, BuildOptions{
 		Label:         "SIX_EP_SHOW_S1_D1",
 		FallbackMedia: "Six Ep Show",
 		Season:        1,
 		DiscNumber:    1,
 	})
+	requireSuggestions(t, sugs8, 1, 2, 3, 4, 5, 6, 7)
 	for i := 1; i < 6; i++ {
 		wantEp := string(rune('1' + i))
 		if sugs8[i].Episode != wantEp {
@@ -1445,41 +1467,44 @@ func officeSeason7Nodes() []MediaNode {
 	}}
 }
 
-func TestPlayAllSubsequenceSkipsInterleavedExtraOrAlternateCut(t *testing.T) {
-	nodes := officeSeason7Nodes()
+func officeSeason7Scan() (titles, order []model.Title, opts MatchOptions) {
 	// Exact Office S07 Disc 4 scan: Play All contains #4 (22:07), #5 (34:10 alternate/extra), #6 (22:08), #7 (36:14).
-	titles := []model.Title{
+	titles = []model.Title{
 		{Number: 1, Seconds: 6879, Chapters: 20, Source: "01"}, // Play All compilation
 		{Number: 4, Seconds: 1327, Chapters: 5, Source: "04"},  // 0:22:07 -> S07E20 Training Day
 		{Number: 5, Seconds: 2050, Chapters: 5, Source: "05"},  // 0:34:10 -> unmatched interloper
 		{Number: 6, Seconds: 1328, Chapters: 5, Source: "06"},  // 0:22:08 -> S07E21 Michael's Last Dundies
 		{Number: 7, Seconds: 2174, Chapters: 5, Source: "07"},  // 0:36:14 -> S07E22 Goodbye, Michael
 		{Number: 11, Seconds: 807, Chapters: 3, Source: "11"},  // 0:13:27 -> Extra
+		{Number: 12, Seconds: 372, Chapters: 2, Source: "12"},  // Bloopers
 	}
-	order := []model.Title{titles[1], titles[2], titles[3], titles[4]}
-	existing := map[int]bool{17: true, 18: true, 19: true}
-
-	// 1. Without >=2 corroborating extras (E19 is also 22:07, so left-shift slot replacement is runtime-compatible):
-	// Matches #4=E20, #6=E21, #7=E22 as "possible" (pre-filled, unselected), and #5 stays blank & unidentified!
-	ch := MatchCatalogWithOptions(nodes, titles, order, MatchOptions{
+	return titles, titles[1:5], MatchOptions{
 		Season:           7,
 		DiscNumber:       4,
 		PlayAllNum:       1,
 		NativeDVD:        true,
-		ExistingEpisodes: existing,
-	})
-	sugs := BuildSuggestionsWithOptions(titles, order, 1, ch, BuildOptions{
+		ExistingEpisodes: map[int]bool{17: true, 18: true, 19: true},
+	}
+}
+
+func TestPlayAllSubsequenceSkipsInterleavedExtraOrAlternateCut(t *testing.T) {
+	nodes := officeSeason7Nodes()
+	titles, order, matchOpts := officeSeason7Scan()
+	buildOpts := BuildOptions{
 		Label:            "THE_OFFICE_S7_D4",
 		FallbackMedia:    "The Office",
 		Season:           7,
 		DiscNumber:       4,
 		CatalogSource:    "live",
-		ExistingEpisodes: existing,
-	})
-	byNum := make(map[int]model.Suggestion, len(sugs))
-	for _, s := range sugs {
-		byNum[s.Title.Number] = s
+		ExistingEpisodes: matchOpts.ExistingEpisodes,
 	}
+
+	// 1. Without >=2 corroborating extras (E19 is also 22:07, so left-shift slot replacement is runtime-compatible):
+	// Matches #4=E20, #6=E21, #7=E22 as "possible" (pre-filled, unselected), and #5 stays blank & unidentified!
+	oneExtra := titles[:6]
+	ch := MatchCatalogWithOptions(nodes, oneExtra, order, matchOpts)
+	sugs := BuildSuggestionsWithOptions(oneExtra, order, 1, ch, buildOpts)
+	byNum := requireSuggestions(t, sugs, 1, 4, 5, 6, 7, 11)
 	wantEps := map[int]struct{ ep, title string }{
 		4: {"20", "Training Day"},
 		6: {"21", "Michael's Last Dundies"},
@@ -1499,28 +1524,9 @@ func TestPlayAllSubsequenceSkipsInterleavedExtraOrAlternateCut(t *testing.T) {
 	}
 
 	// 2. With >=2 matching extras on Disc 4 (ruling out Disc 3's E19): promotes #4, #6, #7 to likely + auto-selected!
-	titlesWithExtras := append(append([]model.Title(nil), titles...), model.Title{
-		Number: 12, Seconds: 372, Chapters: 2, Source: "12", // 0:06:12 -> Bloopers
-	})
-	ch2 := MatchCatalogWithOptions(nodes, titlesWithExtras, order, MatchOptions{
-		Season:           7,
-		DiscNumber:       4,
-		PlayAllNum:       1,
-		NativeDVD:        true,
-		ExistingEpisodes: existing,
-	})
-	sugs2 := BuildSuggestionsWithOptions(titlesWithExtras, order, 1, ch2, BuildOptions{
-		Label:            "THE_OFFICE_S7_D4",
-		FallbackMedia:    "The Office",
-		Season:           7,
-		DiscNumber:       4,
-		CatalogSource:    "live",
-		ExistingEpisodes: existing,
-	})
-	byNum2 := make(map[int]model.Suggestion, len(sugs2))
-	for _, s := range sugs2 {
-		byNum2[s.Title.Number] = s
-	}
+	ch2 := MatchCatalogWithOptions(nodes, titles, order, matchOpts)
+	sugs2 := BuildSuggestionsWithOptions(titles, order, 1, ch2, buildOpts)
+	byNum2 := requireSuggestions(t, sugs2, 1, 4, 5, 6, 7, 11, 12)
 	for num, want := range wantEps {
 		s := byNum2[num]
 		if s.Episode != want.ep || s.EpisodeTitle != want.title || s.Confidence != "likely" || !s.Selected {
@@ -1545,10 +1551,7 @@ func TestPlayAllSubsequenceSkipsInterleavedExtraOrAlternateCut(t *testing.T) {
 		FallbackMedia: "The Office",
 		Season:        7,
 	})
-	byNum3 := make(map[int]model.Suggestion, len(sugs3))
-	for _, s := range sugs3 {
-		byNum3[s.Title.Number] = s
-	}
+	byNum3 := requireSuggestions(t, sugs3, 1, 4, 5, 6, 7)
 	for num, want := range wantEps {
 		s := byNum3[num]
 		if s.Episode != want.ep || s.Confidence != "likely" || !s.Selected {
@@ -1557,6 +1560,16 @@ func TestPlayAllSubsequenceSkipsInterleavedExtraOrAlternateCut(t *testing.T) {
 	}
 	if s5 := byNum3[5]; s5.Episode != "" || s5.Selected {
 		t.Fatalf("conflict-free T5 interloper must stay blank and unselected, got %+v", s5)
+	}
+}
+
+func requireRuntimeOwner(t *testing.T, rows map[int]model.Suggestion, owner, rejected int, episode string) {
+	t.Helper()
+	if s := rows[owner]; !s.Selected || s.Episode != episode || s.ConfidenceRank != model.RankDiscRuntime+2 {
+		t.Fatalf("T%d should retain the two-episode disc runtime match for E%s, got %+v", owner, episode, s)
+	}
+	if s := rows[rejected]; s.Selected || s.Episode == episode {
+		t.Fatalf("T%d should stay unselected and leave E%s to T%d, got %+v", rejected, episode, owner, s)
 	}
 }
 
@@ -1628,10 +1641,7 @@ func TestPlayAllSubsequenceSafetyAgainstAmbiguityAndSlotReplacement(t *testing.T
 		FallbackMedia: "The Office",
 		Season:        7,
 	})
-	by5 := make(map[int]model.Suggestion, len(sugs5))
-	for _, s := range sugs5 {
-		by5[s.Title.Number] = s
-	}
+	by5 := requireSuggestions(t, sugs5, 4, 5, 6, 7, 8)
 	for num, wantEp := range map[int]string{4: "20", 6: "21", 7: "22", 8: "23"} {
 		if s := by5[num]; s.Episode != wantEp || !s.Selected || s.Confidence != "likely" {
 			t.Fatalf("5-title T%d: expected likely+selected E%s, got %+v", num, wantEp, s)
@@ -1710,29 +1720,16 @@ func TestPlayAllSubsequenceSafetyAgainstAmbiguityAndSlotReplacement(t *testing.T
 			Titles: extDisc4Titles,
 		}},
 	})
-	conflictTitles := []model.Title{
-		{Number: 1, Seconds: 6879, Chapters: 20, Source: "01"},
-		{Number: 4, Seconds: 1327, Chapters: 5, Source: "04"},
-		{Number: 5, Seconds: 2050, Chapters: 5, Source: "05"},
-		{Number: 6, Seconds: 1328, Chapters: 5, Source: "06"},
-		{Number: 7, Seconds: 2174, Chapters: 5, Source: "07"},
-		{Number: 11, Seconds: 807, Chapters: 3, Source: "11"},
-		{Number: 12, Seconds: 372, Chapters: 2, Source: "12"},
-	}
-	conflictOrder := []model.Title{conflictTitles[1], conflictTitles[2], conflictTitles[3], conflictTitles[4]}
-	chConflict := MatchCatalogWithOptions(conflictNodes, conflictTitles, conflictOrder, MatchOptions{
-		Season:           7,
-		DiscNumber:       4,
-		PlayAllNum:       1,
-		NativeDVD:        true,
-		ExistingEpisodes: map[int]bool{17: true, 18: true, 19: true},
-	})
-	sugsConflict := BuildSuggestionsWithOptions(conflictTitles, conflictOrder, 1, chConflict, BuildOptions{
+	conflictTitles, conflictOrder, matchOpts := officeSeason7Scan()
+	buildOpts := BuildOptions{
 		Label:         "THE_OFFICE_S7_D4",
 		FallbackMedia: "The Office",
 		Season:        7,
 		DiscNumber:    4,
-	})
+	}
+	chConflict := MatchCatalogWithOptions(conflictNodes, conflictTitles, conflictOrder, matchOpts)
+	sugsConflict := BuildSuggestionsWithOptions(conflictTitles, conflictOrder, 1, chConflict, buildOpts)
+	requireSuggestions(t, sugsConflict, 1, 4, 5, 6, 7, 11, 12)
 	for _, s := range sugsConflict {
 		if s.Selected {
 			t.Fatalf("conflicting releases must NOT auto-select T%d (%+v)", s.Title.Number, s)
@@ -1813,40 +1810,25 @@ func TestPlayAllSubsequenceSafetyAgainstAmbiguityAndSlotReplacement(t *testing.T
 
 	// 10. Retained stronger match (matchDiscRuntimes on a 2-ep extended E21/E22 disc) must block
 	// a standard subsequence from also selecting #6 as E21.
-	shortExtNodes := officeSeason7Nodes()
-	shortExtDisc4 := append([]EntryNode(nil), shortExtNodes[0].Releases[0].Discs[1].Titles[1:3]...)
-	shortExtDisc4[0] = EntryNode{
-		SourceFile: "00021.mpls",
-		Duration:   "0:34:10",
-		Item:       &ItemNode{Type: "Episode", Title: "Michael's Last Dundies (Producer's Cut)", Season: "7", Episode: "21"},
+	extendedNodes := func(release, duration string) []MediaNode {
+		nodes := officeSeason7Nodes()
+		nodes[0].Releases = append(nodes[0].Releases, ReleaseNode{
+			Title: release,
+			Discs: []DiscNode{{
+				Name: "Disc 4",
+				Titles: []EntryNode{
+					{SourceFile: "00021.mpls", Duration: duration, Item: &ItemNode{Type: "Episode", Title: "Michael's Last Dundies (Producer's Cut)", Season: "7", Episode: "21"}},
+					nodes[0].Releases[0].Discs[1].Titles[2], // E22
+				},
+			}},
+		})
+		return nodes
 	}
-	shortExtNodes[0].Releases = append(shortExtNodes[0].Releases, ReleaseNode{
-		Title: "Season 7 Extended Mini-Disc",
-		Discs: []DiscNode{{
-			Name:   "Disc 4",
-			Titles: shortExtDisc4,
-		}},
-	})
-	chShortExt := MatchCatalogWithOptions(shortExtNodes, conflictTitles, conflictOrder, MatchOptions{
-		Season:           7,
-		DiscNumber:       4,
-		PlayAllNum:       1,
-		NativeDVD:        true,
-		ExistingEpisodes: map[int]bool{17: true, 18: true, 19: true},
-	})
-	sugsShortExt := BuildSuggestionsWithOptions(conflictTitles, conflictOrder, 1, chShortExt, BuildOptions{
-		Label:         "THE_OFFICE_S7_D4",
-		FallbackMedia: "The Office",
-		Season:        7,
-		DiscNumber:    4,
-	})
-	byShortExt := make(map[int]model.Suggestion, len(sugsShortExt))
-	for _, s := range sugsShortExt {
-		byShortExt[s.Title.Number] = s
-	}
-	if byShortExt[6].Selected || byShortExt[6].Episode == "21" {
-		t.Fatalf("standard subsequence must NOT also select T6 as E21 when retained matchDiscRuntimes already owns E21 on T5: %+v", byShortExt[6])
-	}
+	shortExtNodes := extendedNodes("Season 7 Extended Mini-Disc", "0:34:10")
+	chShortExt := MatchCatalogWithOptions(shortExtNodes, conflictTitles, conflictOrder, matchOpts)
+	sugsShortExt := BuildSuggestionsWithOptions(conflictTitles, conflictOrder, 1, chShortExt, buildOpts)
+	byShortExt := requireSuggestions(t, sugsShortExt, 1, 4, 5, 6, 7, 11, 12)
+	requireRuntimeOwner(t, byShortExt, 5, 6, "21")
 
 	// 11. Incomplete sibling release missing E20 (only E21..E24) must NOT erase the full release's
 	// slot-replacement conflict on extMidTitles and auto-select #4 as E21.
@@ -1875,43 +1857,14 @@ func TestPlayAllSubsequenceSafetyAgainstAmbiguityAndSlotReplacement(t *testing.T
 
 	// 12. Retained stronger match on a title OUTSIDE Play All (T8 at 35:10 matching extended E21
 	// via matchDiscRuntimes) must still block a standard Play All subsequence from selecting T6 as E21.
-	outsideExtNodes := officeSeason7Nodes()
-	outsideExtDisc4 := append([]EntryNode(nil), outsideExtNodes[0].Releases[0].Discs[1].Titles[1:3]...)
-	outsideExtDisc4[0] = EntryNode{
-		SourceFile: "00021.mpls",
-		Duration:   "0:35:10",
-		Item:       &ItemNode{Type: "Episode", Title: "Michael's Last Dundies (Producer's Cut)", Season: "7", Episode: "21"},
-	}
-	outsideExtNodes[0].Releases = append(outsideExtNodes[0].Releases, ReleaseNode{
-		Title: "Season 7 Outside-Order Extended Cut",
-		Discs: []DiscNode{{
-			Name:   "Disc 4",
-			Titles: outsideExtDisc4,
-		}},
-	})
+	outsideExtNodes := extendedNodes("Season 7 Outside-Order Extended Cut", "0:35:10")
 	outsideTitles := append(append([]model.Title(nil), conflictTitles...), model.Title{
 		Number: 8, Seconds: 2110, Chapters: 5, Source: "08", // 0:35:10 outside Play All order
 	})
-	chOutside := MatchCatalogWithOptions(outsideExtNodes, outsideTitles, conflictOrder, MatchOptions{
-		Season:           7,
-		DiscNumber:       4,
-		PlayAllNum:       1,
-		NativeDVD:        true,
-		ExistingEpisodes: map[int]bool{17: true, 18: true, 19: true},
-	})
-	sugsOutside := BuildSuggestionsWithOptions(outsideTitles, conflictOrder, 1, chOutside, BuildOptions{
-		Label:         "THE_OFFICE_S7_D4",
-		FallbackMedia: "The Office",
-		Season:        7,
-		DiscNumber:    4,
-	})
-	byOutside := make(map[int]model.Suggestion, len(sugsOutside))
-	for _, s := range sugsOutside {
-		byOutside[s.Title.Number] = s
-	}
-	if byOutside[6].Selected || byOutside[6].Episode == "21" {
-		t.Fatalf("standard subsequence must NOT select T6 as E21 when non-Play-All T8 owns E21 via matchDiscRuntimes: %+v", byOutside[6])
-	}
+	chOutside := MatchCatalogWithOptions(outsideExtNodes, outsideTitles, conflictOrder, matchOpts)
+	sugsOutside := BuildSuggestionsWithOptions(outsideTitles, conflictOrder, 1, chOutside, buildOpts)
+	byOutside := requireSuggestions(t, sugsOutside, 1, 4, 5, 6, 7, 8, 11, 12)
+	requireRuntimeOwner(t, byOutside, 8, 6, "21")
 
 	// 13. Even without extras and with a 5th Play All title (T10=1326s for E23) enabling a
 	// rank-3 contiguous run T6/T7/T10 -> E21..E23, retained stronger owner T8 (extended E21)
@@ -1925,27 +1878,11 @@ func TestPlayAllSubsequenceSafetyAgainstAmbiguityAndSlotReplacement(t *testing.T
 		{Number: 10, Seconds: 1326, Chapters: 5, Source: "10"}, // E23
 		{Number: 8, Seconds: 2110, Chapters: 5, Source: "08"},  // 0:35:10 extended E21 outside Play All
 	}
-	noExtrasOrder := []model.Title{noExtrasTitles[1], noExtrasTitles[2], noExtrasTitles[3], noExtrasTitles[4], noExtrasTitles[5]}
-	chNoEx := MatchCatalogWithOptions(outsideExtNodes, noExtrasTitles, noExtrasOrder, MatchOptions{
-		Season:           7,
-		DiscNumber:       4,
-		PlayAllNum:       1,
-		NativeDVD:        true,
-		ExistingEpisodes: map[int]bool{17: true, 18: true, 19: true},
-	})
-	sugsNoEx := BuildSuggestionsWithOptions(noExtrasTitles, noExtrasOrder, 1, chNoEx, BuildOptions{
-		Label:         "THE_OFFICE_S7_D4",
-		FallbackMedia: "The Office",
-		Season:        7,
-		DiscNumber:    4,
-	})
-	byNoEx := make(map[int]model.Suggestion, len(sugsNoEx))
-	for _, s := range sugsNoEx {
-		byNoEx[s.Title.Number] = s
-	}
-	if byNoEx[6].Selected || byNoEx[6].Episode == "21" {
-		t.Fatalf("weak contiguous run must NOT select T6 as E21 when non-Play-All T8 owns E21 via matchDiscRuntimes: %+v", byNoEx[6])
-	}
+	noExtrasOrder := noExtrasTitles[1:6]
+	chNoEx := MatchCatalogWithOptions(outsideExtNodes, noExtrasTitles, noExtrasOrder, matchOpts)
+	sugsNoEx := BuildSuggestionsWithOptions(noExtrasTitles, noExtrasOrder, 1, chNoEx, buildOpts)
+	byNoEx := requireSuggestions(t, sugsNoEx, 1, 4, 5, 6, 7, 8, 10)
+	requireRuntimeOwner(t, byNoEx, 8, 6, "21")
 
 	// 14. Flat fallback must NOT reselect a rejected episode after weak runs are dropped:
 	// Play All T1..T3 = 1318, 1322, 1320 against a full S2 E6..E9 release and a partial S2 E6..E8 release.
@@ -2021,13 +1958,8 @@ func TestPlayAllSubsequenceSafetyAgainstAmbiguityAndSlotReplacement(t *testing.T
 	sugsFlatRetained := BuildSuggestionsWithOptions(flatRetainedTitles, flatFallbackOrder, 0, chFlatRetained, BuildOptions{
 		Label: "FLAT_FALLBACK_S2_D2", FallbackMedia: "Flat Fallback Show", Season: 2, DiscNumber: 2,
 	})
-	byFlatRet := make(map[int]model.Suggestion, len(sugsFlatRetained))
-	for _, s := range sugsFlatRetained {
-		byFlatRet[s.Title.Number] = s
-	}
-	if byFlatRet[3].Selected || byFlatRet[3].Episode == "8" {
-		t.Fatalf("matchFlatPlayAll must NOT select T3 as standard E8 when non-Play-All T8 owns E8: %+v", byFlatRet[3])
-	}
+	byFlatRet := requireSuggestions(t, sugsFlatRetained, 1, 2, 3, 8, 9)
+	requireRuntimeOwner(t, byFlatRet, 8, 3, "8")
 }
 
 func TestHasEpisodeGap(t *testing.T) {
@@ -2469,13 +2401,10 @@ func TestEmptyDurationEntryDoesNotQualifyShortStubRecovery(t *testing.T) {
 	}
 }
 
-func TestSiblingCombinedSpanDoesNotCreateFalseRuntimeUniqueness(t *testing.T) {
-	// Release 1: Disc 1 has timed E01 & E02 (22m); Disc 2 has 7s E03 & timed E04 (22m).
-	// Release 2 (sibling edition): combined E03-04 (44m).
-	// On a 2-title 22m Disc 2 with no extras/history, sibling E03-04 must NOT filter out
-	// Release 1's E03 windows and falsely promote Disc 1's E01-E02 to RankFlatLikely.
+func siblingDisc2Suggestions(t *testing.T, media, label string, sibling EntryNode) []model.Suggestion {
+	t.Helper()
 	nodes := []MediaNode{{
-		Title: "Sibling Combined Show",
+		Title: media,
 		Year:  2017,
 		Releases: []ReleaseNode{
 			{
@@ -2500,10 +2429,8 @@ func TestSiblingCombinedSpanDoesNotCreateFalseRuntimeUniqueness(t *testing.T) {
 			{
 				Title: "Alternate Edition Blu-ray",
 				Discs: []DiscNode{{
-					Name: "Season 1 Disc 2",
-					Titles: []EntryNode{
-						{Duration: "0:44:00", Item: &ItemNode{Type: "Episode", Title: "Ep 3-4 Combined", Season: "1", Episode: "3-4"}},
-					},
+					Name:   "Season 1 Disc 2",
+					Titles: []EntryNode{sibling},
 				}},
 			},
 		},
@@ -2520,10 +2447,22 @@ func TestSiblingCombinedSpanDoesNotCreateFalseRuntimeUniqueness(t *testing.T) {
 		NativeDVD:  true,
 	})
 	sugs := BuildSuggestionsWithOptions(titles, titles[:2], 3, ch, BuildOptions{
-		Label:         "SIBLING_COMBINED_SHOW_S1_D2",
-		FallbackMedia: "Sibling Combined Show",
+		Label:         label,
+		FallbackMedia: media,
 		Season:        1,
 		DiscNumber:    2,
+	})
+	requireSuggestions(t, sugs, 1, 2, 3)
+	return sugs
+}
+
+func TestSiblingCombinedSpanDoesNotCreateFalseRuntimeUniqueness(t *testing.T) {
+	// Release 1: Disc 1 has timed E01 & E02 (22m); Disc 2 has 7s E03 & timed E04 (22m).
+	// Release 2 (sibling edition): combined E03-04 (44m).
+	// On a 2-title 22m Disc 2 with no extras/history, sibling E03-04 must NOT filter out
+	// Release 1's E03 windows and falsely promote Disc 1's E01-E02 to RankFlatLikely.
+	sugs := siblingDisc2Suggestions(t, "Sibling Combined Show", "SIBLING_COMBINED_SHOW_S1_D2", EntryNode{
+		Duration: "0:44:00", Item: &ItemNode{Type: "Episode", Title: "Ep 3-4 Combined", Season: "1", Episode: "3-4"},
 	})
 	for i := 0; i < 2; i++ {
 		if sugs[i].Selected {
@@ -2537,56 +2476,8 @@ func TestDisplacedShortStubDoesNotCreateFalseRuntimeUniqueness(t *testing.T) {
 	// Release 2 (sibling): timed E03 lasting 22:08 (outside 3s tolerance of scanned 22:00).
 	// Displacing the 7s E03 stub with sibling's 22:08 E03 removes both E03 windows; the remaining
 	// Disc 1 E01-E02 window must NOT be treated as runtime-unique and auto-selected on Disc 2.
-	nodes := []MediaNode{{
-		Title: "Displaced Stub Show",
-		Year:  2017,
-		Releases: []ReleaseNode{
-			{
-				Title: "Standard Blu-ray",
-				Discs: []DiscNode{
-					{
-						Name: "Season 1 Disc 1",
-						Titles: []EntryNode{
-							{Duration: "0:22:00", Item: &ItemNode{Type: "Episode", Title: "Ep 1", Season: "1", Episode: "1"}},
-							{Duration: "0:22:00", Item: &ItemNode{Type: "Episode", Title: "Ep 2", Season: "1", Episode: "2"}},
-						},
-					},
-					{
-						Name: "Season 1 Disc 2",
-						Titles: []EntryNode{
-							{Duration: "0:00:07", Item: &ItemNode{Type: "Episode", Title: "Ep 3", Season: "1", Episode: "3"}},
-							{Duration: "0:22:00", Item: &ItemNode{Type: "Episode", Title: "Ep 4", Season: "1", Episode: "4"}},
-						},
-					},
-				},
-			},
-			{
-				Title: "Alternate Edition Blu-ray",
-				Discs: []DiscNode{{
-					Name: "Season 1 Disc 2",
-					Titles: []EntryNode{
-						{Duration: "0:22:08", Item: &ItemNode{Type: "Episode", Title: "Ep 3", Season: "1", Episode: "3"}},
-					},
-				}},
-			},
-		},
-	}}
-	titles := []model.Title{
-		{Number: 1, Seconds: 1320, Chapters: 5, Source: "01"},
-		{Number: 2, Seconds: 1320, Chapters: 5, Source: "02"},
-		{Number: 3, Seconds: 2640, Chapters: 10, Source: "03"},
-	}
-	ch := MatchCatalogWithOptions(nodes, titles, titles[:2], MatchOptions{
-		Season:     1,
-		DiscNumber: 2,
-		PlayAllNum: 3,
-		NativeDVD:  true,
-	})
-	sugs := BuildSuggestionsWithOptions(titles, titles[:2], 3, ch, BuildOptions{
-		Label:         "DISPLACED_STUB_SHOW_S1_D2",
-		FallbackMedia: "Displaced Stub Show",
-		Season:        1,
-		DiscNumber:    2,
+	sugs := siblingDisc2Suggestions(t, "Displaced Stub Show", "DISPLACED_STUB_SHOW_S1_D2", EntryNode{
+		Duration: "0:22:08", Item: &ItemNode{Type: "Episode", Title: "Ep 3", Season: "1", Episode: "3"},
 	})
 	for i := 0; i < 2; i++ {
 		if sugs[i].Selected {
