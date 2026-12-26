@@ -1578,12 +1578,6 @@ func (s *Service) Extract(ctx context.Context, req model.ExtractRequest) error {
 	}
 	scan := cloneScan(s.state.Scan)
 	aliases := s.dvdAliases
-	autoEject := s.state.AutoEject
-	if req.AutoEject != nil {
-		autoEject = *req.AutoEject
-		s.state.AutoEject = autoEject
-	}
-
 	// Build lookup map of titles (include physical DVD titles so any explicit DVD title ID is valid).
 	titleMap := make(map[int]model.Title)
 	for _, t := range scan.Titles {
@@ -1639,6 +1633,10 @@ func (s *Service) Extract(ctx context.Context, req model.ExtractRequest) error {
 		})
 	}
 
+	if req.AutoEject != nil {
+		s.state.AutoEject = *req.AutoEject
+	}
+	autoEject := s.state.AutoEject
 	extCtx, cancel := context.WithCancel(s.baseCtx)
 	s.activeOpID++
 	opID := s.activeOpID
@@ -1719,7 +1717,7 @@ func (s *Service) Extract(ctx context.Context, req model.ExtractRequest) error {
 
 			// Verify disc hasn't been swapped before starting this title.
 			if fresh, err := s.drives.RefreshAfterEvent(extCtx, scan.Device, curSeq, scan.FSUUID); err != nil {
-				s.failExtractionAndNotify(opID, extCtx, scan, "Stopped extraction: %v", err)
+				s.failExtractionAndNotify(opID, extCtx, scan, true, "Stopped extraction: %v", err)
 				return
 			} else if fresh != nil {
 				curSeq = fresh.DiskSeq
@@ -1733,7 +1731,7 @@ func (s *Service) Extract(ctx context.Context, req model.ExtractRequest) error {
 					s.addLog("Mapping DVD titles with MakeMKV...")
 					info, err := s.mkv.Info(extCtx, scan.Device)
 					if err != nil {
-						s.failExtractionAndNotify(opID, extCtx, scan, "MakeMKV DVD scan failed: %v", err)
+						s.failExtractionAndNotify(opID, extCtx, scan, true, "MakeMKV DVD scan failed: %v", err)
 						return
 					}
 					dvdScan = info.Titles
@@ -1808,7 +1806,7 @@ func (s *Service) Extract(ctx context.Context, req model.ExtractRequest) error {
 			}()
 			if jobErr != nil {
 				if swapErr != nil {
-					s.failExtractionAndNotify(opID, extCtx, scan, "Discarded output: %v", swapErr)
+					s.failExtractionAndNotify(opID, extCtx, scan, true, "Discarded output: %v", swapErr)
 					return
 				}
 				if extCtx.Err() != nil {
@@ -1906,27 +1904,8 @@ func (s *Service) Extract(ctx context.Context, req model.ExtractRequest) error {
 		}
 
 		if failures > 0 {
-			msg := fmt.Sprintf("Finished with %d failure(s). Completed files are safe.", failures)
-			s.mu.Lock()
-			if s.activeOpID == opID {
-				s.activeCancel = nil
-			}
-			if s.cancelledOpID == opID || extCtx.Err() != nil {
-				s.state.Phase = "error"
-				s.state.Progress.Active = false
-				s.state.Message = "Extraction cancelled."
-				s.broadcastLocked()
-				s.mu.Unlock()
-				s.addLog("ERROR: Extraction cancelled.")
-				return
-			}
-			s.state.Phase = "error"
-			s.state.Progress.Active = false
-			s.state.Message = msg
-			ev := s.buildNotifyEventLocked(scan, false, false, msg)
-			s.broadcastLocked()
-			s.mu.Unlock()
-			s.notifyExtractionOutcome(ev)
+			// Each failed job has already been logged.
+			s.failExtractionAndNotify(opID, extCtx, scan, false, "Finished with %d failure(s). Completed files are safe.", failures)
 			return
 		}
 
@@ -2001,7 +1980,7 @@ func (s *Service) buildNotifyEventLocked(scan *model.DiscScan, success, ejected 
 	}
 }
 
-func (s *Service) failExtractionAndNotify(opID uint64, extCtx context.Context, scan *model.DiscScan, format string, args ...any) {
+func (s *Service) failExtractionAndNotify(opID uint64, extCtx context.Context, scan *model.DiscScan, logError bool, format string, args ...any) {
 	msg := fmt.Sprintf(format, args...)
 	s.mu.Lock()
 	if s.activeOpID == opID {
@@ -2022,7 +2001,9 @@ func (s *Service) failExtractionAndNotify(opID uint64, extCtx context.Context, s
 	ev := s.buildNotifyEventLocked(scan, false, false, msg)
 	s.broadcastLocked()
 	s.mu.Unlock()
-	s.addLog("ERROR: %s", msg)
+	if logError {
+		s.addLog("ERROR: %s", msg)
+	}
 	s.notifyExtractionOutcome(ev)
 }
 
