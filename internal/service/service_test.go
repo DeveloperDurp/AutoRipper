@@ -30,9 +30,7 @@ type fakeDriveManager struct {
 func (f *fakeDriveManager) Detect(_ context.Context, _ string) (model.DriveProps, error) {
 	return f.props, nil
 }
-func (f *fakeDriveManager) DriveStatus(_ string) (int, error) { return 4, nil }
-func (f *fakeDriveManager) DiskSeq(_ string) (string, error)  { return f.props.DiskSeq, nil }
-func (f *fakeDriveManager) CheckBusy(_ string) error          { return nil }
+func (f *fakeDriveManager) CheckBusy(_ string) error { return nil }
 func (f *fakeDriveManager) RefreshAfterEvent(_ context.Context, _, _, _ string) (*model.DriveProps, error) {
 	return nil, nil
 }

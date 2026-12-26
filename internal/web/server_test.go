@@ -23,9 +23,7 @@ type stubDrive struct{}
 func (stubDrive) Detect(_ context.Context, _ string) (model.DriveProps, error) {
 	return model.DriveProps{Device: "/dev/sr0", DiskSeq: "1", FSUUID: "u1", FSLabel: "INTERSTELLAR", IsBluRay: true, HasMedia: true}, nil
 }
-func (stubDrive) DriveStatus(_ string) (int, error) { return 4, nil }
-func (stubDrive) DiskSeq(_ string) (string, error)  { return "1", nil }
-func (stubDrive) CheckBusy(_ string) error          { return nil }
+func (stubDrive) CheckBusy(_ string) error { return nil }
 func (stubDrive) RefreshAfterEvent(_ context.Context, _, _, _ string) (*model.DriveProps, error) {
 	return nil, nil
 }

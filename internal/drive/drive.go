@@ -46,8 +46,6 @@ var (
 // Manager abstracts Linux optical drive probing, safety checks, and ejection.
 type Manager interface {
 	Detect(ctx context.Context, requested string) (model.DriveProps, error)
-	DriveStatus(dev string) (int, error)
-	DiskSeq(dev string) (string, error)
 	CheckBusy(dev string) error
 	RefreshAfterEvent(ctx context.Context, dev, oldSeq, oldUUID string) (*model.DriveProps, error)
 	Eject(ctx context.Context, dev string) error

@@ -66,7 +66,6 @@ type Service struct {
 	mkv      makemkv.Runner
 	catalog  catalog.Client
 	verifier plex.Verifier
-	notifier notify.Notifier
 	readDVD  DVDReader
 
 	mu            sync.RWMutex
@@ -74,7 +73,6 @@ type Service struct {
 	baseCancel    context.CancelFunc
 	shuttingDown  bool
 	workers       sync.WaitGroup
-	instanceID    string
 	state         model.AppState
 	lastSeenKey   string // device + "|" + fsuuid + "|" + fslabel (with diskseq fallback when fsuuid is empty)
 	scanSeq       uint64
@@ -95,7 +93,7 @@ type Service struct {
 
 func (s *Service) nextScanIDLocked() string {
 	s.scanSeq++
-	return fmt.Sprintf("%s-%d", s.instanceID, s.scanSeq)
+	return fmt.Sprintf("%s-%d", s.state.InstanceID, s.scanSeq)
 }
 
 func New(cfg Config, dm drive.Manager, mk makemkv.Runner, cat catalog.Client, ver plex.Verifier) *Service {
@@ -114,23 +112,20 @@ func New(cfg Config, dm drive.Manager, mk makemkv.Runner, cat catalog.Client, ve
 		cfg.StagingDir = cfg.OutputDir
 	}
 	baseCtx, baseCancel := context.WithCancel(context.Background())
-	instID := rand.Text()
 	s := &Service{
 		cfg:         cfg,
 		drives:      dm,
 		mkv:         mk,
 		catalog:     cat,
 		verifier:    ver,
-		notifier:    cfg.Notifier,
 		readDVD:     dvd.ReadTitlesFromDevice,
 		baseCtx:     baseCtx,
 		baseCancel:  baseCancel,
-		instanceID:  instID,
 		subscribers: make(map[chan model.AppState]struct{}),
 		discHistory: make(map[string]*discRipHistory),
 		state: model.AppState{
 			Version:    cfg.Version,
-			InstanceID: instID,
+			InstanceID: rand.Text(),
 			Revision:   1,
 			Phase:      "idle",
 			Message:    "Waiting for a disc...",
@@ -705,11 +700,8 @@ func (s *Service) applyCatalog(ctx context.Context, scan *model.DiscScan, overri
 		}
 	}
 	scan.QueryTitle = hint
-	scan.CatalogMedia = ""
-	scan.CatalogMatches = 0
 	scan.CatalogError = ""
 	scan.CatalogSource = "none"
-	scan.SeasonEpisodes = nil
 
 	// Reconstruct order slice from scan.OrderNumbers before lookup so we know whether this looks like a TV disc.
 	byNum := make(map[int]model.Title, len(scan.Titles))
@@ -760,11 +752,7 @@ func (s *Service) applyCatalog(ctx context.Context, scan *model.DiscScan, overri
 		fallbackMedia = scan.QueryTitle
 	}
 	rawExisting := scanExistingForMedia(s.cfg.OutputDir, fallbackMedia, scan.QueryTitle, season)
-	confirmedFilterSeason := 0
-	if seasonOverride > 0 {
-		confirmedFilterSeason = seasonOverride
-	}
-	existingEps, confirmedStartEp, confirmedTitleEps := filterExistingEpisodesForDisc(rawExisting, hist, scan, order, fallbackMedia, scan.QueryTitle, season, confirmedFilterSeason)
+	existingEps, confirmedStartEp, confirmedTitleEps := filterExistingEpisodesForDisc(rawExisting, hist, scan, order, fallbackMedia, scan.QueryTitle, season, seasonOverride)
 
 	matchOpts := catalog.MatchOptions{
 		Season:                 season,
@@ -787,7 +775,6 @@ func (s *Service) applyCatalog(ctx context.Context, scan *model.DiscScan, overri
 		retryOpts := matchOpts
 		retryOpts.Season = 0
 		retryOpts.ExistingEpisodes = nil
-		retryOpts.ConfirmedStartEp = 0
 		retryChoices := catalog.MatchCatalogWithOptions(nodes, scan.Titles, order, retryOpts)
 		if (noPrimary && hasPrimaryMatch(retryChoices)) ||
 			(onlySubseq && (maxPrimaryRank(retryChoices) >= model.RankDiscRuntime || hasCompleteUnambiguousOrderRun(retryChoices, order))) {
@@ -829,7 +816,7 @@ func (s *Service) applyCatalog(ctx context.Context, scan *model.DiscScan, overri
 					fallbackMedia = scan.QueryTitle
 				}
 				rawExisting = scanExistingForMedia(s.cfg.OutputDir, fallbackMedia, scan.QueryTitle, season)
-				existingEps, confirmedStartEp, confirmedTitleEps = filterExistingEpisodesForDisc(rawExisting, hist, scan, order, fallbackMedia, scan.QueryTitle, season, confirmedFilterSeason)
+				existingEps, confirmedStartEp, confirmedTitleEps = filterExistingEpisodesForDisc(rawExisting, hist, scan, order, fallbackMedia, scan.QueryTitle, season, seasonOverride)
 				matchOpts.ExistingEpisodes = existingEps
 				matchOpts.ConfirmedStartEp = confirmedStartEp
 				matchOpts.ConfirmedTitleEpisodes = confirmedTitleEps
@@ -1169,9 +1156,6 @@ func (s *Service) recordDiscEntriesLocked(scan *model.DiscScan, skipped []confir
 	if len(keys) == 0 {
 		return
 	}
-	if s.discHistory == nil {
-		s.discHistory = make(map[string]*discRipHistory)
-	}
 	if len(s.discHistory) >= maxDiscHistoryKeys {
 		// Evict entries that don't belong to the active disc to keep memory bounded.
 		keep := make(map[string]bool, len(keys))
@@ -1366,9 +1350,6 @@ func filterCompatibleFallbackNodes(primary, fallback []catalog.MediaNode, season
 					stubAnyTVYears[media.Year] = true
 					if wantSeason != "" {
 						sn := strings.TrimLeft(strings.TrimSpace(entry.Item.Season), "0")
-						if sn == "" && strings.TrimSpace(entry.Item.Season) != "" {
-							sn = "0"
-						}
 						if sn == wantSeason {
 							stubSeasonYears[media.Year] = true
 						}
@@ -1489,27 +1470,20 @@ func onlySubsequencePrimaryMatches(choices catalog.Choices) bool {
 	return found
 }
 
-// hasCompleteUnambiguousOrderRun reports whether every Play All title in order has a single
-// unambiguous Episode match at a complete-sequence rank (contiguous matchRuns covering all of
-// order, RankFlatLikely, or a verified >= RankDiscRuntime tier).
+// The caller already accepts disc-runtime and higher primary matches.
+// For weaker ranks, require one complete and unambiguous Play All sequence.
 func hasCompleteUnambiguousOrderRun(choices catalog.Choices, order []model.Title) bool {
 	if len(order) < 2 {
 		return false
 	}
 	for _, t := range order {
 		ranks := choices[t.Number]
-		if len(ranks) == 0 {
-			return false
-		}
 		best := 0
 		for r := range ranks {
-			if r > best {
-				best = r
-			}
+			best = max(best, r)
 		}
 		isCompleteRank := (best >= len(order) && best < model.RankFlatAmbiguous) ||
-			best == model.RankFlatLikely ||
-			best >= model.RankDiscRuntime
+			best == model.RankFlatLikely
 		if !isCompleteRank || len(ranks[best]) != 1 {
 			return false
 		}
@@ -1527,9 +1501,7 @@ func singleMatchedEpisodeSeason(choices catalog.Choices) int {
 	for _, ranks := range choices {
 		best := 0
 		for r := range ranks {
-			if r > best {
-				best = r
-			}
+			best = max(best, r)
 		}
 		for m := range ranks[best] {
 			if m.Kind != "Episode" || m.Season == "" {
@@ -1931,7 +1903,6 @@ func (s *Service) Extract(ctx context.Context, req model.ExtractRequest) error {
 			s.mu.Lock()
 			s.recordDiscEntriesLocked(scan, skippedItems, nil, false)
 			s.mu.Unlock()
-			skippedItems = nil
 		}
 
 		if failures > 0 {
@@ -2056,12 +2027,12 @@ func (s *Service) failExtractionAndNotify(opID uint64, extCtx context.Context, s
 }
 
 func (s *Service) notifyExtractionOutcome(ev notify.Event) {
-	if s.notifier == nil {
+	if s.cfg.Notifier == nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(s.baseCtx, notifyTimeout)
 	defer cancel()
-	if err := s.notifier.Notify(ctx, ev); err != nil {
+	if err := s.cfg.Notifier.Notify(ctx, ev); err != nil {
 		s.addLog("Warning: Gotify notification failed: %v", err)
 		return
 	}
