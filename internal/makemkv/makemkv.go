@@ -6,7 +6,7 @@ import (
 	"encoding/csv"
 	"errors"
 	"fmt"
-	"os"
+	"math"
 	"os/exec"
 	"regexp"
 	"sort"
@@ -38,13 +38,8 @@ type Runner interface {
 
 // ExecRunner invokes native `makemkvcon` (or Flatpak fallback if absent).
 type ExecRunner struct {
-	InfoTimeout time.Duration
-	Command     []string // Optional override; auto-detected if empty.
-	ConfigDir   string   // Optional MakeMKV config dir (e.g. /config/.MakeMKV); adjusts HOME if needed.
-}
-
-func NewExecRunner() *ExecRunner {
-	return &ExecRunner{InfoTimeout: 5 * time.Minute}
+	Command   []string // Optional override; auto-detected if empty.
+	ConfigDir string   // Optional MakeMKV config dir (e.g. /config/.MakeMKV); adjusts HOME if needed.
 }
 
 func (r *ExecRunner) applyConfigEnv(cmd *exec.Cmd) error {
@@ -55,15 +50,7 @@ func (r *ExecRunner) applyConfigEnv(cmd *exec.Cmd) error {
 	if err != nil {
 		return err
 	}
-	env := os.Environ()
-	out := make([]string, 0, len(env)+1)
-	for _, kv := range env {
-		if !strings.HasPrefix(kv, "HOME=") {
-			out = append(out, kv)
-		}
-	}
-	out = append(out, "HOME="+parent)
-	cmd.Env = out
+	cmd.Env = append(cmd.Environ(), "HOME="+parent)
 	return nil
 }
 
@@ -78,11 +65,9 @@ func (r *ExecRunner) baseCmd() []string {
 }
 
 func (r *ExecRunner) Info(ctx context.Context, dev string) (InfoResult, error) {
-	if r.InfoTimeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, r.InfoTimeout)
-		defer cancel()
-	}
+	const infoTimeout = 5 * time.Minute
+	ctx, cancel := context.WithTimeout(ctx, infoTimeout)
+	defer cancel()
 	base := r.baseCmd()
 	args := append(base[1:], "-r", "--noscan", "--minlength=0", "info", "dev:"+dev)
 	cmd := exec.CommandContext(ctx, base[0], args...)
@@ -93,7 +78,7 @@ func (r *ExecRunner) Info(ctx context.Context, dev string) (InfoResult, error) {
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return InfoResult{}, fmt.Errorf("MakeMKV info timed out after %s (drive may need a power cycle)", r.InfoTimeout)
+			return InfoResult{}, fmt.Errorf("MakeMKV info timed out after %s (drive may need a power cycle)", infoTimeout)
 		}
 		return InfoResult{}, fmt.Errorf("MakeMKV info failed: %w: %s", err, tailMessages(string(out), 400))
 	}
@@ -137,6 +122,13 @@ func (r *ExecRunner) ExtractMKV(ctx context.Context, dev string, titleIndex int,
 			lastMsg = msg
 		}
 	}
+	if err := scanner.Err(); err != nil {
+		// Stop the writer (including wrapper children on Linux) before waiting on a full pipe.
+		_ = cmd.Cancel()
+		_ = stdout.Close()
+		_ = cmd.Wait()
+		return raw.String(), fmt.Errorf("read MakeMKV output: %w", err)
+	}
 	waitErr := cmd.Wait()
 	text := raw.String()
 	if waitErr != nil {
@@ -151,14 +143,18 @@ func ParsePRGV(line string) (currentPct, totalPct float64, ok bool) {
 	if !found {
 		return 0, 0, false
 	}
-	parts := strings.Split(rest, ",")
-	if len(parts) < 3 {
-		return 0, 0, false
+	var values [3]float64
+	for i := range values {
+		field, next, _ := strings.Cut(rest, ",")
+		rest = next
+		v, err := strconv.ParseFloat(field, 64)
+		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+			return 0, 0, false
+		}
+		values[i] = v
 	}
-	cur, err1 := strconv.ParseFloat(parts[0], 64)
-	tot, err2 := strconv.ParseFloat(parts[1], 64)
-	maxVal, err3 := strconv.ParseFloat(parts[2], 64)
-	if err1 != nil || err2 != nil || err3 != nil || maxVal <= 0 {
+	cur, tot, maxVal := values[0], values[1], values[2]
+	if maxVal <= 0 {
 		return 0, 0, false
 	}
 	return clampPct(cur / maxVal * 100), clampPct(tot / maxVal * 100), true
@@ -241,9 +237,6 @@ func ParseRobot(text string) (InfoResult, error) {
 	var titles []model.Title
 	for _, id := range ids {
 		f := fields[id]
-		if f["9"] == "" {
-			continue
-		}
 		sec, err := ParseSeconds(f["9"])
 		if err != nil {
 			continue
@@ -287,18 +280,21 @@ func ParseRobot(text string) (InfoResult, error) {
 	if medium == "" {
 		medium = "Disc"
 	}
-	gid := ""
-	for _, v := range disc {
-		if hex40Re.MatchString(v) {
-			gid = strings.ToUpper(v)
-			break
+	gid := disc["61"]
+	if !hex40Re.MatchString(gid) {
+		// Older records can put the ID elsewhere. Break ties independently of map order.
+		gid = ""
+		for _, v := range disc {
+			if hex40Re.MatchString(v) && (gid == "" || v < gid) {
+				gid = v
+			}
 		}
 	}
 	return InfoResult{
 		Label:        label,
 		AltLabel:     alt,
 		Medium:       medium,
-		GlobalDiscID: gid,
+		GlobalDiscID: strings.ToUpper(gid),
 		Titles:       titles,
 		Warnings:     warnings,
 	}, nil

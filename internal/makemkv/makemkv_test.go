@@ -1,6 +1,7 @@
 package makemkv
 
 import (
+	"strings"
 	"testing"
 
 	"gitlab.durp.info/durfy/apps/autoripper/internal/model"
@@ -17,6 +18,7 @@ TINFO:4,9,0,"1:05:39"
 TINFO:4,11,0,"16807077888"
 TINFO:4,16,0,"00901.mpls"
 TINFO:4,26,0,"1156"
+TINFO:7,8,0,"1"
 TINFO:15,9,0,"1:23:45"
 `
 	res, err := ParseRobot(raw)
@@ -43,10 +45,36 @@ TINFO:15,9,0,"1:23:45"
 	}
 }
 
+func TestParseRobotDiscID(t *testing.T) {
+	const raw = `CINFO:2,0,"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+CINFO:30,0,"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+TINFO:0,9,0,"0:20:00"
+`
+	for id, want := range map[string]string{
+		`CINFO:61,0,"cccccccccccccccccccccccccccccccccccccccc"`: strings.Repeat("C", 40),
+		`CINFO:61,0,"invalid"`: strings.Repeat("A", 40),
+		"":                     strings.Repeat("A", 40),
+	} {
+		got, err := ParseRobot(raw + id)
+		if err != nil || got.GlobalDiscID != want {
+			t.Errorf("with %q got ID %q, %v, want %q", id, got.GlobalDiscID, err, want)
+		}
+	}
+}
+
 func TestParseProgress(t *testing.T) {
 	cur, tot, ok := ParsePRGV("PRGV:32768,16384,65536")
 	if !ok || cur != 50 || tot != 25 {
 		t.Fatalf("ParsePRGV = (%v, %v, %v), want (50, 25, true)", cur, tot, ok)
+	}
+	for _, line := range []string{
+		"PRGV:NaN,1,2", "PRGV:1,NaN,2", "PRGV:1,2,NaN",
+		"PRGV:-Inf,1,2", "PRGV:1,Inf,2", "PRGV:1,2,+Inf",
+		"PRGV:1,2", "PRGV:1,2,0",
+	} {
+		if _, _, ok := ParsePRGV(line); ok {
+			t.Errorf("accepted invalid progress %q", line)
+		}
 	}
 	msg, ok := ParsePRGT(`PRGT:5024,0,"Saving to MKV file"`)
 	if !ok || msg != "Saving to MKV file" {
@@ -55,11 +83,12 @@ func TestParseProgress(t *testing.T) {
 }
 
 func TestValidateExtractionOutput(t *testing.T) {
-	if err := ValidateExtractionOutput(`MSG:5005,128,1,"1 titles saved","%1 titles saved","1"`); err != nil {
+	const saved = `MSG:5005,128,1,"1 titles saved","%1 titles saved","1"`
+	if err := ValidateExtractionOutput(saved); err != nil {
 		t.Fatalf("expected valid extraction output, got %v", err)
 	}
-	if err := ValidateExtractionOutput(`MSG:5003,0,0,"Failed to save title 0"`); err == nil {
-		t.Fatal("expected error on MSG:5003")
+	if err := ValidateExtractionOutput(saved + "\n" + `MSG:5003,0,0,"Failed to save title 0"`); err == nil || !strings.Contains(err.Error(), "MSG:5003") {
+		t.Fatalf("expected MSG:5003 to override save confirmation, got %v", err)
 	}
 	if err := ValidateExtractionOutput(`MSG:5005,128,1,"0 titles saved","%1 titles saved","0"`); err == nil {
 		t.Fatal("expected error when 0 titles saved")

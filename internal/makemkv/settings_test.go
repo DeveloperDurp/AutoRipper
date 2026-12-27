@@ -51,6 +51,10 @@ func TestConfigureSettingsInjectsAndPreserves(t *testing.T) {
 }
 
 func TestConfigureSettingsNoOpWhenEmpty(t *testing.T) {
+	t.Setenv("HOME", "")
+	if changed, err := ConfigureSettings(SettingsOptions{}); changed || err != nil {
+		t.Fatalf("expected no-op without HOME, got (%v, %v)", changed, err)
+	}
 	dir := filepath.Join(t.TempDir(), ".MakeMKV")
 	changed, err := ConfigureSettings(SettingsOptions{ConfigDir: dir})
 	if err != nil || changed {
@@ -58,6 +62,46 @@ func TestConfigureSettingsNoOpWhenEmpty(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "settings.conf")); !os.IsNotExist(err) {
 		t.Fatal("settings.conf should not be created when no options are set")
+	}
+}
+
+func TestConfigureSettingsConcurrent(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), ".MakeMKV")
+	// Writers can create and replace known files without listing the directory.
+	if err := os.Mkdir(dir, 0o300); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(dir, 0o700) })
+	path := filepath.Join(dir, "settings.conf")
+	if err := os.WriteFile(path+".tmp", []byte("unrelated"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	start := make(chan struct{})
+	const writers = 48
+	done := make(chan error, writers)
+	for i := range writers {
+		go func() {
+			opts := SettingsOptions{ConfigDir: dir, SDFStop: "*"}
+			if i == 0 {
+				opts = SettingsOptions{ConfigDir: dir, Key: "T-test"}
+			}
+			<-start
+			_, err := ConfigureSettings(opts)
+			done <- err
+		}()
+	}
+	close(start)
+	for range writers {
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}
+	const key, stop = "app_Key = \"T-test\"\n", "sdf_Stop = \"*\"\n"
+	if b, err := os.ReadFile(path); err != nil || (string(b) != key+stop && string(b) != stop+key) {
+		t.Errorf("missing concurrent update: %q, %v", b, err)
+	}
+	if b, err := os.ReadFile(path + ".tmp"); err != nil || string(b) != "unrelated" {
+		t.Errorf("shared temp file changed: %q, %v", b, err)
 	}
 }
 

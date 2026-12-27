@@ -1,6 +1,7 @@
 package makemkv
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -41,15 +42,6 @@ func ResolveSettingsDir(configDir string) (dir, homeDir string, err error) {
 // any non-empty values from opts, preserving existing unrelated settings. Returns true if
 // settings.conf was updated.
 func ConfigureSettings(opts SettingsOptions) (bool, error) {
-	var resolvedDir string
-	if strings.TrimSpace(opts.ConfigDir) != "" {
-		var err error
-		resolvedDir, _, err = ResolveSettingsDir(opts.ConfigDir)
-		if err != nil {
-			return false, err
-		}
-	}
-
 	updates := make(map[string]string)
 	if k := sanitizeConfValue(opts.Key); k != "" {
 		updates["app_Key"] = k
@@ -57,21 +49,23 @@ func ConfigureSettings(opts SettingsOptions) (bool, error) {
 	if s := sanitizeConfValue(opts.SDFStop); s != "" {
 		updates["sdf_Stop"] = s
 	}
-	if len(updates) == 0 {
+	if len(updates) == 0 && strings.TrimSpace(opts.ConfigDir) == "" {
 		return false, nil
 	}
 
-	dir := resolvedDir
-	if dir == "" {
-		var err error
-		dir, _, err = ResolveSettingsDir("")
-		if err != nil {
-			return false, err
-		}
+	dir, _, err := ResolveSettingsDir(opts.ConfigDir)
+	if err != nil || len(updates) == 0 {
+		return false, err
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return false, fmt.Errorf("create MakeMKV config dir: %w", err)
 	}
+
+	unlock, err := lockSettingsDir(dir)
+	if err != nil {
+		return false, fmt.Errorf("lock MakeMKV config dir: %w", err)
+	}
+	defer unlock()
 
 	path := filepath.Join(dir, "settings.conf")
 	existing, err := os.ReadFile(path)
@@ -79,20 +73,24 @@ func ConfigureSettings(opts SettingsOptions) (bool, error) {
 		return false, fmt.Errorf("read %s: %w", path, err)
 	}
 
-	merged := MergeSettingsConf(string(existing), updates)
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, []byte(merged), 0o600); err != nil {
-		return false, fmt.Errorf("write %s: %w", tmp, err)
+	merged := mergeSettingsConf(string(existing), updates)
+	tmp, err := os.CreateTemp(dir, ".settings.conf-*")
+	if err != nil {
+		return false, fmt.Errorf("create temporary settings: %w", err)
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
+	_, writeErr := tmp.WriteString(merged)
+	if err := errors.Join(writeErr, tmp.Close()); err != nil {
+		_ = os.Remove(tmp.Name())
+		return false, fmt.Errorf("write %s: %w", tmp.Name(), err)
+	}
+	if err := os.Rename(tmp.Name(), path); err != nil {
+		_ = os.Remove(tmp.Name())
 		return false, fmt.Errorf("rename %s: %w", path, err)
 	}
 	return true, nil
 }
 
-// MergeSettingsConf updates or appends key = "value" lines in MakeMKV settings.conf content.
-func MergeSettingsConf(existing string, updates map[string]string) string {
+func mergeSettingsConf(existing string, updates map[string]string) string {
 	seen := make(map[string]bool, len(updates))
 	var out []string
 
@@ -116,12 +114,6 @@ func MergeSettingsConf(existing string, updates map[string]string) string {
 	// Append newly added keys in deterministic order.
 	for _, key := range []string{"app_Key", "sdf_Stop"} {
 		if val, ok := updates[key]; ok && !seen[key] {
-			out = append(out, fmt.Sprintf(`%s = "%s"`, key, val))
-			seen[key] = true
-		}
-	}
-	for key, val := range updates {
-		if !seen[key] {
 			out = append(out, fmt.Sprintf(`%s = "%s"`, key, val))
 		}
 	}

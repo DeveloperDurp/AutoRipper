@@ -3,8 +3,10 @@
 package makemkv
 
 import (
+	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -13,6 +15,34 @@ import (
 	"testing"
 	"time"
 )
+
+func TestExtractMKVOversizedLine(t *testing.T) {
+	for name, script := range map[string]string{
+		"clean exit":   "echo $$; exec head -c 1048576 /dev/zero",
+		"blocked pipe": "sleep 60 & echo $$ $!; head -c 2097152 /dev/zero; wait",
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			r := ExecRunner{Command: []string{"sh", "-c", script}}
+			out, err := r.ExtractMKV(ctx, "/dev/null", 0, t.TempDir(), nil)
+			if !errors.Is(err, bufio.ErrTooLong) || ctx.Err() != nil {
+				t.Errorf("expected scanner error before timeout, got %v (context %v)", err, ctx.Err())
+			}
+			var pid, child int
+			fmt.Sscan(out, &pid, &child)
+			if pid <= 0 || !errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
+				t.Errorf("missing partial output or unreaped command: pid %d", pid)
+			}
+			if name == "blocked pipe" {
+				if child <= 0 {
+					t.Fatal("missing child PID")
+				}
+				assertProcessTerminated(t, child)
+			}
+		})
+	}
+}
 
 func TestExtractMKVCancelKillsProcessGroup(t *testing.T) {
 	tmp := t.TempDir()
@@ -46,6 +76,11 @@ func TestExtractMKVCancelKillsProcessGroup(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for ExtractMKV exit")
 	}
+	assertProcessTerminated(t, childPID)
+}
+
+func assertProcessTerminated(t *testing.T, childPID int) {
+	t.Helper()
 	for dl := time.Now().Add(2 * time.Second); time.Now().Before(dl); time.Sleep(20 * time.Millisecond) {
 		if isProcessTerminated(childPID) {
 			return

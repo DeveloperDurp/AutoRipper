@@ -196,8 +196,7 @@ func main() {
 	defer stop()
 
 	dm := drive.NewLinuxManager()
-	mk := makemkv.NewExecRunner()
-	mk.ConfigDir = mkvCfgDir
+	mk := &makemkv.ExecRunner{ConfigDir: mkvCfgDir}
 	cat := catalog.NewCompositeClient(
 		catalog.NewTheDiscDBClient(cfg.cacheDir),
 		catalog.NewTVMazeClient(cfg.cacheDir),
