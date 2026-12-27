@@ -13,7 +13,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
@@ -239,20 +238,7 @@ func main() {
 		<-ctx.Done()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		defer cancel()
-		svc.BeginShutdown()
-		var wg sync.WaitGroup
-		wg.Add(2)
-		go func() {
-			defer wg.Done()
-			_ = srv.Shutdown(shutCtx)
-		}()
-		go func() {
-			defer wg.Done()
-			if err := svc.WaitWorkers(shutCtx); err != nil {
-				log.Printf("Warning: timed out waiting for background workers during shutdown: %v", err)
-			}
-		}()
-		wg.Wait()
+		shutdown(shutCtx, svc, srv.Shutdown)
 	}()
 
 	log.Printf("AutoRipper %s listening on http://%s (output=%s, auto-scan=%v, auto-eject=%v)",
@@ -263,4 +249,15 @@ func main() {
 		log.Fatalf("server error: %v", err)
 	}
 	<-shutdownDone
+}
+
+func shutdown(ctx context.Context, svc *service.Service, stopHTTP func(context.Context) error) {
+	httpDone := make(chan error, 1)
+	go func() { httpDone <- stopHTTP(ctx) }()
+	if err := svc.ShutdownContext(ctx); err != nil {
+		log.Printf("Warning: background workers or staging cleanup did not finish cleanly during shutdown: %v", err)
+	}
+	if err := <-httpDone; err != nil {
+		log.Printf("Warning: HTTP shutdown failed: %v", err)
+	}
 }

@@ -4,7 +4,6 @@ package service
 
 import (
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -27,6 +26,7 @@ func pathErr(op, path string, err error) error { return &os.PathError{Op: op, Pa
 var (
 	openDirNoXdevAtFn = openDirNoXdevAt
 	flockDirFn        = syscall.Flock
+	fstatLockDirFn    = syscall.Fstat
 )
 
 func openDirNoXdevAt(parentFD int, name string) (int, error) {
@@ -54,8 +54,20 @@ func openDirNoXdevAt(parentFD int, name string) (int, error) {
 	return -1, errno
 }
 
-func isFlockUnsupported(err error) bool {
-	return errors.Is(err, syscall.EOPNOTSUPP) || errors.Is(err, syscall.ENOLCK) || errors.Is(err, syscall.ENOSYS) || errors.Is(err, syscall.EINVAL)
+func tryStagingLock(fd int) error {
+	err := flockDirFn(fd, syscall.LOCK_EX|syscall.LOCK_NB)
+	switch {
+	case errors.Is(err, syscall.EWOULDBLOCK):
+		return errStagingBusy
+	case errors.Is(err, syscall.EOPNOTSUPP), errors.Is(err, syscall.ENOSYS), errors.Is(err, syscall.EINVAL):
+		return errStagingLockUnsupported
+	}
+	return err
+}
+
+func allowOwnedLockFallback(err error) bool {
+	// ENOLCK can be transient. Preserve the owner fallback but retry it for orphans.
+	return errors.Is(err, errStagingLockUnsupported) || errors.Is(err, syscall.ENOLCK)
 }
 
 func lockStagingDir(dirPath string, requireLock bool) (func(), stagingIdentity, bool, error) {
@@ -67,20 +79,23 @@ func lockStagingDir(dirPath string, requireLock bool) (func(), stagingIdentity, 
 		if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM) {
 			return nil, stagingIdentity{}, true, pathErr("open", dirPath, err)
 		}
-		return nil, stagingIdentity{}, true, nil
+		return nil, stagingIdentity{}, false, pathErr("open", dirPath, err)
 	}
 	var st syscall.Stat_t
-	if err := syscall.Fstat(fd, &st); err != nil {
+	if err := fstatLockDirFn(fd, &st); err != nil {
 		_ = syscall.Close(fd)
 		return nil, stagingIdentity{}, true, pathErr("fstat", dirPath, err)
 	}
 	id := stagingIdentity{dev: uint64(st.Dev), ino: uint64(st.Ino), valid: true}
-	if err := flockDirFn(fd, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if err := tryStagingLock(fd); err != nil {
 		_ = syscall.Close(fd)
-		if !requireLock && isFlockUnsupported(err) {
+		if !requireLock && allowOwnedLockFallback(err) {
 			return func() {}, id, false, nil
 		}
-		return nil, stagingIdentity{}, true, nil
+		if errors.Is(err, errStagingBusy) {
+			return nil, stagingIdentity{}, true, nil
+		}
+		return nil, stagingIdentity{}, false, pathErr("flock", dirPath, err)
 	}
 	var once sync.Once
 	return func() {
@@ -166,10 +181,8 @@ func removeDirAt(parentFD int, parentSt *syscall.Stat_t, name, displayPath strin
 		if !(expectedID.valid && expectedID.createdByService) && !isOwnedUIDFor(st.Uid, uint32(os.Geteuid()), parentSt) {
 			return failClose("fstat", syscall.EPERM)
 		}
-		if err := flockDirFn(dirFD, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-			if !(expectedID.valid && expectedID.createdByService && isFlockUnsupported(err)) {
-				return failClose("flock", errStagingBusy)
-			}
+		if err := tryStagingLock(dirFD); err != nil && !(expectedID.valid && expectedID.createdByService && allowOwnedLockFallback(err)) {
+			return failClose("flock", err)
 		}
 	}
 	if st.Mode&0o700 != 0o700 {
@@ -177,7 +190,7 @@ func removeDirAt(parentFD int, parentSt *syscall.Stat_t, name, displayPath strin
 	}
 	dirFile := os.NewFile(uintptr(dirFD), displayPath)
 	names, readErr := dirFile.Readdirnames(-1)
-	if readErr != nil && !errors.Is(readErr, io.EOF) {
+	if readErr != nil {
 		_ = dirFile.Close()
 		if errors.Is(readErr, syscall.ENOENT) {
 			return nil
@@ -186,9 +199,6 @@ func removeDirAt(parentFD int, parentSt *syscall.Stat_t, name, displayPath strin
 	}
 	var firstErr error
 	for _, child := range names {
-		if child == "." || child == ".." {
-			continue
-		}
 		childPath := filepath.Join(displayPath, child)
 		if err := unlinkAtFlags(int(dirFile.Fd()), child, 0); err != nil && !errors.Is(err, syscall.ENOENT) {
 			if errors.Is(err, syscall.EISDIR) || errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
@@ -204,7 +214,6 @@ func removeDirAt(parentFD int, parentSt *syscall.Stat_t, name, displayPath strin
 			}
 		}
 	}
-	runtime.KeepAlive(dirFile)
 	_ = dirFile.Close()
 	if err := unlinkAtFlags(parentFD, name, atRemoveDir); err != nil && !errors.Is(err, syscall.ENOENT) {
 		if firstErr != nil {

@@ -86,7 +86,6 @@ type Service struct {
 	activeStaging     map[string]struct{}
 	retryStaleStaging atomic.Bool
 	cleanupMu         sync.Mutex
-	cleanupSleep      func(time.Duration)
 	removeStagingFn   func(string) error
 	isStagingInUseFn  func(string) bool
 }
@@ -168,25 +167,42 @@ func (s *Service) BeginShutdown() {
 // WaitWorkers waits for all tracked background workers to exit, or returns ctx.Err()
 // if ctx expires first.
 func (s *Service) WaitWorkers(ctx context.Context) error {
-	done := make(chan struct{})
+	return s.waitWorkers(ctx, false)
+}
+
+func (s *Service) waitWorkers(ctx context.Context, shutdown bool) error {
+	done := make(chan error, 1)
 	go func() {
+		if shutdown {
+			s.BeginShutdown()
+		}
 		s.workers.Wait()
-		close(done)
+		if shutdown {
+			// Serialize with an in-flight watcher sweep, even if it already took the retry flag.
+			s.cleanupMu.Lock()
+			defer s.cleanupMu.Unlock()
+			done <- s.retryStaleStagingLocked(ctx)
+			return
+		}
+		done <- nil
 	}()
 	select {
-	case <-done:
-		return nil
+	case err := <-done:
+		return err
 	case <-ctx.Done():
 		return ctx.Err()
 	}
 }
 
-// Shutdown cancels the service's root context and any active scan or extraction,
-// then waits for background workers to complete cleanup (e.g. removing partial files).
+// ShutdownContext cancels all workers and waits for them and one pending cleanup sweep.
+// The deadline bounds the wait, including time spent in filesystem calls.
+func (s *Service) ShutdownContext(ctx context.Context) error {
+	return s.waitWorkers(ctx, true)
+}
+
+// Shutdown waits for worker cleanup without a deadline.
 func (s *Service) Shutdown() {
-	s.BeginShutdown()
-	s.workers.Wait()
-	s.retryStaleStagingOnce()
+	_ = s.ShutdownContext(context.Background())
 }
 
 // SetDVDReader overrides the DVD IFO reader (used in unit tests).
@@ -2110,11 +2126,18 @@ func findSingleMKV(dir string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return singleMKVCandidate(dir, entries)
+}
+
+func singleMKVCandidate(dir string, entries []os.DirEntry) (string, error) {
 	var mkvs []string
 	for _, e := range entries {
 		if !e.IsDir() && strings.HasSuffix(strings.ToLower(e.Name()), ".mkv") {
 			info, err := e.Info()
-			if err == nil && info.Mode().IsRegular() {
+			if err != nil {
+				return "", fmt.Errorf("inspect extracted MKV %q: %w", e.Name(), err)
+			}
+			if info.Mode().IsRegular() {
 				mkvs = append(mkvs, filepath.Join(dir, e.Name()))
 			}
 		}

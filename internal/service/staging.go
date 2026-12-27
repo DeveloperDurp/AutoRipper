@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
@@ -23,7 +24,8 @@ var (
 	errNonDirStagingPath       = errors.New("refusing to remove non-directory or symlink staging path")
 	errInvalidStagingDir       = errors.New("refusing to remove non-staging directory path")
 	errStagingIdentityMismatch = errors.New("staging directory inode identity changed")
-	errStagingBusy             = errors.New("staging directory is locked by another process")
+	errStagingBusy             = errors.New("staging directory is in use")
+	errStagingLockUnsupported  = errors.New("staging directory locking is unsupported")
 	stagingRetryBackoffs       = []time.Duration{0, 100 * time.Millisecond, 250 * time.Millisecond, 500 * time.Millisecond}
 )
 
@@ -39,7 +41,7 @@ func (s *Service) createClaimedStagingDir() (string, func(), stagingIdentity, er
 	if err != nil {
 		return "", nil, stagingIdentity{}, err
 	}
-	releaseLock, id, busy, lockErr := s.lockStaging(initDir, false)
+	releaseLock, id, busy, lockErr := lockStagingDir(initDir, false)
 	if lockErr != nil || busy {
 		s.removeEmptyInitDir(initDir)
 		if lockErr != nil {
@@ -73,14 +75,10 @@ func (s *Service) createClaimedStagingDir() (string, func(), stagingIdentity, er
 }
 
 func (s *Service) removeEmptyInitDir(initDir string) {
-	sleep := s.cleanupSleep
-	if sleep == nil {
-		sleep = time.Sleep
-	}
 	var lastErr error
 	for _, delay := range stagingRetryBackoffs {
 		if delay > 0 {
-			sleep(delay)
+			time.Sleep(delay)
 		}
 		err := os.Remove(initDir)
 		if err == nil || os.IsNotExist(err) {
@@ -91,9 +89,7 @@ func (s *Service) removeEmptyInitDir(initDir string) {
 			break
 		}
 	}
-	if lastErr != nil {
-		s.addLog("Warning: failed to remove temporary init directory %s: %v", initDir, lastErr)
-	}
+	s.addLog("Warning: failed to remove temporary init directory %s: %v", initDir, lastErr)
 }
 
 // CleanupStaleStaging removes leftover top-level .disc-rip-<digits> dirs in StagingDir/OutputDir.
@@ -102,18 +98,28 @@ func (s *Service) CleanupStaleStaging() (int, []error) {
 		return 0, nil
 	}
 	defer s.cleanupMu.Unlock()
-	return s.cleanupStaleStagingLocked()
+	removed, errs, _ := s.cleanupStaleStagingLocked(context.Background(), false)
+	return removed, errs
 }
 
-func (s *Service) cleanupStaleStagingLocked() (int, []error) {
-	removed := 0
-	var errs []error
+func (s *Service) cleanupStaleStagingLocked(ctx context.Context, retrying bool) (removed int, errs []error, retry bool) {
 	recordErr := func(err error) {
-		if err != nil && !os.IsNotExist(err) {
+		// Startup skips filesystems without locking. A pending cleanup should report why it stopped.
+		if errors.Is(err, os.ErrNotExist) || (!retrying && errors.Is(err, errStagingLockUnsupported)) {
+			return
+		}
+		if !isNonTransientCleanupErr(err) {
+			retry = true
+		}
+		if !errors.Is(err, errStagingBusy) {
 			errs = append(errs, err)
 		}
 	}
+roots:
 	for _, root := range s.stagingSearchRoots() {
+		if ctx.Err() != nil {
+			break
+		}
 		rootInfo, err := os.Stat(root)
 		if err != nil {
 			recordErr(err)
@@ -125,6 +131,9 @@ func (s *Service) cleanupStaleStagingLocked() (int, []error) {
 			continue
 		}
 		for _, e := range entries {
+			if ctx.Err() != nil {
+				break roots
+			}
 			if !stagingDirNameRe.MatchString(e.Name()) || e.Type()&os.ModeSymlink != 0 || !e.IsDir() {
 				continue
 			}
@@ -137,21 +146,31 @@ func (s *Service) cleanupStaleStagingLocked() (int, []error) {
 			if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() || !isOwnedByService(info, rootInfo) {
 				continue
 			}
-			if s.overlapsConfiguredRoot(fullPath, info) || s.isActiveStaging(fullPath) || s.isStagingInUse(fullPath) {
+			if s.overlapsConfiguredRoot(fullPath, info) || s.isActiveStaging(fullPath) {
 				continue
 			}
-			unlock, id, busy, lockErr := s.lockStaging(fullPath, true)
-			if lockErr != nil || busy {
+			if s.isStagingInUse(fullPath) {
+				retry = true
+				continue
+			}
+			unlock, id, busy, lockErr := lockStagingDir(fullPath, true)
+			if lockErr != nil {
+				recordErr(lockErr)
+				continue
+			}
+			if busy {
+				retry = true
 				continue
 			}
 			unlock()
 			if !identityMatchesFileInfo(id, info) {
 				continue
 			}
+			if ctx.Err() != nil {
+				break roots
+			}
 			if err := s.removeStaging(fullPath, id, false); err != nil {
-				if !errors.Is(err, errStagingBusy) {
-					errs = append(errs, err)
-				}
+				recordErr(err)
 				continue
 			}
 			removed++
@@ -163,7 +182,7 @@ func (s *Service) cleanupStaleStagingLocked() (int, []error) {
 	for _, err := range errs {
 		s.addLog("Warning: leftover staging cleanup failed: %v", err)
 	}
-	return removed, errs
+	return removed, errs, retry
 }
 
 func absClean(p string) string {
@@ -252,8 +271,9 @@ func (s *Service) stagingSearchRoots() []string {
 }
 
 func (s *Service) isActiveStaging(path string) bool {
+	key := canonicalStagingPath(path)
 	s.mu.RLock()
-	_, ok := s.activeStaging[canonicalStagingPath(path)]
+	_, ok := s.activeStaging[key]
 	s.mu.RUnlock()
 	return ok
 }
@@ -294,9 +314,29 @@ func (s *Service) retryStaleStagingOnce() {
 		return
 	}
 	defer s.cleanupMu.Unlock()
-	if s.retryStaleStaging.CompareAndSwap(true, false) {
-		_, _ = s.cleanupStaleStagingLocked()
+	_ = s.retryStaleStagingLocked(s.baseCtx)
+}
+
+func (s *Service) retryStaleStagingLocked(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
+	if !s.retryStaleStaging.Swap(false) {
+		return nil
+	}
+	_, errs, retry := s.cleanupStaleStagingLocked(ctx, true)
+	// A worker may also request another sweep while this one is running.
+	if err := ctx.Err(); err != nil {
+		retry = true
+		errs = append(errs, err)
+	}
+	if retry {
+		s.retryStaleStaging.Store(true)
+		if len(errs) == 0 {
+			return errStagingBusy
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func (s *Service) removeStaging(path string, id stagingIdentity, retry bool) error {
@@ -306,14 +346,10 @@ func (s *Service) removeStaging(path string, id stagingIdentity, retry bool) err
 	if !retry {
 		return removeStagingDirOnce(path, id)
 	}
-	sleep := s.cleanupSleep
-	if sleep == nil {
-		sleep = time.Sleep
-	}
 	var lastErr error
 	for _, delay := range stagingRetryBackoffs {
 		if delay > 0 {
-			sleep(delay)
+			time.Sleep(delay)
 		}
 		err := removeStagingDirOnce(path, id)
 		if err == nil || os.IsNotExist(err) {
@@ -327,10 +363,6 @@ func (s *Service) removeStaging(path string, id stagingIdentity, retry bool) err
 	return lastErr
 }
 
-func (s *Service) lockStaging(dirPath string, requireLock bool) (func(), stagingIdentity, bool, error) {
-	return lockStagingDir(dirPath, requireLock)
-}
-
 func (s *Service) isStagingInUse(path string) bool {
 	if s.isStagingInUseFn != nil {
 		return s.isStagingInUseFn(path)
@@ -341,5 +373,5 @@ func (s *Service) isStagingInUse(path string) bool {
 func isNonTransientCleanupErr(err error) bool {
 	return err != nil && (errors.Is(err, os.ErrPermission) || errors.Is(err, errNonDirStagingPath) ||
 		errors.Is(err, errInvalidStagingDir) || errors.Is(err, errStagingIdentityMismatch) ||
-		isPlatformNonTransientCleanupErr(err))
+		errors.Is(err, errStagingLockUnsupported) || isPlatformNonTransientCleanupErr(err))
 }

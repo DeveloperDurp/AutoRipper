@@ -8,12 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -142,14 +142,6 @@ func SafeJoin(root, rel string) (string, error) {
 	return absDest, nil
 }
 
-// Publish publishes source to destination without ever replacing an existing file.
-// Uses atomic hard-link first, then Linux RENAME_NOREPLACE, failing closed if neither is supported.
-func Publish(source, destination string) error {
-	root := filepath.Dir(destination)
-	rel := filepath.Base(destination)
-	return PublishContext(context.Background(), root, source, rel)
-}
-
 // PublishContext publishes source to rootDir/rel without ever overwriting an existing file
 // and with all destination operations anchored to a verified, opened parent directory FD
 // beneath rootDir (immune to concurrent parent-directory symlink replacement).
@@ -194,9 +186,6 @@ func publishWithHooks(
 		return err
 	}
 	parentRel := filepath.Clean(filepath.Dir(rel))
-	if parentRel == "" {
-		parentRel = "."
-	}
 	// Open the verified destination parent directory strictly through os.Root (openat2/RESOLVE_BENEATH)
 	// and anchor every subsequent staging, hard-link, rename, and exclusive-create operation to its FD.
 	parentDir, err := root.Open(parentRel)
@@ -212,7 +201,6 @@ func publishWithHooks(
 		return fmt.Errorf("destination parent %q is not a directory", parentRel)
 	}
 	parentFD := int(parentDir.Fd())
-	defer runtime.KeepAlive(parentDir)
 
 	baseName := filepath.Base(rel)
 	if baseName == "" || baseName == "." || baseName == ".." || strings.ContainsRune(baseName, filepath.Separator) {
@@ -234,9 +222,6 @@ func publishWithHooks(
 	if err == nil {
 		return nil
 	}
-	if errors.Is(err, os.ErrExist) || errors.Is(err, syscall.EEXIST) {
-		return err
-	}
 	if !errors.Is(err, syscall.EXDEV) && !isLinkUnsupported(err) {
 		return err
 	}
@@ -249,9 +234,6 @@ func publishWithHooks(
 		renErr := renameNoReplaceFn(atFDCWD, source, parentFD, baseName)
 		if renErr == nil {
 			return nil
-		}
-		if errors.Is(renErr, os.ErrExist) || errors.Is(renErr, syscall.EEXIST) {
-			return renErr
 		}
 		if isRenameNoReplaceUnsupported(renErr) {
 			return fmt.Errorf("destination filesystem does not support atomic non-overwriting publish (neither hard-link nor RENAME_NOREPLACE): %w", renErr)
@@ -270,14 +252,15 @@ func publishWithHooks(
 	if err != nil {
 		return err
 	}
-	cleaned := false
-	cleanupTmp := func() {
-		if !cleaned {
-			cleaned = true
-			_ = unlinkAt(parentFD, tmpName)
+	renamed := false
+	defer func() {
+		if !renamed {
+			if err := unlinkAt(parentFD, tmpName); err != nil && !errors.Is(err, os.ErrNotExist) {
+				// The destination may already be committed. Preserve the publication result.
+				log.Printf("Warning: failed to remove temporary copy %q: %v", filepath.Join(realRoot, parentRel, tmpName), err)
+			}
 		}
-	}
-	defer cleanupTmp()
+	}()
 
 	if err := copyFileToOpenFileContext(ctx, source, tmpFile); err != nil {
 		return err
@@ -289,20 +272,14 @@ func publishWithHooks(
 	if err == nil {
 		return nil
 	}
-	if errors.Is(err, os.ErrExist) || errors.Is(err, syscall.EEXIST) {
-		return err
-	}
 	if isLinkUnsupported(err) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		renErr := renameNoReplaceFn(parentFD, tmpName, parentFD, baseName)
 		if renErr == nil {
-			cleaned = true // tmpName moved to baseName
+			renamed = true // tmpName moved to baseName
 			return nil
-		}
-		if errors.Is(renErr, os.ErrExist) || errors.Is(renErr, syscall.EEXIST) {
-			return renErr
 		}
 		if isRenameNoReplaceUnsupported(renErr) {
 			return fmt.Errorf("destination filesystem does not support atomic non-overwriting publish (neither hard-link nor RENAME_NOREPLACE): %w", renErr)
@@ -315,9 +292,7 @@ func publishWithHooks(
 func createStagingFileAt(parentFD int) (string, *os.File, error) {
 	var rnd [8]byte
 	for attempt := 0; attempt < 16; attempt++ {
-		if _, err := rand.Read(rnd[:]); err != nil {
-			return "", nil, err
-		}
+		rand.Read(rnd[:])
 		name := ".disc-copy-" + hex.EncodeToString(rnd[:]) + ".part"
 		f, err := openAtExclusive(parentFD, name)
 		if err == nil {

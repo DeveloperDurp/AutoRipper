@@ -1,10 +1,13 @@
 package plex
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -58,20 +61,20 @@ func TestSafeJoinPreventsTraversal(t *testing.T) {
 func TestPublishDoesNotOverwrite(t *testing.T) {
 	dir := t.TempDir()
 	src := filepath.Join(dir, "src.mkv")
-	dst := filepath.Join(dir, "Show", "Season 01", "ep.mkv")
+	rel := filepath.Join("Show", "Season 01", "ep.mkv")
 	if err := os.WriteFile(src, []byte("new"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := Publish(src, dst); err != nil {
-		t.Fatalf("first Publish failed: %v", err)
+	if err := PublishContext(t.Context(), dir, src, rel); err != nil {
+		t.Fatalf("first PublishContext failed: %v", err)
 	}
-	if err := Publish(src, dst); err == nil {
-		t.Fatal("expected second Publish to refuse overwriting existing file")
+	if err := PublishContext(t.Context(), dir, src, rel); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("second publish: want existing file, got %v", err)
 	}
 }
 
 func TestPublishFallbackWhenHardLinkUnsupported(t *testing.T) {
-	// 1. Hard link unsupported -> atomic RENAME_NOREPLACE publishes and refuses overwrite.
+	// 1. Hard link unsupported -> atomic RENAME_NOREPLACE publishes.
 	for _, simErr := range []error{syscall.EOPNOTSUPP, syscall.EPERM} {
 		root := t.TempDir()
 		src := filepath.Join(root, "src.mkv")
@@ -88,12 +91,6 @@ func TestPublishFallbackWhenHardLinkUnsupported(t *testing.T) {
 		if err != nil || string(b) != "payload" {
 			t.Fatalf("unexpected destination content: %q err=%v", string(b), err)
 		}
-		// Must still refuse to overwrite existing destination.
-		src2 := filepath.Join(root, "src2.mkv")
-		_ = os.WriteFile(src2, []byte("overwrite"), 0o644)
-		if err := publishWithHooks(context.Background(), root, src2, rel, noLink, renameAtNoReplace); err == nil {
-			t.Fatalf("expected overwrite refusal for %v", simErr)
-		}
 	}
 
 	// 2. Concurrent destination creation between initial Lstat and RENAME_NOREPLACE preserves existing file.
@@ -107,11 +104,13 @@ func TestPublishFallbackWhenHardLinkUnsupported(t *testing.T) {
 		}
 		racyLink := func(_ int, _ string, _ int, _ string) error {
 			// Simulate another writer creating the destination after Lstat passed.
-			_ = os.WriteFile(dst, []byte("existing-writer"), 0o644)
+			if err := os.WriteFile(dst, []byte("existing-writer"), 0o644); err != nil {
+				t.Fatal(err)
+			}
 			return syscall.EOPNOTSUPP
 		}
-		if err := publishWithHooks(context.Background(), root, src, rel, racyLink, renameAtNoReplace); err == nil {
-			t.Fatal("expected error when destination created concurrently")
+		if err := publishWithHooks(context.Background(), root, src, rel, racyLink, renameAtNoReplace); !errors.Is(err, os.ErrExist) {
+			t.Fatalf("concurrent creation: want existing file, got %v", err)
 		}
 		b, err := os.ReadFile(dst)
 		if err != nil || string(b) != "existing-writer" {
@@ -323,5 +322,53 @@ func TestVerifyFFProbeJSON(t *testing.T) {
 	badTitle.Parts = []uint64{18000000, 36000000, 63000000}
 	if err := VerifyFFProbeJSON(raw, badTitle); err == nil {
 		t.Fatal("expected chapter mismatch error")
+	}
+}
+
+func TestPublishWarnsOnStagingUnlinkFailure(t *testing.T) {
+	var output bytes.Buffer
+	defer log.SetOutput(log.Writer())
+	log.SetOutput(&output)
+	for _, conflict := range []bool{false, true} {
+		root := t.TempDir()
+		src, dst := filepath.Join(root, "src.mkv"), filepath.Join(root, "dst.mkv")
+		if err := os.WriteFile(src, []byte("new"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var part string
+		link := func(from int, name string, to int, dest string) error {
+			if from == atFDCWD {
+				return syscall.EXDEV
+			}
+			if conflict {
+				if err := os.WriteFile(dst, []byte("existing"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			err := linkAt(from, name, to, dest)
+			// A directory at the temporary name makes unlinkat fail even as root.
+			part = filepath.Join(root, name)
+			if err := os.Remove(part); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(part, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			return err
+		}
+		err := publishWithHooks(t.Context(), root, src, "dst.mkv", link, renameAtNoReplace)
+		want, wantErr := "new", error(nil)
+		if conflict {
+			want, wantErr = "existing", os.ErrExist
+		}
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("publication returned %v, want %v", err, wantErr)
+		}
+		if got, err := os.ReadFile(dst); err != nil || string(got) != want {
+			t.Fatalf("destination = %q, %v, want %q", got, err, want)
+		}
+		if part == "" || !strings.Contains(output.String(), part) {
+			t.Errorf("missing cleanup warning for %q: %s", part, output.String())
+		}
 	}
 }

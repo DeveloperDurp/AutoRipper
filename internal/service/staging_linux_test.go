@@ -3,23 +3,21 @@
 package service
 
 import (
-	"context"
 	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
-
-	"gitlab.durp.info/durfy/apps/autoripper/internal/model"
 )
 
 func TestLockStagingDirAndProcDetection(t *testing.T) {
 	tmp := t.TempDir()
 	sym, fifo := filepath.Join(tmp, ".disc-rip-50001"), filepath.Join(tmp, ".disc-rip-50002")
-	_ = os.Symlink(t.TempDir(), sym)
-	_ = syscall.Mkfifo(fifo, 0o600)
+	requireStagingSetup(t, os.Symlink(t.TempDir(), sym))
+	requireStagingSetup(t, syscall.Mkfifo(fifo, 0o600))
 	if u, _, busy, err := lockStagingDir(sym, true); !busy || err == nil {
 		if u != nil {
 			u()
@@ -55,7 +53,7 @@ func TestLockStagingDirAndProcDetection(t *testing.T) {
 	}
 	data, _ := os.ReadFile(sleepBin)
 	fakeMKV := filepath.Join(t.TempDir(), "makemkvcon")
-	_ = os.WriteFile(fakeMKV, data, 0o755)
+	requireStagingSetup(t, os.WriteFile(fakeMKV, data, 0o755))
 	workDir, name := t.TempDir(), ".disc-rip-60001"
 	absDir := filepath.Join(workDir, name)
 	mustMkdir(t, absDir)
@@ -108,13 +106,13 @@ func TestIsOwnedUIDAndIdentityAndLockRemoval(t *testing.T) {
 	orig := filepath.Join(outDir, ".disc-rip-62001")
 	mustMkdir(t, orig)
 	var origSt syscall.Stat_t
-	_ = syscall.Lstat(orig, &origSt)
+	requireStagingSetup(t, syscall.Lstat(orig, &origSt))
 	origID := stagingIdentity{dev: uint64(origSt.Dev), ino: uint64(origSt.Ino), valid: true}
 
-	_ = os.Rename(orig, filepath.Join(outDir, "aside"))
+	requireStagingSetup(t, os.Rename(orig, filepath.Join(outDir, "aside")))
 	mustMkdir(t, orig)
 	sentinel := filepath.Join(orig, "keep.mkv")
-	_ = os.WriteFile(sentinel, []byte("keep"), 0o644)
+	requireStagingSetup(t, os.WriteFile(sentinel, []byte("keep"), 0o644))
 	if err := removeStagingDirOnce(orig, origID); !errors.Is(err, errStagingIdentityMismatch) {
 		t.Fatalf("expected errStagingIdentityMismatch, got %v", err)
 	}
@@ -140,7 +138,7 @@ func TestIsOwnedUIDAndIdentityAndLockRemoval(t *testing.T) {
 	enosysDir := filepath.Join(outDir, ".disc-rip-62002")
 	mustMkdir(t, enosysDir)
 	enoSentinel := filepath.Join(enosysDir, "keep.mkv")
-	_ = os.WriteFile(enoSentinel, []byte("keep"), 0o644)
+	requireStagingSetup(t, os.WriteFile(enoSentinel, []byte("keep"), 0o644))
 	origOpen := openDirNoXdevAtFn
 	openDirNoXdevAtFn = func(int, string) (int, error) { return -1, syscall.ENOSYS }
 	err = removeStagingDirOnce(enosysDir, stagingIdentity{})
@@ -154,36 +152,80 @@ func TestIsOwnedUIDAndIdentityAndLockRemoval(t *testing.T) {
 
 	// Unsupported flock (EOPNOTSUPP) with no visible /proc writer must skip orphan sweep
 	// while still allowing the owning service to finish and clean up its own created rip.
-	shared := t.TempDir()
 	origFlock := flockDirFn
 	flockDirFn = func(int, int) error { return syscall.EOPNOTSUPP }
 	t.Cleanup(func() { flockDirFn = origFlock })
 
-	started, release := make(chan string, 1), make(chan struct{})
-	mk := scriptedStagingMKV{fn: func(ctx context.Context, staging string) (string, error) {
-		_ = os.WriteFile(filepath.Join(staging, "title_t00.mkv"), []byte("active"), 0o644)
-		started <- staging
-		<-release
-		return `MSG:5005,128,1,"1 titles saved","%1 titles saved","1"`, nil
-	}}
-	dm := &fakeDriveManager{props: model.DriveProps{Device: "/dev/sr0", DiskSeq: "1", FSUUID: "u-nolock", FSLabel: "MOVIE", IsBluRay: true, HasMedia: true}}
-	svcA := New(Config{OutputDir: shared, StagingDir: shared}, dm, mk, &fakeCatalog{}, fakeVerifier{})
-	svcB := New(Config{OutputDir: shared, StagingDir: shared}, dm, &fakeMKV{}, &fakeCatalog{}, fakeVerifier{})
-	defer svcA.Shutdown()
-	defer svcB.Shutdown()
-	svcB.isStagingInUseFn = func(string) bool { return false }
-	_ = svcA.Scan(context.Background(), "")
-	_ = svcA.Extract(context.Background(), model.ExtractRequest{ScanID: svcA.State().Scan.ScanID, Items: []model.ExtractItem{{TitleNumber: 0, Kind: "MainMovie", Media: "NoLock"}}})
-	activeDir := <-started
-	if n, errs := svcB.CleanupStaleStaging(); len(errs) != 0 || n != 0 {
-		t.Fatalf("expected EOPNOTSUPP sweep to skip active dir (0 removed), got (%d, %v)", n, errs)
+	checkSharedStaging(t, 0)
+}
+
+func TestStagingLockErrors(t *testing.T) {
+	svc, dir := newCleanupService(t)
+	long := filepath.Join(dir, strings.Repeat("x", 256))
+	if _, _, busy, err := lockStagingDir(long, true); busy || !errors.Is(err, syscall.ENAMETOOLONG) {
+		t.Fatalf("unexpected open failure: busy=%v err=%v", busy, err)
 	}
-	if _, err := os.Stat(filepath.Join(activeDir, "title_t00.mkv")); err != nil {
-		t.Fatalf("active dir deleted on EOPNOTSUPP FS: %v", err)
+
+	origFlock := flockDirFn
+	defer func() { flockDirFn = origFlock }()
+	flockDirFn = func(int, int) error { return syscall.EIO }
+	if n, errs := svc.CleanupStaleStaging(); n != 0 || len(errs) != 1 || !errors.Is(errs[0], syscall.EIO) {
+		t.Errorf("flock sweep = %d, %v", n, errs)
 	}
-	close(release)
-	if err := svcA.WaitWorkers(context.Background()); err != nil || svcA.State().Phase != "done" {
-		t.Fatalf("svcA failed: err=%v phase=%q", err, svcA.State().Phase)
+	if err := removeStagingDirOnce(dir, stagingIdentity{}); !errors.Is(err, syscall.EIO) {
+		t.Errorf("flock during removal: %v", err)
 	}
-	assertNoStagingDirs(t, shared)
+	if _, err := os.Stat(dir); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSweepReportsFailedLockIdentity(t *testing.T) {
+	svc, dir := newCleanupService(t)
+	orig := fstatLockDirFn
+	defer func() { fstatLockDirFn = orig }()
+	fstatLockDirFn = func(int, *syscall.Stat_t) error { return syscall.EIO }
+	n, errs := svc.CleanupStaleStaging()
+	var pe *os.PathError
+	if n != 0 || len(errs) != 1 || !errors.As(errs[0], &pe) || pe.Path != dir || pe.Op != "fstat" || !errors.Is(pe, syscall.EIO) {
+		t.Fatalf("failed identity sweep = %d, %v", n, errs)
+	}
+	if _, err := os.Stat(dir); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStagingRetryDistinguishesUnsupportedLock(t *testing.T) {
+	orig := flockDirFn
+	defer func() { flockDirFn = orig }()
+	for _, tc := range []struct {
+		failure, want error
+		retry         bool
+	}{
+		{syscall.EOPNOTSUPP, errStagingLockUnsupported, false},
+		{syscall.EWOULDBLOCK, errStagingBusy, true},
+		{syscall.ENOLCK, syscall.ENOLCK, true},
+	} {
+		for _, failAt := range []int{1, 2} {
+			svc, dir := newCleanupService(t)
+			svc.retryStaleStaging.Store(true)
+			locks := 0
+			flockDirFn = func(_ int, op int) error {
+				if op != syscall.LOCK_UN {
+					locks++
+					if locks == failAt {
+						return tc.failure
+					}
+				}
+				return nil
+			}
+			err := svc.ShutdownContext(t.Context())
+			if locks != failAt || !errors.Is(err, tc.want) || svc.retryStaleStaging.Load() != tc.retry {
+				t.Errorf("lock %d with %v: locks=%d err=%v pending=%v", failAt, tc.failure, locks, err, svc.retryStaleStaging.Load())
+			}
+			if _, err := os.Stat(dir); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 }
