@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for scripts/tag-release.py."""
+"""Tests for release tagging and the deployment handoff."""
 
 from __future__ import annotations
 
@@ -9,6 +9,9 @@ import tempfile
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
+from unittest.mock import patch
+
+import update_deployment as deployment
 
 MODULE_PATH = Path(__file__).resolve().with_name("tag-release.py")
 SPEC = importlib.util.spec_from_file_location("tag_release", MODULE_PATH)
@@ -209,6 +212,58 @@ class TagReleaseTests(unittest.TestCase):
                     cwd=str(repo),
                 )
             self.assertEqual(api.releases, {})
+
+
+class DeploymentTests(unittest.TestCase):
+    pin = f"    app_image: {deployment.IMAGE}:v0.1.9\n"
+    branch = "release/autoripper-v0.1.10"
+
+    @contextmanager
+    def homelab(self, playbook: str):
+        with temporary_repo() as repo, patch.object(deployment, "REPOSITORY", repo.as_uri()):
+            commit_file(repo, deployment.PLAYBOOK, playbook, "Initial pin")
+            run_git(repo, "config", "receive.advertisePushOptions", "true")
+            yield repo
+
+    def update(self, tag="v0.1.10"):
+        with tempfile.TemporaryDirectory() as tmp:
+            deployment.update(Path(tmp).resolve(), tag, timeout=0)
+
+    def test_proposes_only_the_pin_and_waits_for_a_release_on_retry(self):
+        playbook = self.pin + "    other: v0.1.9\n"
+        with self.homelab(playbook) as repo:
+            hook = repo / ".git/hooks/pre-receive"
+            hook.write_text(
+                "#!/bin/sh\n"
+                'test "$GIT_PUSH_OPTION_COUNT" = 4 &&\n'
+                'test "$GIT_PUSH_OPTION_0" = merge_request.create &&\n'
+                'test "$GIT_PUSH_OPTION_1" = merge_request.target=main &&\n'
+                'test "$GIT_PUSH_OPTION_2" = merge_request.auto_merge &&\n'
+                'test "$GIT_PUSH_OPTION_3" = merge_request.remove_source_branch\n'
+            )
+            hook.chmod(0o755)
+            with self.assertRaisesRegex(ValueError, "No deployment tag"):
+                self.update()
+            proposed = run_git(repo, "rev-parse", self.branch)
+            self.assertEqual(run_git(repo, "rev-parse", proposed + "^"), run_git(repo, "rev-parse", "main"))
+            self.assertEqual(
+                run_git(repo, "show", f"{proposed}:{deployment.PLAYBOOK}"),
+                playbook.replace("v0.1.9", "v0.1.10", 1).strip(),
+            )
+            with self.assertRaisesRegex(ValueError, "No deployment tag"):
+                self.update()
+            self.assertEqual(run_git(repo, "rev-parse", self.branch), proposed)
+            run_git(repo, "merge", "--ff-only", self.branch)
+            run_git(repo, "tag", "v0.1.10-r1")
+            self.update()
+
+    def test_rejects_ambiguous_pins_and_skips_older_tags(self):
+        with self.homelab(self.pin + self.pin):
+            with self.assertRaisesRegex(ValueError, "exactly one"):
+                self.update()
+        with self.homelab(self.pin) as repo:
+            self.update("v0.1.8")
+            self.assertEqual(run_git(repo, "branch", "--list", "release/*"), "")
 
 
 if __name__ == "__main__":

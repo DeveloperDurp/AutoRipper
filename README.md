@@ -67,6 +67,19 @@ Compiled Go web service that automatically detects inserted DVDs and Blu-rays, i
 | `AUTORIPPER_GOTIFY_TOKEN` | *(unset)* | Gotify application token sent via `X-Gotify-Key` header (required with `AUTORIPPER_GOTIFY_URL`; prefer env var over `-gotify-token` CLI flag) |
 | `AUTORIPPER_GOTIFY_PRIORITY` | `5` | Gotify notification priority (`>= 0`) |
 
+## DurpDeploy releases
+
+After a protected `vX.Y.Z` tag publishes its container image, `update-deployment` uses
+`CI_JOB_TOKEN` to push a version branch to the [AutoRipper deployment project](https://gitlab.durp.info/durfy/homelab/apps/autoripper).
+It requests auto-merge of the image pin after the deployment project's MR checks pass.
+The project must allow cross-project job-token pushes from this app, and the user
+who started the tag pipeline must be able to merge into its `main` branch.
+
+The app job waits up to 12 minutes for a `vX.Y.Z-rN` deployment tag. If it times
+out, check the deployment MR and the deployment project's `main` pipeline.
+The deployment tag pipeline creates the DurpDeploy release. Check its
+`durpdeploy-release` job if the tag exists but the release is missing.
+
 ## Build & Run Locally
 
 ```bash

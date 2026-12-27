@@ -119,3 +119,16 @@ release-tag:
     - python3 scripts/tag-release.py
   rules:
     - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+
+update-deployment:
+  stage: release
+  needs: [container-build]
+  resource_group: autoripper-deployment
+  interruptible: false
+  image: $ALPINE_IMAGE
+  timeout: 15 minutes
+  before_script: *release_setup
+  script:
+    - python3 scripts/update_deployment.py
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_PROJECT_PATH == "durfy/apps/autoripper" && $CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_TAG =~ /^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/'
