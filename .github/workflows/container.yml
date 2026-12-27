@@ -79,7 +79,7 @@ jobs:
           tags: |
             type=ref,event=pr
             type=ref,event=tag
-            type=sha,prefix=
+            type=sha,prefix=,enable=${{ github.ref_type != 'tag' }}
 
       - name: Build container image
         uses: docker/build-push-action@v7
@@ -120,9 +120,12 @@ jobs:
           SHA_TAG: ${{ steps.policy.outputs.sha_tag }}
         run: |
           set -euo pipefail
-          printf '%s\n' "$IMAGE_TAGS" | grep -Fxq "$SHA_TAG"
+          if [ "$GITHUB_REF_TYPE" != tag ]; then
+            printf '%s\n' "$IMAGE_TAGS" | grep -Fxq "$SHA_TAG"
+          fi
           printf '%s\n' "$IMAGE_TAGS" | while IFS= read -r tag; do
             [ -n "$tag" ] || continue
+            if [ "$GITHUB_REF_TYPE" = tag ] && [ "$tag" = "$SHA_TAG" ]; then exit 1; fi
             docker push "$tag"
           done
 

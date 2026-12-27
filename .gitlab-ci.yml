@@ -52,9 +52,11 @@ release-tag-test:
     - apk add --no-cache git python3
   script:
     - python3 scripts/test-tag-release.py
+    - sh scripts/test-publish-image.sh
 
 container-build:
   stage: build
+  resource_group: container-$CI_COMMIT_REF_SLUG
   needs: [go-vet, go-test, release-tag-test]
   timeout: 15 minutes
   image:
@@ -91,20 +93,8 @@ container-build:
         -t "${IMAGE_TAG}" \
         .
       sh scripts/smoke-test-image.sh "${IMAGE_TAG}" "${APP_VERSION}"
-    - |
-      if [ -n "${CI_REGISTRY:-}" ] && [ "${CI_COMMIT_REF_PROTECTED:-false}" = "true" ] && \
-         { [ "${CI_COMMIT_BRANCH:-}" = "${CI_DEFAULT_BRANCH:-}" ] || [ -n "${CI_COMMIT_TAG:-}" ]; }; then
-        printf '%s' "$CI_REGISTRY_PASSWORD" | docker login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
-        docker push "${CI_REGISTRY_IMAGE}:${CI_COMMIT_SHORT_SHA}"
-        if [ "${CI_COMMIT_BRANCH:-}" = "${CI_DEFAULT_BRANCH:-}" ]; then
-          docker tag "${CI_REGISTRY_IMAGE}:${CI_COMMIT_SHORT_SHA}" "${CI_REGISTRY_IMAGE}:latest"
-          docker push "${CI_REGISTRY_IMAGE}:latest"
-        fi
-        if [ -n "${CI_COMMIT_TAG:-}" ]; then
-          docker tag "${CI_REGISTRY_IMAGE}:${CI_COMMIT_SHORT_SHA}" "${CI_REGISTRY_IMAGE}:${CI_COMMIT_TAG}"
-          docker push "${CI_REGISTRY_IMAGE}:${CI_COMMIT_TAG}"
-        fi
-      fi
+    - command -v git >/dev/null || apk add --no-cache git
+    - sh scripts/publish-image.sh "$IMAGE_TAG"
 
 release-tag:
   stage: release
