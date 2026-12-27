@@ -7,6 +7,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 
@@ -59,7 +60,6 @@ func Layout(titles []model.Title) LayoutResult {
 		}
 		unique = append(unique, t)
 	}
-	// Attach aliases slice onto each unique title for convenient UI display.
 	for i := range unique {
 		if key := AliasKey(unique[i]); key != "" {
 			unique[i].Aliases = aliases[key]
@@ -68,7 +68,6 @@ func Layout(titles []model.Title) LayoutResult {
 		}
 	}
 
-	// Sort candidates longest-first to test potential Play All titles.
 	byLen := make([]int, len(unique))
 	for i := range unique {
 		byLen[i] = i
@@ -91,7 +90,7 @@ func Layout(titles []model.Title) LayoutResult {
 				if idx == ji || cand.Seconds < 480 || len(cand.Parts) < 2 {
 					continue
 				}
-				if hasPrefix(left, cand.Parts) {
+				if len(cand.Parts) <= len(left) && slices.Equal(left[:len(cand.Parts)], cand.Parts) {
 					matches = append(matches, cand)
 				}
 			}
@@ -103,28 +102,15 @@ func Layout(titles []model.Title) LayoutResult {
 			left = left[len(matches[0].Parts):]
 		}
 		if len(left) == 0 && len(order) >= 2 {
-			jCopy := joined
 			return LayoutResult{
 				Unique:  unique,
 				Aliases: aliases,
 				Order:   order,
-				PlayAll: &jCopy,
+				PlayAll: &joined,
 			}
 		}
 	}
 	return LayoutResult{Unique: unique, Aliases: aliases}
-}
-
-func hasPrefix(full, prefix []uint64) bool {
-	if len(prefix) > len(full) {
-		return false
-	}
-	for i := range prefix {
-		if full[i] != prefix[i] {
-			return false
-		}
-	}
-	return true
 }
 
 // ReadTitlesFromDevice reads DVD navigation IFO tables directly via ISO 9660 bridge
@@ -153,25 +139,14 @@ func ReadTitlesFromReader(r io.ReaderAt) ([]model.Title, error) {
 		return nil, fmt.Errorf("read VIDEO_TS.IFO: %w", err)
 	}
 
-	vtsCache := make(map[int][]byte)
-	loadVTS := func(vts int) ([]byte, error) {
-		if b, ok := vtsCache[vts]; ok {
-			return b, nil
-		}
+	return ParseTitles(vmg, func(vts int) ([]byte, error) {
 		name := fmt.Sprintf("VTS_%02d_0.IFO", vts)
 		loc, ok := files[name]
 		if !ok {
 			return nil, fmt.Errorf("%s not found", name)
 		}
-		b, err := readExtent(r, loc)
-		if err != nil {
-			return nil, err
-		}
-		vtsCache[vts] = b
-		return b, nil
-	}
-
-	return ParseTitles(vmg, loadVTS)
+		return readExtent(r, loc)
+	})
 }
 
 type fileExtent struct {
@@ -225,7 +200,6 @@ func readISO9660Dir(r io.ReaderAt, lba, size uint32) (map[string]fileExtent, err
 	for pos < len(buf) {
 		recLen := int(buf[pos])
 		if recLen == 0 {
-			// Advance to next 2048-byte sector boundary.
 			pos = ((pos / sectorSize) + 1) * sectorSize
 			continue
 		}
@@ -248,37 +222,73 @@ func readISO9660Dir(r io.ReaderAt, lba, size uint32) (map[string]fileExtent, err
 	return entries, nil
 }
 
+// Each four-byte pointer names the first sector of a different IFO table.
+func ifoTable(ifo, pointers []byte, index int) []byte {
+	sector := binary.BigEndian.Uint32(pointers[4*index:])
+	off := uint64(sector) * sectorSize
+	if sector == 0 || off+8 > uint64(len(ifo)) {
+		return nil
+	}
+	table := ifo[off:]
+	last := uint64(binary.BigEndian.Uint32(table[4:]))
+	if last < 7 || last >= uint64(len(table)) {
+		return nil
+	}
+	for i := 0; i < len(pointers); i += 4 {
+		other := binary.BigEndian.Uint32(pointers[i:])
+		if i != 4*index && other >= sector && uint64(other-sector)*sectorSize <= last {
+			return nil
+		}
+	}
+	return table[:last+1]
+}
+
 // ParseTitles extracts every DVD title's chapter durations (in 90 kHz ticks) from
-// VIDEO_TS.IFO (VMG) and a loader for each VTS_XX_0.IFO. Pure function, unit-testable.
+// VIDEO_TS.IFO (VMG) and a loader for each VTS_XX_0.IFO. An incomplete read
+// returns no titles so the caller can fall back to a full disc scan.
 func ParseTitles(vmg []byte, loadVTS func(vts int) ([]byte, error)) ([]model.Title, error) {
-	if len(vmg) < 0xC8 || string(vmg[:12]) != "DVDVIDEO-VMG" {
+	if len(vmg) < 0xE0 || string(vmg[:12]) != "DVDVIDEO-VMG" {
 		return nil, errors.New("invalid VIDEO_TS.IFO header")
 	}
-	ttSec := binary.BigEndian.Uint32(vmg[0xC4:0xC8])
-	ttOff := int(ttSec) * sectorSize
-	if ttSec == 0 || ttOff+8 > len(vmg) {
+	tt := ifoTable(vmg, vmg[0xC4:0xE0], 0)
+	if tt == nil {
 		return nil, errors.New("missing TT_SRPT in VIDEO_TS.IFO")
 	}
-	nrTitles := int(binary.BigEndian.Uint16(vmg[ttOff : ttOff+2]))
+	nrTitles := int(binary.BigEndian.Uint16(tt))
+	if 8+nrTitles*12 > len(tt) {
+		return nil, errors.New("TT_SRPT title table truncated")
+	}
+	sets := make(map[int]*titleSet)
 	var titles []model.Title
 
 	for t := 1; t <= nrTitles; t++ {
-		ent := ttOff + 8 + (t-1)*12
-		if ent+12 > len(vmg) {
-			break
-		}
-		vtsNum := int(vmg[ent+6])
-		vtsTTN := int(vmg[ent+7])
+		ent := 8 + (t-1)*12
+		vtsNum := int(tt[ent+6])
+		vtsTTN := int(tt[ent+7])
 		if vtsNum == 0 || vtsTTN == 0 {
-			continue
+			return nil, fmt.Errorf("DVD title %d: invalid VTS %d or title number %d", t, vtsNum, vtsTTN)
 		}
-		vts, err := loadVTS(vtsNum)
+		set := sets[vtsNum]
+		if set == nil {
+			vts, err := loadVTS(vtsNum)
+			if err != nil {
+				return nil, fmt.Errorf("DVD title %d: read VTS %d: %w", t, vtsNum, err)
+			}
+			set, err = indexTitleSet(vts)
+			if err != nil {
+				return nil, fmt.Errorf("DVD title %d (VTS %d): %w", t, vtsNum, err)
+			}
+			sets[vtsNum] = set
+		}
+		parts, totalTicks, cellSig, err := set.parseTitleChapters(vtsNum, vtsTTN)
 		if err != nil {
-			continue
+			return nil, fmt.Errorf("DVD title %d (VTS %d): %w", t, vtsNum, err)
 		}
-		parts, totalTicks, cellSig, err := parseTitleChapters(vts, vtsNum, vtsTTN)
-		if err != nil || len(parts) == 0 || totalTicks == 0 {
-			continue
+		if n := int(binary.BigEndian.Uint16(tt[ent+2:])); n != 0 && n != len(parts) {
+			return nil, fmt.Errorf("DVD title %d: got %d chapters, expected %d", t, len(parts), n)
+		}
+		if totalTicks == 0 {
+			return nil, fmt.Errorf("DVD title %d has no playback time", t)
 		}
 		// Match libdvdnav/identify_disc.py: a short end cell (<= 1.5s = 135000 ticks)
 		// often disappears when episodes are joined in Play All.
@@ -308,142 +318,187 @@ type cellPlayback struct {
 	skipped     bool
 }
 
-func parseTitleChapters(vts []byte, vtsNum, vtsTTN int) ([]uint64, uint64, string, error) {
-	if len(vts) < 0xD0 || string(vts[:12]) != "DVDVIDEO-VTS" {
-		return nil, 0, "", errors.New("invalid VTS IFO header")
+type titleSet struct {
+	ptt, pgcit []byte
+	starts     []uint32
+}
+
+func indexTitleSet(vts []byte) (*titleSet, error) {
+	if len(vts) < 0xE8 || string(vts[:12]) != "DVDVIDEO-VTS" {
+		return nil, errors.New("invalid VTS IFO header")
 	}
-	pttSec := binary.BigEndian.Uint32(vts[0xC8:0xCC])
-	pgcitSec := binary.BigEndian.Uint32(vts[0xCC:0xD0])
-	pttOff := int(pttSec) * sectorSize
-	pgcitOff := int(pgcitSec) * sectorSize
-	if pttSec == 0 || pgcitSec == 0 || pttOff+8 > len(vts) || pgcitOff+8 > len(vts) {
-		return nil, 0, "", errors.New("missing PTT or PGCIT table")
+	pointers := vts[0xC8:0xE8]
+	ptt := ifoTable(vts, pointers, 0)
+	pgcit := ifoTable(vts, pointers, 1)
+	if ptt == nil || pgcit == nil {
+		return nil, errors.New("missing or invalid PTT or PGCIT table")
 	}
-	nrPTT := int(binary.BigEndian.Uint16(vts[pttOff : pttOff+2]))
+	nrPGC := int(binary.BigEndian.Uint16(pgcit))
+	if 8+nrPGC*8 > len(pgcit) {
+		return nil, errors.New("PGC entry table truncated")
+	}
+	// Different PGC numbers can share a record or point to records out of order.
+	starts := make([]uint32, nrPGC)
+	for i := range starts {
+		starts[i] = binary.BigEndian.Uint32(pgcit[8+i*8+4:])
+	}
+	slices.Sort(starts)
+	return &titleSet{ptt: ptt, pgcit: pgcit, starts: starts}, nil
+}
+
+func (set *titleSet) parseTitleChapters(vtsNum, vtsTTN int) ([]uint64, uint64, string, error) {
+	ptt := set.ptt
+	nrPTT := int(binary.BigEndian.Uint16(ptt))
 	if vtsTTN < 1 || vtsTTN > nrPTT {
 		return nil, 0, "", fmt.Errorf("VTS_TTN %d out of range", vtsTTN)
 	}
-	startPtrOff := pttOff + 8 + (vtsTTN-1)*4
-	if startPtrOff+4 > len(vts) {
+	if 8+nrPTT*4 > len(ptt) {
 		return nil, 0, "", errors.New("PTT offset table truncated")
 	}
-	tStartRel := int(binary.BigEndian.Uint32(vts[startPtrOff : startPtrOff+4]))
-	var tEndRel int
+	ptr := 8 + (vtsTTN-1)*4
+	start := uint64(binary.BigEndian.Uint32(ptt[ptr:]))
+	end := uint64(len(ptt))
 	if vtsTTN < nrPTT {
-		endPtrOff := pttOff + 8 + vtsTTN*4
-		if endPtrOff+4 > len(vts) {
-			return nil, 0, "", errors.New("PTT end offset truncated")
-		}
-		tEndRel = int(binary.BigEndian.Uint32(vts[endPtrOff : endPtrOff+4]))
-	} else {
-		tEndRel = int(binary.BigEndian.Uint32(vts[pttOff+4:pttOff+8])) + 1
+		end = uint64(binary.BigEndian.Uint32(ptt[ptr+4:]))
 	}
-	if pttOff+tStartRel >= len(vts) || tEndRel <= tStartRel {
-		return nil, 0, "", errors.New("empty PTT list")
+	if start < uint64(8+nrPTT*4) || end <= start || end > uint64(len(ptt)) || start%4 != 0 || end%4 != 0 {
+		return nil, 0, "", errors.New("invalid PTT list offsets")
 	}
 
-	type pttEntry struct {
-		pgcn int
-		pgn  int
+	chapters := ptt[start:end]
+	// TT_SRPT stores the chapter count in 16 bits.
+	if len(chapters)/4 > math.MaxUint16 {
+		return nil, 0, "", errors.New("too many chapters in PTT")
 	}
-	var ptts []pttEntry
-	for off := pttOff + tStartRel; off+4 <= pttOff+tEndRel && off+4 <= len(vts); off += 4 {
-		pgcn := int(binary.BigEndian.Uint16(vts[off : off+2]))
-		pgn := int(binary.BigEndian.Uint16(vts[off+2 : off+4]))
-		if pgcn > 0 && pgn > 0 {
-			ptts = append(ptts, pttEntry{pgcn: pgcn, pgn: pgn})
-		}
-	}
-	if len(ptts) == 0 {
-		return nil, 0, "", errors.New("no chapters in PTT")
-	}
-
-	// Build chapter durations and physical cell signature from cell playback tables.
-	var parts []uint64
+	parts := make([]uint64, 0, len(chapters)/4)
 	var total uint64
 	var sig strings.Builder
 	fmt.Fprintf(&sig, "vts%02d:", vtsNum)
+	var cells []cellPlayback
+	var pgMap []byte
 	cellCount := 0
-	for i, pt := range ptts {
-		cells, pgMap, err := readPGC(vts, pgcitOff, pt.pgcn)
-		if err != nil || pt.pgn < 1 || pt.pgn > len(pgMap) {
+	lastPGC := -1
+	for len(chapters) > 0 {
+		pgcn := int(binary.BigEndian.Uint16(chapters))
+		pgn := int(binary.BigEndian.Uint16(chapters[2:]))
+		chapters = chapters[4:]
+		if pgcn != lastPGC {
+			var err error
+			cells, pgMap, err = set.readPGC(pgcn)
+			if err != nil {
+				return nil, 0, "", err
+			}
+			lastPGC = pgcn
+		}
+		if pgn < 1 || pgn > len(pgMap) {
 			return nil, 0, "", errors.New("invalid PGC/PG reference")
 		}
-		startCell := pgMap[pt.pgn-1]
+		startCell := int(pgMap[pgn-1])
 		endCell := len(cells)
 		// A chapter (PTT) spans from its starting program until the next PTT's program
 		// in the same PGC (or the end of the PGC for the final chapter in that PGC).
-		if i+1 < len(ptts) && ptts[i+1].pgcn == pt.pgcn && ptts[i+1].pgn > pt.pgn && ptts[i+1].pgn <= len(pgMap) {
-			nextStart := pgMap[ptts[i+1].pgn-1]
-			if nextStart-1 < endCell {
-				endCell = nextStart - 1
+		if len(chapters) > 0 && int(binary.BigEndian.Uint16(chapters)) == pgcn {
+			if next := int(binary.BigEndian.Uint16(chapters[2:])); next > pgn && next <= len(pgMap) {
+				endCell = int(pgMap[next-1]) - 1
 			}
 		}
+		if startCell < 1 || startCell > endCell || endCell > len(cells) {
+			return nil, 0, "", errors.New("invalid chapter cell range")
+		}
 		var chapTicks uint64
-		for c := startCell; c <= endCell && c <= len(cells); c++ {
-			if c >= 1 {
-				cell := cells[c-1]
-				if cell.skipped {
-					continue
-				}
-				chapTicks += cell.ticks
-				if cellCount > 0 {
-					sig.WriteByte(',')
-				}
-				fmt.Fprintf(&sig, "%x-%x", cell.firstSector, cell.lastSector)
-				cellCount++
+		before := cellCount
+		for _, cell := range cells[startCell-1 : endCell] {
+			if cell.skipped {
+				continue
 			}
+			chapTicks += cell.ticks
+			if cellCount > 0 {
+				sig.WriteByte(',')
+			}
+			fmt.Fprintf(&sig, "%x-%x", cell.firstSector, cell.lastSector)
+			cellCount++
+		}
+		if cellCount == before {
+			return nil, 0, "", errors.New("chapter has no playable cells")
 		}
 		parts = append(parts, chapTicks)
 		total += chapTicks
 	}
-	cellSig := ""
-	if cellCount > 0 {
-		cellSig = sig.String()
-	}
-	return parts, total, cellSig, nil
+	return parts, total, sig.String(), nil
 }
 
-func readPGC(vts []byte, pgcitOff, pgcn int) ([]cellPlayback, []int, error) {
-	nrPGC := int(binary.BigEndian.Uint16(vts[pgcitOff : pgcitOff+2]))
-	if pgcn < 1 || pgcn > nrPGC {
+func (set *titleSet) readPGC(pgcn int) ([]cellPlayback, []byte, error) {
+	const headerSize = 0xEC
+	pgcit, starts := set.pgcit, set.starts
+	if pgcn < 1 || pgcn > len(starts) {
 		return nil, nil, errors.New("PGC out of range")
 	}
-	ent := pgcitOff + 8 + (pgcn-1)*8
-	if ent+8 > len(vts) {
-		return nil, nil, errors.New("PGC entry truncated")
+	ent := 8 + (pgcn-1)*8
+	start := uint64(binary.BigEndian.Uint32(pgcit[ent+4:]))
+	end := uint64(len(pgcit))
+	next := sort.Search(len(starts), func(i int) bool { return uint64(starts[i]) > start })
+	if next < len(starts) {
+		end = min(end, uint64(starts[next]))
 	}
-	p := pgcitOff + int(binary.BigEndian.Uint32(vts[ent+4:ent+8]))
-	if p+0xEA > len(vts) {
+	if start < uint64(8+len(starts)*8) || start+headerSize > end {
 		return nil, nil, errors.New("PGC header truncated")
 	}
-	nrPrograms := int(vts[p+2])
-	nrCells := int(vts[p+3])
-	pgMapOff := int(binary.BigEndian.Uint16(vts[p+0xE6 : p+0xE8]))
-	cellPBOff := int(binary.BigEndian.Uint16(vts[p+0xE8 : p+0xEA]))
-
-	if pgMapOff == 0 || cellPBOff == 0 || p+pgMapOff+nrPrograms > len(vts) || p+cellPBOff+nrCells*24 > len(vts) {
+	pgc := pgcit[start:end]
+	nrPrograms := int(pgc[2])
+	nrCells := int(pgc[3])
+	pgMapOff := int(binary.BigEndian.Uint16(pgc[0xE6:]))
+	cellPBOff := int(binary.BigEndian.Uint16(pgc[0xE8:]))
+	type byteRange struct{ start, end int }
+	overlaps := func(a, b byteRange) bool { return a.start < b.end && b.start < a.end }
+	pgMapRange := byteRange{pgMapOff, pgMapOff + nrPrograms}
+	cellPBRange := byteRange{cellPBOff, cellPBOff + nrCells*24}
+	if pgMapRange.start < headerSize || cellPBRange.start < headerSize || pgMapRange.end > len(pgc) || cellPBRange.end > len(pgc) {
 		return nil, nil, errors.New("PGC tables out of bounds")
 	}
-	pgMap := make([]int, nrPrograms)
-	for i := 0; i < nrPrograms; i++ {
-		pgMap[i] = int(vts[p+pgMapOff+i])
+	if overlaps(pgMapRange, cellPBRange) {
+		return nil, nil, errors.New("PGC program map overlaps cell playback table")
 	}
+	if cmdOff := int(binary.BigEndian.Uint16(pgc[0xE4:])); cmdOff != 0 {
+		if cmdOff < headerSize || cmdOff+8 > len(pgc) {
+			return nil, nil, errors.New("PGC command table out of bounds")
+		}
+		cmdEnd := cmdOff + int(binary.BigEndian.Uint16(pgc[cmdOff+6:])) + 1
+		cmdCount := int(binary.BigEndian.Uint16(pgc[cmdOff:])) +
+			int(binary.BigEndian.Uint16(pgc[cmdOff+2:])) +
+			int(binary.BigEndian.Uint16(pgc[cmdOff+4:]))
+		if cmdEnd < cmdOff+8 || cmdEnd > len(pgc) || 8+8*cmdCount > cmdEnd-cmdOff {
+			return nil, nil, errors.New("PGC command table out of bounds")
+		}
+		cmdRange := byteRange{cmdOff, cmdEnd}
+		if overlaps(cmdRange, pgMapRange) || overlaps(cmdRange, cellPBRange) {
+			return nil, nil, errors.New("PGC command table overlaps parsed table")
+		}
+	}
+	if cellPosOff := int(binary.BigEndian.Uint16(pgc[0xEA:])); cellPosOff != 0 {
+		posRange := byteRange{cellPosOff, cellPosOff + nrCells*4}
+		if posRange.start < headerSize || posRange.end > len(pgc) {
+			return nil, nil, errors.New("PGC cell position table out of bounds")
+		}
+		if overlaps(posRange, pgMapRange) || overlaps(posRange, cellPBRange) {
+			return nil, nil, errors.New("PGC cell position table overlaps parsed table")
+		}
+	}
+	pgMap := pgc[pgMapRange.start:pgMapRange.end]
 	cells := make([]cellPlayback, nrCells)
 	for i := 0; i < nrCells; i++ {
-		cp := p + cellPBOff + i*24
+		cp := cellPBOff + i*24
 		// Skip non-first angle cells in multi-angle blocks (block_type == 1 && block_mode != 1)
 		// so angle-1 playback time is not double-counted.
-		blockMode := (vts[cp] >> 6) & 0x03
-		blockType := (vts[cp] >> 4) & 0x03
+		blockMode := (pgc[cp] >> 6) & 0x03
+		blockType := (pgc[cp] >> 4) & 0x03
 		if blockType == 1 && blockMode != 1 {
 			cells[i].skipped = true
 			continue
 		}
 		cells[i] = cellPlayback{
-			ticks:       DecodeDVDTimeTicks(vts[cp+4 : cp+8]),
-			firstSector: binary.BigEndian.Uint32(vts[cp+8 : cp+12]),
-			lastSector:  binary.BigEndian.Uint32(vts[cp+20 : cp+24]),
+			ticks:       DecodeDVDTimeTicks(pgc[cp+4 : cp+8]),
+			firstSector: binary.BigEndian.Uint32(pgc[cp+8 : cp+12]),
+			lastSector:  binary.BigEndian.Uint32(pgc[cp+20 : cp+24]),
 		}
 	}
 	return cells, pgMap, nil
