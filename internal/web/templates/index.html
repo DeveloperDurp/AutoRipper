@@ -91,7 +91,6 @@
     text-transform: uppercase;
     letter-spacing: 0.04em;
   }
-  .pill.idle { color: var(--muted); }
   .pill.scanning, .pill.extracting, .pill.ejecting { color: var(--accent); border-color: var(--accent); }
   .pill.ready, .pill.done { color: var(--ok); border-color: var(--ok); }
   .pill.error { color: var(--err); border-color: var(--err); }
@@ -240,7 +239,6 @@
     gap: 8px 16px;
   }
 
-  /* Responsive titles list: grid table on desktop, touch cards on mobile/tablet */
   .title-list {
     display: flex;
     flex-direction: column;
@@ -455,7 +453,6 @@
       min-height: 44px;
     }
 
-    /* Card layout for detected titles */
     .title-list { gap: 12px; }
     .title-list-head { display: none; }
     .title-item {
@@ -570,6 +567,7 @@
   </header>
 
   <div id="alertBox" style="display:none"></div>
+  <div id="stateError" class="banner err" role="alert" hidden></div>
   <div id="warnBox" style="display:none"></div>
 
   <div class="card">
@@ -650,14 +648,13 @@ let autoEjectInitialized = false;
 
 (function initLogDisclosure() {
   const details = document.getElementById("logDetails");
-  if (!details) return;
-  if (typeof window !== "undefined" && window.matchMedia && window.matchMedia("(min-width: 900px)").matches) {
+  if (window.matchMedia && window.matchMedia("(min-width: 900px)").matches) {
     details.open = true;
   }
   details.addEventListener("toggle", () => {
     if (details.open) {
       const logBox = document.getElementById("logBox");
-      if (logBox) logBox.scrollTop = logBox.scrollHeight;
+      logBox.scrollTop = logBox.scrollHeight;
     }
   });
 })();
@@ -688,26 +685,82 @@ function normEp(v) {
   return String(v || "").trim().split("-").map(p => p.trim().replace(/^0+/, "") || "0").join("-");
 }
 
-function computePlexPath(row) {
-  if (row.bonus) return row.preview || { error: "Invalid bonus destination" };
-  const media = sanitizeComponent(row.media);
-  if (!media) return { error: "Enter show or movie name" };
-  if (row.kind === "MainMovie") {
-    return { path: `${media}/${media}.mkv` };
+function extractItem([num, row]) {
+  const item = { titleNumber: Number(num), kind: row.kind, media: row.bonus ? row.media : row.media.trim() };
+  if (row.bonus) {
+    item.episodeTitle = row.episodeTitle;
+  } else if (row.kind === "Episode") {
+    item.season = row.season.trim();
+    item.episode = row.episode.trim();
+    item.episodeTitle = row.episodeTitle.trim();
   }
-  const sn = String(row.season || "").trim();
-  const ep = String(row.episode || "").trim();
-  if (!/^\d{1,4}$/.test(sn)) return { error: "Enter season number" };
-  if (!/^\d{1,4}(-\d{1,4})?$/.test(ep)) return { error: "Enter episode (e.g. 01 or 01-02)" };
-  const epTitle = sanitizeComponent(row.episodeTitle);
-  if (!epTitle) return { error: "Enter episode title" };
-  const sPad = pad2(sn);
-  const parts = ep.split("-").map(x => parseInt(x, 10));
-  if (!parts[0] || (parts.length === 2 && parts[1] <= parts[0])) return { error: "Invalid episode range" };
-  const code = parts.length === 2
-    ? `S${sPad}e${String(parts[0]).padStart(2,'0')}-e${String(parts[1]).padStart(2,'0')}`
-    : `S${sPad}e${String(parts[0]).padStart(2,'0')}`;
-  return { path: `${media}/Season ${sPad}/${media} - ${code} - ${epTitle}.mkv` };
+  return item;
+}
+
+const previews = new Map();
+async function previewPath(item) {
+  if (!item.media) return { error: "Enter show or movie name" };
+  if (item.kind === "Episode") {
+    if (!item.season) return { error: "Enter season number" };
+    if (!parseEpisodeSpanJS(item.episode)) return { error: "Enter an episode (1–9999) or a range of up to 21 episodes" };
+    if (!item.episodeTitle) return { error: "Enter episode title" };
+  }
+  // Bonus previews include live file existence, so never cache them.
+  if (item.kind === "Extra" || item.kind === "DeletedScene") return requestPreview(item);
+  const key = JSON.stringify(item);
+  const cached = previews.get(item.titleNumber);
+  if (cached?.key === key) return cached;
+  const result = await requestPreview(item);
+  if (!result.error) previews.set(item.titleNumber, { key, path: result.path });
+  return result;
+}
+
+async function requestPreview(item) {
+  const { ok, data } = await apiPost("/api/preview-path", item);
+  if (ok && typeof data.path === "string" && data.path !== "" && !data.error) {
+    return data;
+  }
+  return { error: data.error || "Could not preview this path" };
+}
+
+function refreshPreview(num) {
+  const el = document.getElementById(`prev-${num}`);
+  if (!el) return;
+  clearTimeout(el.timer);
+  el.textContent = "Checking path…";
+  const timer = setTimeout(async () => {
+    if (!el.isConnected) return;
+    const result = await previewPath(extractItem([num, edits[num]]));
+    if (el.timer !== timer) return;
+    el.textContent = result.error || result.path;
+    el.classList.toggle("err", !!result.error);
+  }, 150);
+  el.timer = timer;
+}
+
+// A pending validation must never overwrite a later edit or submit a stale selection.
+let validationId = 0;
+document.addEventListener("input", () => validationId++);
+document.addEventListener("change", () => validationId++);
+
+function validationContextKey(st) {
+  return st ? `${st.phase}|${st.scan?.scanId || ""}|${lastScanSig}` : "";
+}
+
+async function validatePaths(items) {
+  const id = ++validationId;
+  const ctxKey = validationContextKey(appState);
+  const results = await Promise.all(items.map(previewPath));
+  if (id !== validationId || ctxKey !== validationContextKey(appState)) return false;
+  const paths = new Set();
+  for (const [i, result] of results.entries()) {
+    if (result.error || paths.has(result.path)) {
+      showAlert(`Title #${items[i].titleNumber}: ${result.error || "Duplicate destination path"}`, "err", true);
+      return false;
+    }
+    paths.add(result.path);
+  }
+  return true;
 }
 
 function showAlert(msg, cls, scroll) {
@@ -730,7 +783,12 @@ function showWarnings(warnings) {
 }
 
 function syncEditsFromScan(scan) {
-  if (!scan) { edits = {}; lastScanSig = ""; return; }
+  if (!scan) {
+    if (lastScanSig !== "") validationId++;
+    edits = {};
+    lastScanSig = "";
+    return;
+  }
   const sig = `${scan.scanId || ""}|${scan.device}|${scan.fsUuid}|${scan.queryTitle}|${scan.catalogMedia || ""}|${scan.season}|${scan.catalogMatches || 0}|${(scan.seasonEpisodes||[]).length}|${(scan.suggestions||[]).length}|${scan.catalogSource}`;
   const renamedParents = new Set();
   if (sig === lastScanSig) {
@@ -742,8 +800,10 @@ function syncEditsFromScan(scan) {
       const srvPath = s.plexPath || "";
       const changedOnServer = !!s.exists && (!row.serverExists || row.serverPlexPath !== srvPath);
       if (changedOnServer) {
+        validationId++;
         row.exists = true;
         row.serverExists = true;
+        row.serverKind = s.kind;
         row.serverPlexPath = srvPath;
         if (row.bonus) row.preview = { path: srvPath };
         row.selected = false;
@@ -766,6 +826,8 @@ function syncEditsFromScan(scan) {
     }
     return renamedParents;
   }
+  previews.clear();
+  validationId++;
   lastScanSig = sig;
   seqUserPicked = false;
   edits = {};
@@ -785,6 +847,7 @@ function syncEditsFromScan(scan) {
       episodeTitle: s.episodeTitle || "",
       exists: !!s.exists,
       serverExists: !!s.exists,
+      serverKind: s.kind,
       catalogParent: s.catalogParent || s.media || defaultMedia,
       serverMedia: s.media || defaultMedia,
       serverSeason: s.season || (scan.season ? String(scan.season) : ""),
@@ -798,20 +861,50 @@ function syncEditsFromScan(scan) {
   return renamedParents;
 }
 
-function updateState(st) {
-  if (st && st.instanceId) {
-    if (st.instanceId === lastInstanceId) {
-      if (typeof st.revision === "number" && lastStateRev > 0 && st.revision <= lastStateRev) {
-        return; // Drop stale or duplicate snapshot (e.g. delayed SSE frame behind HTTP response).
-      }
-    } else {
-      lastInstanceId = st.instanceId;
-      lastStateRev = 0;
-    }
-    if (typeof st.revision === "number") {
-      lastStateRev = st.revision;
-    }
+function showStateError(message) {
+  const el = document.getElementById("stateError");
+  el.textContent = message;
+  el.hidden = !message;
+}
+
+function isValidScan(scan) {
+  if (!scan || typeof scan !== "object" || Array.isArray(scan)) return false;
+  if (typeof scan.scanId !== "string" || scan.scanId === "") return false;
+  if (!Array.isArray(scan.suggestions)) return false;
+  for (const s of scan.suggestions) {
+    if (!s || typeof s !== "object" || !s.title || typeof s.title !== "object" || typeof s.title.number !== "number") return false;
   }
+  return true;
+}
+
+function isValidState(st) {
+  if (!st || typeof st !== "object" || typeof st.phase !== "string") return false;
+  return st.scan == null ? st.phase !== "ready" : isValidScan(st.scan);
+}
+
+function updateState(st) {
+  if (!isValidState(st)) {
+    showStateError("Received invalid AutoRipper state.");
+    return;
+  }
+  if (st.instanceId && st.instanceId === lastInstanceId && lastStateRev > 0 && st.revision <= lastStateRev) {
+    if (st.revision === lastStateRev) showStateError("");
+    return;
+  }
+  try {
+    renderState(st);
+    lastInstanceId = st.instanceId;
+    lastStateRev = st.revision || 0;
+    showStateError("");
+  } catch (err) {
+    lastTableRenderKey = "";
+    showStateError("Could not display AutoRipper state. Refresh the page if this continues.");
+    console.error(err);
+  }
+}
+
+function renderState(st) {
+  if (appState && appState.phase !== st.phase) validationId++;
   appState = st;
   if (!autoEjectInitialized && typeof st.autoEject === "boolean") {
     document.getElementById("autoEject").checked = st.autoEject;
@@ -884,7 +977,7 @@ function updateState(st) {
   }
 
   const progBox = document.getElementById("progressBox");
-  if (st.progress && (st.progress.active || (st.progress.completed && st.progress.completed.length) || (st.progress.failed && st.progress.failed.length))) {
+  if (st.progress && (st.progress.active || st.progress.completed?.length || st.progress.skipped?.length || st.progress.failed?.length)) {
     progBox.style.display = "block";
     const pct = Math.round((st.progress.totalPercent || 0) * 10) / 10;
     document.getElementById("progBar").style.width = pct + "%";
@@ -906,7 +999,7 @@ function updateState(st) {
   logBox.textContent = logs.length ? logs.join("\n") : "Waiting for events...";
   logBox.scrollTop = logBox.scrollHeight;
   const logCount = document.getElementById("logCount");
-  if (logCount) logCount.textContent = `${logs.length} ${logs.length === 1 ? "line" : "lines"}`;
+  logCount.textContent = `${logs.length} ${logs.length === 1 ? "line" : "lines"}`;
 
   const renamedParents = syncEditsFromScan(st.scan);
   renderTable(false);
@@ -918,6 +1011,7 @@ function availableBonus(e) {
 }
 
 function includeBonuses() {
+  validationId++;
   for (const row of Object.values(edits)) {
     if (availableBonus(row)) row.selected = true;
   }
@@ -947,25 +1041,21 @@ function updateExtractButton() {
   const mobileExtract = document.getElementById("btnExtractMobile");
   const mobileCancel = document.getElementById("btnCancelMobile");
   const mobileStatus = document.getElementById("mobileBarStatus");
-  if (mobileExtract && mobileCancel && mobileStatus) {
-    mobileExtract.textContent = label;
-    mobileExtract.disabled = disabled;
-    mobileExtract.style.display = cancellable ? "none" : "inline-block";
-    mobileCancel.style.display = cancellable ? "inline-block" : "none";
-    if (phase === "extracting" && appState && appState.progress) {
-      const pct = (Math.round((appState.progress.totalPercent || 0) * 10) / 10).toFixed(1);
-      mobileStatus.textContent = `Extracting ${pct}% (${appState.progress.currentIndex || 0}/${appState.progress.totalItems || 0})`;
-    } else if (phase === "scanning") {
-      mobileStatus.textContent = "Scanning disc…";
-    } else if (phase === "ejecting") {
-      mobileStatus.textContent = "Ejecting disc…";
-    } else {
-      mobileStatus.textContent = selected.length === 1 ? "1 title ready" : `${selected.length} titles ready`;
-    }
+  mobileExtract.textContent = label;
+  mobileExtract.disabled = disabled;
+  mobileExtract.style.display = cancellable ? "none" : "inline-block";
+  mobileCancel.style.display = cancellable ? "inline-block" : "none";
+  if (phase === "extracting" && appState && appState.progress) {
+    const pct = (Math.round((appState.progress.totalPercent || 0) * 10) / 10).toFixed(1);
+    mobileStatus.textContent = `Extracting ${pct}% (${appState.progress.currentIndex || 0}/${appState.progress.totalItems || 0})`;
+  } else if (phase === "scanning") {
+    mobileStatus.textContent = "Scanning disc…";
+  } else if (phase === "ejecting") {
+    mobileStatus.textContent = "Ejecting disc…";
+  } else {
+    mobileStatus.textContent = selected.length === 1 ? "1 title ready" : `${selected.length} titles ready`;
   }
-  if (document.body && document.body.classList) {
-    document.body.classList.toggle("has-mobile-bar", hasSuggestions || cancellable);
-  }
+  document.body.classList.toggle("has-mobile-bar", hasSuggestions || cancellable);
 }
 
 // Follow a single parent folder edit without guessing between different names on a disc.
@@ -976,6 +1066,7 @@ function syncBonusMedia(original, restoring = false) {
   const changed = rows.filter(e => e.bonus && !e.conflict && e.serverPlexPath && e.media !== media &&
     !(restoring && e.serverExists && e.serverMedia !== original));
   if (!changed.length) return;
+  validationId++;
   for (const row of changed) {
     row.media = media;
     row.preview = { error: "Checking destination…" };
@@ -987,12 +1078,10 @@ function syncBonusMedia(original, restoring = false) {
   setTimeout(async () => {
     await Promise.all(changed.map(async (row, i) => {
       if (current !== edits || row.preview !== pending[i]) return;
-      const { ok, data } = await apiPost("/api/preview-path", {
-        kind: row.kind, media, episodeTitle: row.episodeTitle
-      });
+      const result = await previewPath({ kind: row.kind, media, episodeTitle: row.episodeTitle });
       if (current !== edits || row.preview !== pending[i]) return;
-      row.preview = ok && data?.path ? data : { error: data?.error || "Cannot check bonus destination" };
-      row.exists = !!data?.exists;
+      row.preview = result;
+      row.exists = !!result.exists;
       if (!availableBonus(row)) row.selected = false;
     }));
     if (current === edits) renderTable(true, true);
@@ -1004,17 +1093,7 @@ function onEdit(num, field, value) {
   edits[num][field] = value;
   const row = edits[num];
   if (field === "media" && !row.bonus) syncBonusMedia(row.catalogParent);
-  const prevEl = document.getElementById(`prev-${num}`);
-  if (prevEl) {
-    const res = computePlexPath(row);
-    if (res.error) {
-      prevEl.textContent = res.error;
-      prevEl.className = "plex-preview err";
-    } else {
-      prevEl.textContent = res.path;
-      prevEl.className = "plex-preview";
-    }
-  }
+  if (field !== "selected") refreshPreview(num);
   const itemEl = document.getElementById(`item-${num}`);
   if (itemEl) {
     const isHidden = itemEl.dataset && itemEl.dataset.hidden === "1";
@@ -1081,25 +1160,18 @@ function buildEpisodeSequencePlan(eps, startIdx, count) {
   }
   const startSeasonKey = pad2(startEp.season);
   const byStart = new Map();
-  const covered = new Set();
   let maxSeasonEp = startSpan.end;
   for (const ep of eps) {
     if (pad2(ep.season) !== startSeasonKey) continue;
     const span = parseEpisodeSpanJS(ep.episode);
     if (!span) continue;
-    if (!byStart.has(span.start)) byStart.set(span.start, { ep, span });
-    for (let n = span.start; n <= span.end; n++) covered.add(n);
+    byStart.set(span.start, { ep, span });
     if (span.end > maxSeasonEp) maxSeasonEp = span.end;
   }
 
-  const plan = [];
-  let nextEpNum = startSpan.start;
-  for (let i = 0; i < count; i++) {
-    if (i === 0) {
-      plan.push({ ep: startEp, missing: false });
-      nextEpNum = startSpan.end + 1;
-      continue;
-    }
+  const plan = [{ ep: startEp, missing: false }];
+  let nextEpNum = startSpan.end + 1;
+  for (let i = 1; i < count; i++) {
     if (nextEpNum > maxSeasonEp) {
       return {
         error: `Not enough episodes remaining in S${startSeasonKey} from S${startSeasonKey}E${pad2(startEp.episode)} (${i} available for ${count} titles). Choose an earlier starting episode or edit rows individually.`
@@ -1109,8 +1181,6 @@ function buildEpisodeSequencePlan(eps, startIdx, count) {
     if (hit) {
       plan.push({ ep: hit.ep, missing: false });
       nextEpNum = hit.span.end + 1;
-    } else if (covered.has(nextEpNum)) {
-      return { error: "Catalog episode numbering has overlapping spans for sequential assignment; edit rows individually." };
     } else {
       const epStr = String(nextEpNum);
       plan.push({ ep: { season: startEp.season, episode: epStr, title: "", exists: false }, missing: true });
@@ -1124,8 +1194,8 @@ function inferSequenceStart(eps, targetNumbers, confirmedOnly) {
   const constraints = [];
   for (let k = 0; k < targetNumbers.length; k++) {
     const row = edits[targetNumbers[k]];
-    if (!row || !row.episode) continue;
-    if (confirmedOnly && !row.fromDiscHistory) continue;
+    if (!row || row.kind !== "Episode" || !row.episode) continue;
+    if (confirmedOnly && !(row.fromDiscHistory && row.serverKind === "Episode")) continue;
     constraints.push({ k, ep: normEp(row.episode), season: row.season ? pad2(row.season) : "" });
   }
   if (constraints.length === 0) {
@@ -1154,7 +1224,6 @@ function inferSequenceStart(eps, targetNumbers, confirmedOnly) {
 
 function renderSequenceBar(sc, busy) {
   const bar = document.getElementById("seqBar");
-  if (!bar) return;
   if (!sc || !sc.suggestions || sc.suggestions.length === 0) {
     bar.style.display = "none";
     bar.innerHTML = "";
@@ -1241,14 +1310,13 @@ function renderSequenceBar(sc, busy) {
     return;
   }
 
-  // Zero-DB Play All sequential numbering helper.
   const inferNumericStart = confirmedOnly => {
     let inferredStart = -1;
     let consistentStart = true;
     for (let k = 0; k < target.numbers.length; k++) {
       const row = edits[target.numbers[k]];
-      if (!row || !/^\d+$/.test(String(row.episode || "").trim())) continue;
-      if (confirmedOnly && !row.fromDiscHistory) continue;
+      if (!row || row.kind !== "Episode" || !/^\d+$/.test(String(row.episode || "").trim())) continue;
+      if (confirmedOnly && !(row.fromDiscHistory && row.serverKind === "Episode")) continue;
       const parsed = parseInt(row.episode, 10);
       const candidate = parsed - k;
       if (candidate < 1) { consistentStart = false; break; }
@@ -1258,8 +1326,7 @@ function renderSequenceBar(sc, busy) {
     return (consistentStart && inferredStart > 0) ? inferredStart : -1;
   };
   let startNum = inferNumericStart(true);
-  if (startNum < 1) startNum = inferNumericStart(false);
-  if (startNum < 1) startNum = 1;
+  if (startNum < 1) startNum = Math.max(1, inferNumericStart(false));
   if (seqUserPicked) {
     const prevInp = document.getElementById("seqStartNum");
     if (prevInp && /^\d+$/.test(String(prevInp.value || "").trim())) {
@@ -1281,13 +1348,13 @@ function parseEpisodeSpanJS(epStr) {
   if (!m) return null;
   const start = parseInt(m[1], 10);
   const end = m[2] ? parseInt(m[2], 10) : start;
-  if (start <= 0 || end < start) return null;
+  if (start <= 0 || (m[2] && end <= start) || end - start > 20) return null;
   return { start, end };
 }
 
 function isSameServerEpisode(row, season, epStr) {
   return !!(
-    row.serverExists &&
+    row.serverExists && row.serverKind === "Episode" &&
     row.serverEpisode &&
     normEp(row.serverEpisode) === normEp(epStr) &&
     pad2(row.serverSeason) === pad2(season) &&
@@ -1295,7 +1362,7 @@ function isSameServerEpisode(row, season, epStr) {
   );
 }
 
-function applyEpisodeSequence() {
+async function applyEpisodeSequence() {
   const sc = appState && appState.scan;
   if (!sc || !sc.seasonEpisodes || sc.seasonEpisodes.length === 0) return;
   const sel = document.getElementById("seqStartEp");
@@ -1320,13 +1387,15 @@ function applyEpisodeSequence() {
 
   const mediaName = sc.catalogMedia || sc.queryTitle || "";
   const blankMissingCodes = [];
+  const changes = {};
   for (let i = 0; i < target.numbers.length; i++) {
     const tNum = target.numbers[i];
     const item = plan[i];
     if (!edits[tNum]) continue;
-    const row = edits[tNum];
+    const row = { ...edits[tNum] };
+    changes[tNum] = row;
     const preserveHistoryTitle = item.missing &&
-      row.fromDiscHistory &&
+      row.fromDiscHistory && row.serverKind === "Episode" &&
       row.episodeTitle &&
       row.episodeTitle.trim() !== "" &&
       normEp(row.episode) === normEp(item.ep.episode) &&
@@ -1349,14 +1418,28 @@ function applyEpisodeSequence() {
       row.selected = !item.ep.exists;
     }
   }
+  if (!await applyChanges(changes)) return;
   for (const original of new Set(target.numbers.map(n => edits[n]?.catalogParent))) syncBonusMedia(original);
   if (blankMissingCodes.length > 0) {
     showAlert(`Assigned sequence starting at S${startSeasonKey}E${pad2(startEp.episode)}; ${blankMissingCodes.join(", ")} missing from catalog (title left blank — fill in before ripping).`, "warn", true);
-  } else {
-    showAlert("");
   }
+}
+
+async function applyChanges(changes) {
+  const items = Object.entries(changes).map(extractItem);
+  // Guide gaps and manual numbering allow blank fields. Check the shortest
+  // possible destination without putting these values in the user's edits.
+  for (const item of items) {
+    item.media ||= "x";
+    item.season ||= "1";
+    item.episodeTitle ||= "x";
+  }
+  if (!await validatePaths(items)) return false;
+  Object.assign(edits, changes);
+  showAlert("");
   seqUserPicked = false;
   renderTable(true);
+  return true;
 }
 
 function applyNumericSequence() {
@@ -1364,27 +1447,22 @@ function applyNumericSequence() {
   if (!sc || !sc.orderNumbers || sc.orderNumbers.length < 2) return;
   const inp = document.getElementById("seqStartNum");
   if (!inp) return;
-  const startNum = parseInt(inp.value, 10);
-  if (isNaN(startNum) || startNum < 1) {
-    showAlert("Enter a starting episode number of 1 or higher.", "warn", true);
+  const startNum = inp.valueAsNumber;
+  const { numbers } = sequenceTargetInfo(sc);
+  if (!Number.isInteger(startNum) || startNum < 1 || startNum + numbers.length - 1 > 9999) {
+    showAlert("All episode numbers must be between 1 and 9999.", "warn", true);
     return;
   }
-  const targets = sequenceTargetInfo(sc).numbers;
-  showAlert("");
-  for (let i = 0; i < targets.length; i++) {
-    const tNum = targets[i];
-    if (!edits[tNum]) continue;
-    const epStr = String(startNum + i);
-    const nextSeason = edits[tNum].season || (sc.season ? String(sc.season) : "");
-    const sameAsExisting = isSameServerEpisode(edits[tNum], nextSeason, epStr);
-    edits[tNum].kind = "Episode";
-    if (!edits[tNum].season && sc.season) edits[tNum].season = String(sc.season);
-    edits[tNum].episode = epStr;
-    edits[tNum].exists = sameAsExisting;
-    edits[tNum].selected = !sameAsExisting;
+  const changes = {};
+  for (const [i, num] of numbers.entries()) {
+    const row = edits[num];
+    if (!row) continue;
+    const episode = String(startNum + i);
+    const season = row.season || (sc.season ? String(sc.season) : "");
+    const exists = isSameServerEpisode(row, season, episode);
+    changes[num] = { ...row, kind: "Episode", season, episode, exists, selected: !exists };
   }
-  seqUserPicked = false;
-  renderTable(true);
+  applyChanges(changes);
 }
 
 function renderTable(force, bonusesOnly = false) {
@@ -1430,7 +1508,7 @@ function renderTable(force, bonusesOnly = false) {
     const num = s.title.number;
     const e = edits[num] || { selected: false, kind: "Episode", media: "", season: "", episode: "", episodeTitle: "" };
     if (bonusesOnly && !e.bonus) continue;
-    const prev = computePlexPath(e);
+    const prev = e.preview || { error: "Invalid bonus destination" };
     const idLabel = (s.title.aliases && s.title.aliases.length > 1) ? s.title.aliases.join("/") : String(num);
     const subBits = [];
     if (s.title.chapters > 0) subBits.push(`${s.title.chapters} ch`);
@@ -1493,7 +1571,7 @@ function renderTable(force, bonusesOnly = false) {
             <input id="eptitle-${num}" type="text" placeholder="Episode title" value="${esc(e.episodeTitle)}" ${busy ? 'disabled' : ''} oninput="onEdit(${num},'episodeTitle',this.value)">
           </div>
         </div>
-        <div id="prev-${num}" class="plex-preview ${prev.error ? 'err' : ''}">${esc(prev.error || prev.path)}</div>
+        <div id="prev-${num}" class="plex-preview"></div>
       </div>`}
     </article>`;
     if (bonusesOnly) document.getElementById(`item-${num}`).outerHTML = article;
@@ -1509,35 +1587,36 @@ function renderTable(force, bonusesOnly = false) {
   }
   wrap.className = "";
   wrap.innerHTML = html;
+  for (const s of rows) {
+    if (!edits[s.title.number].bonus) refreshPreview(s.title.number);
+  }
   updateExtractButton();
 }
 
 const API_HEADERS = { "Content-Type": "application/json", "X-AutoRipper-Request": "1" };
 
-async function readJSONSafe(res) {
+async function apiRequest(url, opts) {
   try {
-    return await res.json();
-  } catch (e) {
-    return null;
+    const res = await fetch(url, opts);
+    const data = await res.json();
+    if (!data || typeof data !== "object" || Array.isArray(data)) throw new SyntaxError();
+    return { ok: res.ok, data };
+  } catch (err) {
+    const error = err instanceof SyntaxError ? "Invalid JSON response from AutoRipper" : "Network error — could not reach AutoRipper";
+    return { ok: false, data: { error } };
   }
 }
 
-async function apiPost(url, payload) {
+function apiPost(url, payload) {
   const opts = { method: "POST", headers: payload === undefined ? { "X-AutoRipper-Request": "1" } : API_HEADERS };
   if (payload !== undefined) opts.body = JSON.stringify(payload);
-  try {
-    const res = await fetch(url, opts);
-    const data = await readJSONSafe(res);
-    return { ok: res.ok, data };
-  } catch (e) {
-    return { ok: false, data: { error: "Network error — could not reach AutoRipper" } };
-  }
+  return apiRequest(url, opts);
 }
 
 async function triggerScan() {
   showAlert("");
   const { ok, data } = await apiPost("/api/scan", {});
-  if (!ok) showAlert((data && data.error) || "Scan could not start", "err", true);
+  if (!ok) showAlert(data.error || "Scan could not start", "err", true);
 }
 
 async function triggerLookup() {
@@ -1545,58 +1624,50 @@ async function triggerLookup() {
   const title = document.getElementById("lookupTitle").value.trim();
   const season = parseInt(document.getElementById("lookupSeason").value, 10) || 0;
   const { ok, data } = await apiPost("/api/lookup", { title, season });
-  if (!ok) showAlert((data && data.error) || "Lookup failed", "err", true);
-  else if (data) updateState(data);
+  if (!ok) showAlert(data.error || "Lookup failed", "err", true);
+  else updateState(data);
 }
 
 async function triggerExtract() {
   showAlert("");
-  const items = [];
-  for (const [numStr, e] of Object.entries(edits)) {
-    if (!e.selected) continue;
-    const prev = computePlexPath(e);
-    if (prev.error) {
-      showAlert(`Title #${numStr}: ${prev.error}`, "err", true);
-      return;
-    }
-    items.push({
-      titleNumber: parseInt(numStr, 10),
-      kind: e.kind,
-      media: e.bonus ? e.media : e.media.trim(),
-      season: e.season.trim(),
-      episode: e.episode.trim(),
-      episodeTitle: e.bonus ? e.episodeTitle : e.episodeTitle.trim(),
-    });
-  }
-  if (!items.length) return;
+  const items = Object.entries(edits).filter(([, row]) => row.selected).map(extractItem);
+  if (!items.length || !await validatePaths(items)) return;
   const autoEject = document.getElementById("autoEject").checked;
   const scanId = appState && appState.scan ? (appState.scan.scanId || "") : "";
   const { ok, data } = await apiPost("/api/extract", { scanId, items, autoEject });
-  if (!ok) showAlert((data && data.error) || "Extraction could not start", "err", true);
+  if (!ok) showAlert(data.error || "Extraction could not start", "err", true);
 }
 
 async function triggerCancel() {
   const { ok, data } = await apiPost("/api/cancel");
-  if (!ok) showAlert((data && data.error) || "Cancel failed", "err", true);
+  if (!ok) showAlert(data.error || "Cancel failed", "err", true);
 }
 
 async function triggerEject() {
   const { ok, data } = await apiPost("/api/eject");
-  if (!ok) showAlert((data && data.error) || "Eject failed", "err", true);
+  if (!ok) showAlert(data.error || "Eject failed", "err", true);
 }
 
 function connectSSE() {
   const es = new EventSource("/api/events");
   es.addEventListener("state", ev => {
-    try { updateState(JSON.parse(ev.data)); } catch (e) {}
+    try {
+      updateState(JSON.parse(ev.data));
+    } catch (err) {
+      showStateError("Invalid live update from AutoRipper.");
+    }
   });
   es.onerror = () => {
+    showStateError("Lost connection to AutoRipper. Reconnecting…");
     es.close();
     setTimeout(connectSSE, 2000);
   };
 }
 
-fetch("/api/state").then(r => r.json()).then(updateState).catch(() => {});
+apiRequest("/api/state").then(({ ok, data }) => {
+  if (ok) updateState(data);
+  else showStateError(data.error || "Could not load AutoRipper state.");
+});
 connectSSE();
 </script>
 </body>

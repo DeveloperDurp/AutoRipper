@@ -185,7 +185,9 @@ func scanExistingSeason(outputDir, media string, season int) map[int]bool {
 		}
 		existing[ep1] = true
 		if m[3] != "" {
-			if ep2, err := strconv.Atoi(m[3]); err == nil && ep2 > ep1 && ep2-ep1 <= 20 {
+			// Older writers allowed wider ranges. Count the entire file on rescan;
+			// plexEpisodeRe still caps each endpoint at four digits.
+			if ep2, err := strconv.Atoi(m[3]); err == nil && ep2 > ep1 {
 				for ep := ep1 + 1; ep <= ep2; ep++ {
 					existing[ep] = true
 				}
@@ -198,10 +200,7 @@ func scanExistingSeason(outputDir, media string, season int) map[int]bool {
 	return existing
 }
 
-const (
-	maxEpisodeNumber = 9999
-	maxEpisodeSpan   = 20
-)
+const maxEpisodeNumber = 9999
 
 // ParseEpisodeSpan parses an episode number or bounded range ("1", "01", "1-2") into [start, end].
 func ParseEpisodeSpan(ep string) (start, end int, ok bool) {
@@ -209,24 +208,7 @@ func ParseEpisodeSpan(ep string) (start, end int, ok bool) {
 }
 
 func parseEpisodeSpan(ep string) (start, end int, ok bool) {
-	ep = strings.TrimSpace(ep)
-	if ep == "" {
-		return 0, 0, false
-	}
-	parts := strings.SplitN(ep, "-", 2)
-	s, err := strconv.Atoi(strings.TrimSpace(parts[0]))
-	if err != nil || s <= 0 || s > maxEpisodeNumber {
-		return 0, 0, false
-	}
-	e := s
-	if len(parts) == 2 {
-		v, err := strconv.Atoi(strings.TrimSpace(parts[1]))
-		if err != nil || v < s || v > maxEpisodeNumber || v-s > maxEpisodeSpan {
-			return 0, 0, false
-		}
-		e = v
-	}
-	return s, e, true
+	return plex.ParseEpisodeSpan(ep)
 }
 
 func parseEpisodeIdentity(entry EntryNode) (snInt int, snNorm, epStr string, epStart, epEnd int, ok bool) {

@@ -42,6 +42,28 @@ func Component(value string) (string, error) {
 	return v, nil
 }
 
+// ParseEpisodeSpan accepts one episode (1–9999) or an increasing range of
+// up to 21 episodes, with optional zero padding to four digits per endpoint.
+func ParseEpisodeSpan(episode string) (start, end int, ok bool) {
+	episode = strings.TrimSpace(episode)
+	if !episodeNumRe.MatchString(episode) {
+		return 0, 0, false
+	}
+	first, last, ranged := strings.Cut(episode, "-")
+	start, _ = strconv.Atoi(first)
+	if start == 0 {
+		return 0, 0, false
+	}
+	if !ranged {
+		return start, start, true
+	}
+	end, _ = strconv.Atoi(last)
+	if end <= start || end-start > 20 {
+		return 0, 0, false
+	}
+	return start, end, true
+}
+
 // RelativePath builds a Plex-compliant relative path:
 //   - Bonus: <Movie or Show>/<Extra Type>/<Title>.mkv
 //   - Movie:   <Movie Name>/<Movie Name>.mkv
@@ -76,26 +98,17 @@ func RelativePath(kind, media, season, episode, episodeTitle string) (string, er
 		return filepath.Join(name, file), nil
 	case "Episode":
 		season = strings.TrimSpace(season)
-		episode = strings.TrimSpace(episode)
-		if !seasonNumRe.MatchString(season) || !episodeNumRe.MatchString(episode) {
+		n1, n2, ok := ParseEpisodeSpan(episode)
+		if !seasonNumRe.MatchString(season) || !ok {
 			return "", errors.New("missing or invalid season/episode number")
 		}
 		sn := model.Pad2(strings.TrimLeft(season, "0"))
 		if sn == "" {
 			sn = "00"
 		}
-		parts := strings.Split(episode, "-")
-		n1, _ := strconv.Atoi(parts[0])
-		if n1 <= 0 {
-			return "", errors.New("episode number must be >= 1")
-		}
 		code := fmt.Sprintf("S%se%02d", sn, n1)
-		if len(parts) == 2 {
-			n2, _ := strconv.Atoi(parts[1])
-			if n2 <= n1 {
-				return "", errors.New("invalid episode range")
-			}
-			code = fmt.Sprintf("S%se%02d-e%02d", sn, n1, n2)
+		if n2 != n1 {
+			code += fmt.Sprintf("-e%02d", n2)
 		}
 		epComp, err := Component(episodeTitle)
 		if err != nil {
