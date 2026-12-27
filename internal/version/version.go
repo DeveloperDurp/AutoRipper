@@ -36,9 +36,7 @@ func resolve(injected string, bi *debug.BuildInfo) string {
 			}
 		}
 		if rev != "" {
-			if len(rev) > 8 {
-				rev = rev[:8]
-			}
+			rev = rev[:min(len(rev), 8)]
 			if modified {
 				return "dev-" + rev + "-dirty"
 			}

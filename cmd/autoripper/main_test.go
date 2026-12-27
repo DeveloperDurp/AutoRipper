@@ -24,11 +24,13 @@ func TestParseFlagsDoesNotLeakTokenInHelpOrErrors(t *testing.T) {
 		credURL   = "https://user:" + urlSecret + "@gotify.example.com?token=" + urlSecret
 	)
 	getenv := envMap(map[string]string{
-		"AUTORIPPER_GOTIFY_URL":   credURL,
-		"AUTORIPPER_GOTIFY_TOKEN": secret,
+		"AUTORIPPER_GOTIFY_URL":      credURL,
+		"AUTORIPPER_GOTIFY_TOKEN":    secret,
+		"AUTORIPPER_GOTIFY_PRIORITY": "priority-" + secret,
 	})
 
 	t.Run("help output hides env token and raw URL", func(t *testing.T) {
+		t.Setenv("HOME", "")
 		var stderr bytes.Buffer
 		_, err := parseFlags([]string{"-help"}, getenv, &stderr)
 		if !errors.Is(err, flag.ErrHelp) {
@@ -38,11 +40,14 @@ func TestParseFlagsDoesNotLeakTokenInHelpOrErrors(t *testing.T) {
 		if strings.Contains(out, secret) || strings.Contains(out, urlSecret) || strings.Contains(out, "gotify.example.com") {
 			t.Fatalf("help output leaked env token or raw URL: %s", out)
 		}
+		if strings.Contains(out, "Videos") || strings.Contains(out, ".cache/") {
+			t.Fatalf("unresolved defaults in help: %s", out)
+		}
 	})
 
 	t.Run("invalid flag error hides env token and raw URL", func(t *testing.T) {
 		var stderr bytes.Buffer
-		_, err := parseFlags([]string{"-unknown-flag"}, getenv, &stderr)
+		_, err := parseFlags([]string{"-gotify-url", credURL, "-gotify-token", secret, "-unknown-flag"}, getenv, &stderr)
 		if err == nil || errors.Is(err, flag.ErrHelp) {
 			t.Fatalf("expected parse error, got %v", err)
 		}
@@ -51,12 +56,25 @@ func TestParseFlagsDoesNotLeakTokenInHelpOrErrors(t *testing.T) {
 			t.Fatalf("flag error output leaked env token or raw URL: %s", out)
 		}
 	})
+
+	for _, arg := range []string{"---gotify-token=" + secret, "---gotify-url=" + credURL} {
+		var stderr bytes.Buffer
+		_, err := parseFlags([]string{arg}, getenv, &stderr)
+		if err == nil || errors.Is(err, flag.ErrHelp) || stderr.Len() == 0 {
+			t.Fatal("expected a diagnostic for malformed Gotify flag")
+		}
+		out := stderr.String() + err.Error()
+		if strings.Contains(out, secret) || strings.Contains(out, urlSecret) {
+			t.Fatal("malformed flag diagnostic exposed Gotify credentials")
+		}
+	}
 }
 
 func TestParseFlagsAndConfigureGotifyPrecedenceAndValidation(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	t.Run("env fallback and CLI precedence", func(t *testing.T) {
 		getenv := envMap(map[string]string{
-			"AUTORIPPER_GOTIFY_URL":      "https://gotify.example.com",
+			"AUTORIPPER_GOTIFY_URL":      "https://gotify.example.com/private-prefix",
 			"AUTORIPPER_GOTIFY_TOKEN":    "env-token",
 			"AUTORIPPER_GOTIFY_PRIORITY": "7",
 		})
@@ -69,7 +87,6 @@ func TestParseFlagsAndConfigureGotifyPrecedenceAndValidation(t *testing.T) {
 			t.Fatalf("unexpected env fallback: %+v", cfg)
 		}
 
-		// CLI flags override env values (including explicit empty token to disable).
 		cfg, err = parseFlags([]string{"-gotify-token", "cli-token", "-gotify-priority", "3"}, getenv, &stderr)
 		if err != nil {
 			t.Fatalf("parseFlags with CLI override failed: %v", err)
@@ -87,9 +104,24 @@ func TestParseFlagsAndConfigureGotifyPrecedenceAndValidation(t *testing.T) {
 			t.Fatalf("expected configured GotifyClient with priority 3, got %T %+v", n, n)
 		}
 		for _, line := range logs {
-			if strings.Contains(line, "cli-token") {
-				t.Fatalf("startup log leaked token: %s", line)
+			if strings.Contains(line, "cli-token") || strings.Contains(line, "private-prefix") {
+				t.Fatalf("startup log leaked token or URL path: %s", line)
 			}
+		}
+
+		cfg, err = parseFlags([]string{"-gotify-token="}, getenv, &stderr)
+		if err != nil || cfg.gotifyToken != "" || cfg.gotifyURL == "" {
+			t.Fatalf("expected only token cleared, parse error: %v", err)
+		}
+		if configureGotify(cfg, t.Logf) != nil {
+			t.Fatal("empty token should disable notifications")
+		}
+		cfg, err = parseFlags([]string{"-gotify-url=", "-gotify-token=", "-gotify-priority="}, getenv, &stderr)
+		if err != nil || cfg.gotifyURL != "" || cfg.gotifyToken != "" || cfg.gotifyPriorityRaw != "" {
+			t.Fatalf("expected empty overrides, parse error: %v", err)
+		}
+		if configureGotify(cfg, t.Errorf) != nil {
+			t.Fatal("empty configuration should silently disable notifications")
 		}
 	})
 
@@ -121,7 +153,8 @@ func TestParseFlagsAndConfigureGotifyPrecedenceAndValidation(t *testing.T) {
 			{
 				name: "newline-only env token",
 				getenv: map[string]string{
-					"AUTORIPPER_GOTIFY_TOKEN": "\n",
+					"AUTORIPPER_GOTIFY_TOKEN":    "\n",
+					"AUTORIPPER_GOTIFY_PRIORITY": "invalid",
 				},
 			},
 		}
@@ -174,6 +207,10 @@ func TestParseFlagsAndConfigureGotifyPrecedenceAndValidation(t *testing.T) {
 				name: "negative CLI priority",
 				args: []string{"-gotify-url", "https://gotify.example.com", "-gotify-token", "tok-123", "-gotify-priority", "-5"},
 			},
+			{
+				name: "invalid priority without credentials",
+				args: []string{"-gotify-priority", badValue},
+			},
 		}
 
 		for _, tc := range cases {
@@ -190,11 +227,11 @@ func TestParseFlagsAndConfigureGotifyPrecedenceAndValidation(t *testing.T) {
 				if n != nil {
 					t.Fatalf("expected Gotify to remain disabled on invalid priority, got %+v", n)
 				}
-				if len(logs) == 0 || !strings.Contains(logs[0], "Warning: Gotify notifications disabled") {
+				if len(logs) == 0 || !strings.Contains(logs[0], "Warning: Gotify notifications disabled") || !strings.Contains(logs[0], "priority") {
 					t.Fatalf("expected startup warning, got %v", logs)
 				}
 				for _, line := range logs {
-					if strings.Contains(line, badValue) || strings.Contains(line, "tok-123") {
+					if strings.Contains(line, badValue) || strings.Contains(line, "-5") || strings.Contains(line, "tok-123") {
 						t.Fatalf("warning echoed sensitive/raw input: %s", line)
 					}
 				}
@@ -204,6 +241,7 @@ func TestParseFlagsAndConfigureGotifyPrecedenceAndValidation(t *testing.T) {
 }
 
 func TestParseFlagsVersionFlag(t *testing.T) {
+	t.Setenv("HOME", "")
 	var stderr bytes.Buffer
 	cfg, err := parseFlags([]string{"-version"}, envMap(nil), &stderr)
 	if err != nil {
@@ -211,5 +249,31 @@ func TestParseFlagsVersionFlag(t *testing.T) {
 	}
 	if !cfg.showVersion {
 		t.Fatalf("expected showVersion=true, got false")
+	}
+}
+
+func TestParseFlagsDirectoryDefaults(t *testing.T) {
+	t.Setenv("HOME", "/home/ripper")
+	var stderr bytes.Buffer
+	cfg, err := parseFlags(nil, envMap(nil), &stderr)
+	if err != nil || cfg.outputDir != "/home/ripper/Videos" || cfg.cacheDir != "/home/ripper/.cache/autoripper/thediscdb" {
+		t.Fatalf("home defaults = %q, %q, %v", cfg.outputDir, cfg.cacheDir, err)
+	}
+	for _, home := range []string{"", "relative"} {
+		t.Setenv("HOME", home)
+		for _, args := range [][]string{nil, {"-output=/media"}, {"-cache=/state"}, {"-output=", "-cache=/state"}} {
+			stderr.Reset()
+			if _, err := parseFlags(args, envMap(nil), &stderr); err == nil || !strings.Contains(stderr.String(), "HOME") {
+				t.Errorf("HOME=%q args=%q: expected directory error, got %v, %q", home, args, err, stderr.String())
+			}
+		}
+	}
+	t.Setenv("HOME", "")
+	getenv := envMap(map[string]string{"AUTORIPPER_OUTPUT": "/output", "AUTORIPPER_CACHE": "/state/cache"})
+	if cfg, err := parseFlags(nil, getenv, &stderr); err != nil || cfg.outputDir != "/output" || cfg.cacheDir != "/state/cache" {
+		t.Fatalf("environment overrides = %q, %q, %v", cfg.outputDir, cfg.cacheDir, err)
+	}
+	if cfg, err := parseFlags([]string{"-output=media", "-cache="}, envMap(nil), &stderr); err != nil || cfg.outputDir != "media" || cfg.cacheDir != "" {
+		t.Fatalf("flag overrides = %q, %q, %v", cfg.outputDir, cfg.cacheDir, err)
 	}
 }

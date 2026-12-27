@@ -19,7 +19,6 @@ import (
 const DefaultGotifyPriority = 5
 
 const (
-	defaultHTTPTimeout = 10 * time.Second
 	maxListedFiles     = 10
 	maxListedFailures  = 5
 	maxFailureEntryLen = 200
@@ -43,11 +42,16 @@ type Notifier interface {
 
 // GotifyClient sends push notifications to a Gotify server via POST /message.
 type GotifyClient struct {
-	endpoint   string
-	safeURL    string
-	token      string
-	priority   int
-	HTTPClient *http.Client
+	endpoint string
+	token    string
+	priority int
+}
+
+var gotifyHTTPClient = &http.Client{
+	Timeout: 10 * time.Second,
+	CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
 }
 
 type gotifyPayload struct {
@@ -94,9 +98,8 @@ func NewGotifyFromConfig(rawURL, token string, priority int) (*GotifyClient, err
 	if err != nil {
 		return nil, errors.New("invalid Gotify URL")
 	}
-	scheme := strings.ToLower(u.Scheme)
-	if scheme != "http" && scheme != "https" {
-		return nil, fmt.Errorf("Gotify URL scheme must be http or https (got %q)", u.Scheme)
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return nil, errors.New("Gotify URL scheme must be http or https")
 	}
 	if strings.TrimSpace(u.Hostname()) == "" {
 		return nil, errors.New("Gotify URL must include a hostname")
@@ -117,27 +120,23 @@ func NewGotifyFromConfig(rawURL, token string, priority int) (*GotifyClient, err
 		return nil, errors.New("Gotify URL must not contain query parameters or fragments")
 	}
 
-	u.Scheme = scheme
-	u.Path = strings.TrimRight(u.Path, "/") + "/message"
-	u.RawPath = ""
-
+	// Literal Unicode or spaces cause URL.String to discard RawPath, including
+	// escaped slashes. Escape the literals but preserve the validated %XX sequences.
+	if u.RawPath != "" && u.EscapedPath() != u.RawPath {
+		escaped := (&url.URL{Path: u.RawPath}).EscapedPath()
+		u.RawPath = strings.ReplaceAll(escaped, "%25", "%")
+	}
+	u.ForceQuery = false
 	return &GotifyClient{
-		endpoint: u.String(),
-		safeURL:  u.Redacted(),
+		endpoint: strings.TrimRight(u.String(), "/") + "/message",
 		token:    token,
 		priority: priority,
-		HTTPClient: &http.Client{
-			Timeout: defaultHTTPTimeout,
-			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		},
 	}, nil
 }
 
-// Endpoint returns the sanitized Gotify message endpoint URL for logging.
+// Endpoint returns the validated Gotify message endpoint URL.
 func (c *GotifyClient) Endpoint() string {
-	return c.safeURL
+	return c.endpoint
 }
 
 // Priority returns the configured Gotify message priority.
@@ -165,19 +164,9 @@ func (c *GotifyClient) Notify(ctx context.Context, ev Event) error {
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("X-Gotify-Key", c.token)
 
-	hc := c.HTTPClient
-	if hc == nil {
-		hc = &http.Client{
-			Timeout: defaultHTTPTimeout,
-			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		}
-	}
-
-	resp, err := hc.Do(req)
+	resp, err := gotifyHTTPClient.Do(req)
 	if err != nil {
-		return sanitizeHTTPError(err, c.token)
+		return sanitizeHTTPError(err)
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
@@ -188,16 +177,15 @@ func (c *GotifyClient) Notify(ctx context.Context, ev Event) error {
 	return nil
 }
 
-func sanitizeHTTPError(err error, token string) error {
-	if err == nil {
-		return nil
+func sanitizeHTTPError(err error) error {
+	if errors.Is(err, context.Canceled) {
+		return context.Canceled
 	}
-	msg := err.Error()
-	if token != "" && strings.Contains(msg, token) {
-		msg = strings.ReplaceAll(msg, token, "[REDACTED]")
-		return errors.New(msg)
+	if e, ok := err.(*url.Error); ok && e.Timeout() {
+		return context.DeadlineExceeded
 	}
-	return err
+	// Even nested transport errors can include credentials from a redirect URL.
+	return errors.New("Gotify request failed: [REDACTED]")
 }
 
 // FormatEvent turns an extraction Event into a concise notification title and body.
@@ -224,10 +212,7 @@ func FormatEvent(ev Event) (title, message string) {
 		}
 		if len(ev.Completed) > 0 {
 			b.WriteByte('\n')
-			limit := len(ev.Completed)
-			if limit > maxListedFiles {
-				limit = maxListedFiles
-			}
+			limit := min(len(ev.Completed), maxListedFiles)
 			for i := 0; i < limit; i++ {
 				fmt.Fprintf(&b, "\n- %s", filepath.Base(ev.Completed[i]))
 			}
@@ -266,12 +251,9 @@ func FormatEvent(ev Event) (title, message string) {
 	}
 
 	if len(ev.Failed) > 0 {
-		limit := len(ev.Failed)
-		if limit > maxListedFailures {
-			limit = maxListedFailures
-		}
+		limit := min(len(ev.Failed), maxListedFailures)
 		for i := 0; i < limit; i++ {
-			entry := truncateRunes(strings.TrimSpace(ev.Failed[i]), maxFailureEntryLen)
+			entry := truncateFailure(strings.TrimSpace(ev.Failed[i]))
 			fmt.Fprintf(&b, "\n- %s", entry)
 		}
 		if len(ev.Failed) > limit {
@@ -281,13 +263,10 @@ func FormatEvent(ev Event) (title, message string) {
 	return title, b.String()
 }
 
-func truncateRunes(s string, maxLen int) string {
+func truncateFailure(s string) string {
 	runes := []rune(s)
-	if len(runes) <= maxLen {
+	if len(runes) <= maxFailureEntryLen {
 		return s
 	}
-	if maxLen <= 3 {
-		return string(runes[:maxLen])
-	}
-	return string(runes[:maxLen-3]) + "..."
+	return string(runes[:maxFailureEntryLen-3]) + "..."
 }

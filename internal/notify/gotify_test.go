@@ -38,7 +38,7 @@ func TestNewGotifyFromConfig(t *testing.T) {
 	})
 
 	t.Run("invalid URLs and priority rejected", func(t *testing.T) {
-		secret := "A-secret-token-123"
+		secret := "a-secret-token-123"
 		cases := []struct {
 			name     string
 			url      string
@@ -52,10 +52,11 @@ func TestNewGotifyFromConfig(t *testing.T) {
 			{"empty port", "https://gotify.example.com:", secret, 5},
 			{"port zero", "https://gotify.example.com:0", secret, 5},
 			{"port out of range", "https://gotify.example.com:65536", secret, 5},
-			{"embedded credentials", "https://user:pass@gotify.example.com", secret, 5},
-			{"query string", "https://gotify.example.com?token=abc", secret, 5},
-			{"fragment", "https://gotify.example.com#frag", secret, 5},
-			{"newline in token", "https://gotify.example.com", "abc\ndef", 5},
+			{"secret as scheme", secret + "://gotify.example.com", secret, 5},
+			{"embedded credentials", "https://user:" + secret + "@gotify.example.com", secret, 5},
+			{"query string", "https://gotify.example.com?token=" + secret, secret, 5},
+			{"fragment", "https://gotify.example.com#" + secret, secret, 5},
+			{"newline in token", "https://gotify.example.com", secret + "\ndef", 5},
 			{"leading newline in token", "https://gotify.example.com", "\n" + secret, 5},
 			{"trailing newline in token", "https://gotify.example.com", secret + "\n", 5},
 			{"trailing carriage return in token", "https://gotify.example.com", secret + "\r", 5},
@@ -68,7 +69,7 @@ func TestNewGotifyFromConfig(t *testing.T) {
 				if err == nil {
 					t.Fatalf("expected error for %s", tc.name)
 				}
-				if strings.Contains(err.Error(), secret) {
+				if strings.Contains(err.Error(), tc.token) || strings.Contains(err.Error(), secret) {
 					t.Fatalf("error leaked secret token: %v", err)
 				}
 			})
@@ -83,6 +84,9 @@ func TestNewGotifyFromConfig(t *testing.T) {
 			{"https://gotify.example.com", "https://gotify.example.com/message"},
 			{"https://gotify.example.com/", "https://gotify.example.com/message"},
 			{"HTTPS://gotify.example.com/gotify/", "https://gotify.example.com/gotify/message"},
+			{"https://gotify.example.com/tenant%2Fone/", "https://gotify.example.com/tenant%2Fone/message"},
+			{"https://gotify.example.com/tenant%2Fone/Café %252F", "https://gotify.example.com/tenant%2Fone/Caf%C3%A9%20%252F/message"},
+			{"https://gotify.example.com/tenant%2f//?", "https://gotify.example.com/tenant%2f/message"},
 			{"http://127.0.0.1:8080/sub", "http://127.0.0.1:8080/sub/message"},
 			{"http://[::1]:8080", "http://[::1]:8080/message"},
 		}
@@ -100,8 +104,8 @@ func TestNewGotifyFromConfig(t *testing.T) {
 		}
 	})
 	t.Run("ParseGotifyPriority", func(t *testing.T) {
-		if n, err := ParseGotifyPriority(""); err != nil || n != DefaultGotifyPriority {
-			t.Fatalf("empty priority = (%d, %v), want (%d, nil)", n, err, DefaultGotifyPriority)
+		if n, err := ParseGotifyPriority(""); err != nil || n != 5 {
+			t.Fatalf("empty priority = (%d, %v), want (5, nil)", n, err)
 		}
 		if n, err := ParseGotifyPriority(" 0 "); err != nil || n != 0 {
 			t.Fatalf("zero priority = (%d, %v), want (0, nil)", n, err)
@@ -126,16 +130,16 @@ func TestGotifyClientNotifySuccess(t *testing.T) {
 	var (
 		gotMethod      string
 		gotPath        string
-		gotQuery       string
+		gotURI         string
 		gotContentType string
 		gotKeyHeader   string
-		gotPayload     gotifyPayload
+		gotPayload     map[string]any
 	)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotMethod = r.Method
 		gotPath = r.URL.Path
-		gotQuery = r.URL.RawQuery
+		gotURI = r.RequestURI
 		gotContentType = r.Header.Get("Content-Type")
 		gotKeyHeader = r.Header.Get("X-Gotify-Key")
 		if err := json.NewDecoder(r.Body).Decode(&gotPayload); err != nil {
@@ -148,7 +152,7 @@ func TestGotifyClientNotifySuccess(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c, err := NewGotifyFromConfig(srv.URL+"/gotify/", wantToken, 7)
+	c, err := NewGotifyFromConfig(srv.URL+"/gotify/tenant%2Fone/Café%2f/", wantToken, 7)
 	if err != nil {
 		t.Fatalf("NewGotifyFromConfig failed: %v", err)
 	}
@@ -169,11 +173,11 @@ func TestGotifyClientNotifySuccess(t *testing.T) {
 	if gotMethod != http.MethodPost {
 		t.Fatalf("method = %q, want POST", gotMethod)
 	}
-	if gotPath != "/gotify/message" {
-		t.Fatalf("path = %q, want /gotify/message", gotPath)
+	if gotPath != "/gotify/tenant/one/Café//message" {
+		t.Fatalf("unexpected decoded path: %q", gotPath)
 	}
-	if gotQuery != "" {
-		t.Fatalf("query = %q, want empty (token must not be in query string)", gotQuery)
+	if gotURI != "/gotify/tenant%2Fone/Caf%C3%A9%2f/message" {
+		t.Fatalf("expected escaped path without query, got %q", gotURI)
 	}
 	if gotContentType != "application/json" {
 		t.Fatalf("Content-Type = %q, want application/json", gotContentType)
@@ -181,17 +185,19 @@ func TestGotifyClientNotifySuccess(t *testing.T) {
 	if gotKeyHeader != wantToken {
 		t.Fatalf("X-Gotify-Key = %q, want %q", gotKeyHeader, wantToken)
 	}
-	if gotPayload.Priority != 7 {
-		t.Fatalf("priority = %d, want 7", gotPayload.Priority)
+	if gotPayload["priority"] != float64(7) {
+		t.Fatalf("priority = %v, want 7", gotPayload["priority"])
 	}
-	if !strings.Contains(gotPayload.Title, "HOUSE_OF_THE_DRAGON_S3_D2") || !strings.Contains(gotPayload.Title, "complete") {
-		t.Fatalf("unexpected title: %q", gotPayload.Title)
+	title, _ := gotPayload["title"].(string)
+	message, _ := gotPayload["message"].(string)
+	if !strings.Contains(title, "HOUSE_OF_THE_DRAGON_S3_D2") || !strings.Contains(title, "complete") {
+		t.Fatalf("unexpected title: %q", title)
 	}
-	if !strings.Contains(gotPayload.Message, "Saved 2 file(s).") || !strings.Contains(gotPayload.Message, "Disc ejected.") {
-		t.Fatalf("unexpected message: %q", gotPayload.Message)
+	if !strings.Contains(message, "Saved 2 file(s).") || !strings.Contains(message, "Disc ejected.") {
+		t.Fatalf("unexpected message: %q", message)
 	}
-	if !strings.Contains(gotPayload.Message, "House of the Dragon - S03E03 - Rhaenyra Triumphant.mkv") {
-		t.Fatalf("expected filename in message, got: %q", gotPayload.Message)
+	if !strings.Contains(message, "House of the Dragon - S03E03 - Rhaenyra Triumphant.mkv") {
+		t.Fatalf("expected filename in message, got: %q", message)
 	}
 }
 
@@ -232,6 +238,23 @@ func TestGotifyClientDoesNotFollowRedirects(t *testing.T) {
 func TestGotifyClientNon2xxAndTimeoutErrors(t *testing.T) {
 	const secretToken = "A-secret-error-token"
 
+	t.Run("malformed redirect does not echo Location", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Location", "https://user:private-value@example.org/%ZZ")
+			w.WriteHeader(http.StatusFound)
+		}))
+		defer srv.Close()
+
+		c, err := NewGotifyFromConfig(srv.URL, secretToken, 5)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = c.Notify(context.Background(), Event{})
+		if err == nil || strings.Contains(err.Error(), "private-value") {
+			t.Fatalf("expected redacted redirect error, got %v", err)
+		}
+	})
+
 	t.Run("non-2xx does not echo body or token", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusUnauthorized)
@@ -266,7 +289,7 @@ func TestGotifyClientNon2xxAndTimeoutErrors(t *testing.T) {
 		defer srv.Close()
 		defer close(unblock)
 
-		c, err := NewGotifyFromConfig(srv.URL, secretToken, 5)
+		c, err := NewGotifyFromConfig(srv.URL+"/private-prefix", secretToken, 5)
 		if err != nil {
 			t.Fatalf("NewGotifyFromConfig failed: %v", err)
 		}
@@ -276,13 +299,21 @@ func TestGotifyClientNon2xxAndTimeoutErrors(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected timeout error")
 		}
-		if !errors.Is(err, context.DeadlineExceeded) && !strings.Contains(err.Error(), "deadline") {
+		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("expected deadline error, got %v", err)
+		}
+		if strings.Contains(err.Error(), "private-prefix") || strings.Contains(err.Error(), secretToken) {
+			t.Fatalf("transport error leaked URL or token: %v", err)
+		}
+		canceled, stop := context.WithCancel(context.Background())
+		stop()
+		if err := c.Notify(canceled, Event{}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected cancellation, got %v", err)
 		}
 	})
 
 	t.Run("sanitizeHTTPError redacts token", func(t *testing.T) {
-		err := sanitizeHTTPError(errors.New("transport failed with "+secretToken), secretToken)
+		err := sanitizeHTTPError(errors.New("transport failed with " + secretToken))
 		if strings.Contains(err.Error(), secretToken) {
 			t.Fatalf("sanitizeHTTPError leaked token: %v", err)
 		}
@@ -339,6 +370,9 @@ func TestFormatEvent(t *testing.T) {
 		}
 		if !utf8.ValidString(msg) {
 			t.Fatalf("truncated failure message produced invalid UTF-8: %q", msg)
+		}
+		if !strings.Contains(msg, "\n- "+string([]rune(longErr)[:197])+"...\n") {
+			t.Fatalf("expected 197 runes and an ellipsis in first failure: %q", msg)
 		}
 		if !strings.Contains(msg, "Summary: saved 1, failed 6.") {
 			t.Fatalf("missing summary counts: %q", msg)
