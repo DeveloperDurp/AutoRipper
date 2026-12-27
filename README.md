@@ -16,6 +16,7 @@ Compiled Go web service that automatically detects inserted DVDs and Blu-rays, i
   - Re-match against TheDiscDB with a custom show/movie title or season without re-scanning the optical disc.
   - Edit media type (`Episode` / `Movie`), show/movie name, season, episode/range, and episode title with live Plex path preview before clicking **Extract**.
   - Auto-eject on completion (configurable in UI or CLI).
+- **Optional bonus features:** Direct TheDiscDB matches for extras and deleted scenes start unchecked on each scan. Use **Include Bonus Features (N)** or check individual titles, then choose **Extract Selected**. You can rip bonuses alone or with a movie or episodes. The button skips existing files, conflicting paths, ambiguous matches and runtime guesses. Bonuses use the catalog title under the movie or show’s `Behind The Scenes`, `Deleted Scenes` or `Other` folder. If all matched primary titles use the same edited show or movie name, new bonuses follow that folder.
 - **Optional Gotify push notifications** when a disc rip finishes or fails.
 
 ## Container Deployment (Docker / Podman)

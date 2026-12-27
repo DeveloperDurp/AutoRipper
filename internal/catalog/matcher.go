@@ -831,7 +831,7 @@ func MatchCatalogWithOptions(nodes []MediaNode, titles []model.Title, order []mo
 								})
 							}
 						}
-					} else if (m.Kind == "Extra" || m.Kind == "DeletedScene") && hasDur {
+					} else if model.IsBonus(m.Kind) && hasDur {
 						discExtras = append(discExtras, durEntry{
 							sourceFile: entry.SourceFile,
 							segmentMap: entry.SegmentMap,
@@ -1204,6 +1204,23 @@ func matchDVDSources(titles []model.Title, disc DiscNode, discSeasonEpTotal int,
 		}
 	}
 
+	// Only attach extras after the primary titles identify the disc.
+	discMatch := func(hits []dvdTitleHit) *dvdDiscMatch {
+		var extraHits []dvdTitleHit
+		for _, ex := range discExtras {
+			if !numericSourceRe.MatchString(ex.sourceFile) {
+				continue
+			}
+			for _, t := range bySource[ex.sourceFile] {
+				if absInt(t.Seconds-ex.duration) <= model.ToleranceSeconds &&
+					(t.Segments == "" || ex.segmentMap == "" || t.Segments == ex.segmentMap) {
+					extraHits = append(extraHits, dvdTitleHit{titleNum: t.Number, match: ex.match})
+				}
+			}
+		}
+		return &dvdDiscMatch{rank: rank, sig: dvdHitsSignature(hits), epHits: hits, extraHits: extraHits}
+	}
+
 	// TV DVD disc: require >= 2 DVD-sourced episodes on the catalog disc, zero unverifiable episodes
 	// missing duration/metadata, and 100% (SourceFile, Duration) match.
 	if discSeasonEpTotal >= 2 {
@@ -1252,23 +1269,7 @@ func matchDVDSources(titles []model.Title, disc DiscNode, discSeasonEpTotal int,
 		if !allNumeric || len(epHits) != len(discEps) {
 			return nil
 		}
-		var extraHits []dvdTitleHit
-		for _, ex := range discExtras {
-			if !numericSourceRe.MatchString(ex.sourceFile) {
-				continue
-			}
-			for _, t := range bySource[ex.sourceFile] {
-				if absInt(t.Seconds-ex.duration) <= model.ToleranceSeconds {
-					extraHits = append(extraHits, dvdTitleHit{titleNum: t.Number, match: ex.match})
-				}
-			}
-		}
-		return &dvdDiscMatch{
-			rank:      rank,
-			sig:       dvdHitsSignature(epHits),
-			epHits:    epHits,
-			extraHits: extraHits,
-		}
+		return discMatch(epHits)
 	}
 
 	// Movie DVD disc: single MainMovie matching numeric SourceFile + Duration (no episodes on disc).
@@ -1281,12 +1282,7 @@ func matchDVDSources(titles []model.Title, disc DiscNode, discSeasonEpTotal int,
 			}
 		}
 		if len(matched) == 1 {
-			hits := []dvdTitleHit{{titleNum: matched[0].Number, match: mv.match}}
-			return &dvdDiscMatch{
-				rank:   rank,
-				sig:    dvdHitsSignature(hits),
-				epHits: hits,
-			}
+			return discMatch([]dvdTitleHit{{titleNum: matched[0].Number, match: mv.match}})
 		}
 	}
 	return nil
@@ -2862,6 +2858,7 @@ func BuildSuggestionsWithOptions(titles, order []model.Title, playAllNum int, ch
 		title model.Title
 	}
 	pathCandidates := make(map[string][]candidate)
+	bonusPaths := make(map[string]int)
 	sugs := make([]model.Suggestion, 0, len(ordered))
 
 	for _, t := range ordered {
@@ -2955,7 +2952,7 @@ func BuildSuggestionsWithOptions(titles, order []model.Title, playAllNum int, ch
 					autoSelectEligible = false
 				case bestRank == model.RankFlatCorroborated:
 					s.Confidence = "possible"
-					if m.Kind == "Extra" || m.Kind == "DeletedScene" {
+					if model.IsBonus(m.Kind) {
 						s.StatusLabel = m.Describe(bestRank) + " [likely extra by runtime]"
 					} else if strings.HasPrefix(opts.CatalogSource, "tvmaze") {
 						s.StatusLabel = m.Describe(bestRank) + " [possible via TVMaze — verify]"
@@ -2981,15 +2978,19 @@ func BuildSuggestionsWithOptions(titles, order []model.Title, playAllNum int, ch
 					}
 				}
 
-				if m.Kind == "Episode" || m.Kind == "MainMovie" {
+				bonus := model.IsBonus(m.Kind) && bestRank >= model.RankDVDSource
+				if m.Kind == "Episode" || m.Kind == "MainMovie" || bonus {
 					if rel, err := plex.RelativePath(m.Kind, m.Media, m.Season, m.Episode, m.Title); err == nil {
+						s.CatalogParent = m.Media
 						s.PlexPath = rel
 						if opts.OutputDir != "" {
 							if _, err := os.Lstat(filepath.Join(opts.OutputDir, rel)); err == nil {
 								s.Exists = true
 							}
 						}
-						if autoSelectEligible {
+						if bonus {
+							bonusPaths[rel]++
+						} else if autoSelectEligible {
 							pathCandidates[rel] = append(pathCandidates[rel], candidate{rank: bestRank, title: t})
 						}
 					}
@@ -3068,7 +3069,7 @@ func BuildSuggestionsWithOptions(titles, order []model.Title, playAllNum int, ch
 	for i := range sugs {
 		if winnerTitle[sugs[i].Title.Number] && !sugs[i].Exists {
 			sugs[i].Selected = true
-		} else if sugs[i].PlexPath != "" && tiedPaths[sugs[i].PlexPath] {
+		} else if sugs[i].PlexPath != "" && (tiedPaths[sugs[i].PlexPath] || bonusPaths[sugs[i].PlexPath] > 1) {
 			sugs[i].Confidence = "ambiguous"
 			sugs[i].StatusLabel = fmt.Sprintf("%s (multiple titles match — verify manually)", sugs[i].StatusLabel)
 		}

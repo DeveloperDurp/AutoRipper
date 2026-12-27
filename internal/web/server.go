@@ -254,6 +254,19 @@ func (s *Server) handlePreviewPath(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"error": err.Error()})
 		return
 	}
+	if model.IsBonus(item.Kind) {
+		root, err := os.OpenRoot(s.svc.State().OutputDir)
+		if err == nil {
+			defer root.Close()
+			_, err = root.Lstat(rel)
+		}
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			writeError(w, http.StatusInternalServerError, "cannot check bonus destination")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"path": rel, "exists": err == nil})
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]string{"path": rel})
 }
 

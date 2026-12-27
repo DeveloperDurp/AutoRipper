@@ -3706,3 +3706,61 @@ func TestExplicitScanInvalidatesDriveProbeCache(t *testing.T) {
 		t.Fatalf("expected invalidation before detection on /dev/sr0, got %v", dm.calls)
 	}
 }
+
+func TestExtractCatalogBonuses(t *testing.T) {
+	out := t.TempDir()
+	dm := &fakeDriveManager{props: model.DriveProps{Device: "/dev/sr0", IsBluRay: true, HasMedia: true, FSUUID: "disc1"}}
+	mk := &fakeMKV{info: makemkv.InfoResult{Label: "Show S1", Titles: []model.Title{
+		{Number: 1, Source: "001.mpls", Size: 1000, Seconds: 1500},
+		{Number: 2, Source: "002.mpls", Size: 200, Seconds: 300},
+		{Number: 3, Source: "003.mpls", Size: 100, Seconds: 120},
+	}}}
+	entries := []catalog.EntryNode{
+		{SourceFile: "001.mpls", Size: 1000, Duration: "0:25:00", Item: &catalog.ItemNode{Type: "Episode", Title: "Pilot", Season: "1", Episode: "1"}},
+		{SourceFile: "002.mpls", Size: 200, Duration: "0:05:00", Item: &catalog.ItemNode{Type: "Extra", Title: "Cast: Q&A"}},
+		{SourceFile: "003.mpls", Size: 100, Duration: "0:02:00", Item: &catalog.ItemNode{Type: "DeletedScene", Title: "Opening"}},
+	}
+	cat := &fakeCatalog{nodes: []catalog.MediaNode{{Title: "Show", Releases: []catalog.ReleaseNode{{Discs: []catalog.DiscNode{{Titles: entries}}}}}}}
+	svc := New(Config{OutputDir: out}, dm, mk, cat, fakeVerifier{})
+	defer svc.Shutdown()
+	ctx := t.Context()
+	if err := svc.Scan(ctx, ""); err != nil {
+		t.Fatal(err)
+	}
+	scan := svc.State().Scan
+	rows := suggestionsByTitle(t, scan, 1, 2, 3)
+	if !rows[1].Selected || rows[2].Selected || rows[3].Selected {
+		t.Fatalf("unexpected defaults: %+v", rows)
+	}
+	extra := model.ExtractItem{TitleNumber: 2, Kind: "Extra", Media: "Show", EpisodeTitle: "Cast: Q&A"}
+	for _, bad := range []model.ExtractItem{
+		{TitleNumber: 1, Kind: "Extra", Media: "Show", EpisodeTitle: "Pilot"},
+		{TitleNumber: 2, Kind: "Extra", Media: "Show", EpisodeTitle: "Wrong"},
+	} {
+		if err := svc.Extract(ctx, model.ExtractRequest{ScanID: scan.ScanID, Items: []model.ExtractItem{bad}}); err == nil {
+			t.Fatalf("accepted mismatched bonus: %+v", bad)
+		}
+	}
+	for _, items := range [][]model.ExtractItem{
+		{extra},
+		{{TitleNumber: 1, Kind: "Episode", Media: "Edited Show", Season: "1", Episode: "1", EpisodeTitle: "Pilot"},
+			{TitleNumber: 3, Kind: "DeletedScene", Media: "Show", EpisodeTitle: "Opening"}, extra},
+	} {
+		if err := svc.Extract(ctx, model.ExtractRequest{ScanID: scan.ScanID, Items: items}); err != nil {
+			t.Fatal(err)
+		}
+		waitForPhase(t, svc, "done")
+	}
+	rows = suggestionsByTitle(t, svc.State().Scan, 1, 2, 3)
+	if rows[1].Media != "Edited Show" || rows[1].CatalogParent != "Show" || rows[2].CatalogParent != "Show" {
+		t.Fatalf("confirmed edit lost the catalog association: %+v", rows)
+	}
+	if err := svc.Scan(ctx, ""); err != nil {
+		t.Fatal(err)
+	}
+	rows = suggestionsByTitle(t, svc.State().Scan, 2, 3)
+	if !slices.Equal(mk.indices, []int{2, 1, 3}) || !rows[2].Exists || !rows[3].Exists ||
+		rows[2].PlexPath != "Show/Other/Cast - Q&A.mkv" || rows[3].PlexPath != "Show/Deleted Scenes/Opening.mkv" {
+		t.Fatalf("published titles %v, rescanned bonuses %+v", mk.indices, rows)
+	}
+}

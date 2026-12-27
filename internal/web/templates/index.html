@@ -608,6 +608,7 @@
         <label class="inline"><input type="checkbox" id="showHidden" onchange="renderTable(true)"> Show short / hidden titles</label>
         <label class="inline"><input type="checkbox" id="autoEject" checked> Auto-eject when done</label>
       </div>
+      <button id="btnBonus" type="button" onclick="includeBonuses()" hidden></button>
       <div class="desktop-extract-wrap">
         <button id="btnExtract" type="button" class="primary" onclick="triggerExtract()" disabled>Extract Selected (0)</button>
       </div>
@@ -688,6 +689,7 @@ function normEp(v) {
 }
 
 function computePlexPath(row) {
+  if (row.bonus) return row.preview || { error: "Invalid bonus destination" };
   const media = sanitizeComponent(row.media);
   if (!media) return { error: "Enter show or movie name" };
   if (row.kind === "MainMovie") {
@@ -730,6 +732,7 @@ function showWarnings(warnings) {
 function syncEditsFromScan(scan) {
   if (!scan) { edits = {}; lastScanSig = ""; return; }
   const sig = `${scan.scanId || ""}|${scan.device}|${scan.fsUuid}|${scan.queryTitle}|${scan.catalogMedia || ""}|${scan.season}|${scan.catalogMatches || 0}|${(scan.seasonEpisodes||[]).length}|${(scan.suggestions||[]).length}|${scan.catalogSource}`;
+  const renamedParents = new Set();
   if (sig === lastScanSig) {
     // Only apply server confirmed naming/exists when a title actually transitions on the server
     // (newly published or confirmed path changed), preserving user edits on repeated SSE frames.
@@ -742,11 +745,13 @@ function syncEditsFromScan(scan) {
         row.exists = true;
         row.serverExists = true;
         row.serverPlexPath = srvPath;
+        if (row.bonus) row.preview = { path: srvPath };
         row.selected = false;
         if (s.kind === "MainMovie" || s.kind === "Episode") row.kind = s.kind;
         if (s.media) {
           row.media = s.media;
           row.serverMedia = s.media;
+          if (!row.bonus) renamedParents.add(row.catalogParent);
         }
         if (s.season) {
           row.season = s.season;
@@ -759,23 +764,28 @@ function syncEditsFromScan(scan) {
         if (s.episodeTitle) row.episodeTitle = s.episodeTitle;
       }
     }
-    return;
+    return renamedParents;
   }
   lastScanSig = sig;
   seqUserPicked = false;
   edits = {};
   const defaultMedia = scan.catalogMedia || scan.queryTitle || "";
   for (const s of (scan.suggestions || [])) {
-    const kind = (s.kind === "MainMovie" || s.kind === "Episode") ? s.kind : ((scan.season || s.playAllIndex > 0) ? "Episode" : "MainMovie");
+    const bonus = (s.kind === "Extra" || s.kind === "DeletedScene") && (s.confidence === "catalog" || !!s.plexPath);
+    if (!bonus && s.catalogParent && s.catalogParent !== s.media) renamedParents.add(s.catalogParent);
+    const kind = (bonus || s.kind === "MainMovie" || s.kind === "Episode") ? s.kind : ((scan.season || s.playAllIndex > 0) ? "Episode" : "MainMovie");
     edits[s.title.number] = {
       selected: !!s.selected,
-      kind: kind,
+      kind, bonus,
+      preview: bonus && s.plexPath ? { path: s.plexPath } : null,
+      conflict: bonus && s.confidence === "ambiguous",
       media: s.media || defaultMedia,
       season: s.season || (scan.season ? String(scan.season) : ""),
       episode: s.episode || "",
       episodeTitle: s.episodeTitle || "",
       exists: !!s.exists,
       serverExists: !!s.exists,
+      catalogParent: s.catalogParent || s.media || defaultMedia,
       serverMedia: s.media || defaultMedia,
       serverSeason: s.season || (scan.season ? String(scan.season) : ""),
       serverEpisode: s.episode || "",
@@ -785,6 +795,7 @@ function syncEditsFromScan(scan) {
   }
   document.getElementById("lookupTitle").value = scan.queryTitle || "";
   document.getElementById("lookupSeason").value = scan.season ? String(scan.season) : "";
+  return renamedParents;
 }
 
 function updateState(st) {
@@ -897,28 +908,48 @@ function updateState(st) {
   const logCount = document.getElementById("logCount");
   if (logCount) logCount.textContent = `${logs.length} ${logs.length === 1 ? "line" : "lines"}`;
 
-  syncEditsFromScan(st.scan);
+  const renamedParents = syncEditsFromScan(st.scan);
   renderTable(false);
+  for (const parent of renamedParents || []) syncBonusMedia(parent, true);
+}
+
+function availableBonus(e) {
+  return e.bonus && !!e.preview?.path && !e.conflict && !e.exists;
+}
+
+function includeBonuses() {
+  for (const row of Object.values(edits)) {
+    if (availableBonus(row)) row.selected = true;
+  }
+  renderTable(true, true);
 }
 
 function updateExtractButton() {
   const phase = appState ? appState.phase : "";
   const busy = phase === "scanning" || phase === "extracting" || phase === "ejecting";
   const cancellable = phase === "scanning" || phase === "extracting";
-  const selected = Object.values(edits).filter(e => e.selected);
+  const rows = Object.values(edits);
+  const selected = rows.filter(e => e.selected);
+  const disabled = busy || !selected.length || selected.some(e => e.bonus && !availableBonus(e));
   const label = `Extract Selected (${selected.length})`;
   const hasSuggestions = !!(appState && appState.scan && appState.scan.suggestions && appState.scan.suggestions.length);
 
+  const bonus = document.getElementById("btnBonus");
+  const available = rows.filter(availableBonus);
+  bonus.hidden = !available.length;
+  bonus.textContent = `Include Bonus Features (${available.length})`;
+  bonus.disabled = busy || available.every(e => e.selected);
+
   const btn = document.getElementById("btnExtract");
   btn.textContent = label;
-  btn.disabled = busy || selected.length === 0;
+  btn.disabled = disabled;
 
   const mobileExtract = document.getElementById("btnExtractMobile");
   const mobileCancel = document.getElementById("btnCancelMobile");
   const mobileStatus = document.getElementById("mobileBarStatus");
   if (mobileExtract && mobileCancel && mobileStatus) {
     mobileExtract.textContent = label;
-    mobileExtract.disabled = busy || selected.length === 0;
+    mobileExtract.disabled = disabled;
     mobileExtract.style.display = cancellable ? "none" : "inline-block";
     mobileCancel.style.display = cancellable ? "inline-block" : "none";
     if (phase === "extracting" && appState && appState.progress) {
@@ -937,10 +968,42 @@ function updateExtractButton() {
   }
 }
 
+// Follow a single parent folder edit without guessing between different names on a disc.
+function syncBonusMedia(original, restoring = false) {
+  const rows = Object.values(edits).filter(e => e.catalogParent === original);
+  const names = new Set(rows.filter(e => !e.bonus && e.serverPlexPath).map(e => e.media.trim()));
+  const media = names.size === 1 ? [...names][0] : original;
+  const changed = rows.filter(e => e.bonus && !e.conflict && e.serverPlexPath && e.media !== media &&
+    !(restoring && e.serverExists && e.serverMedia !== original));
+  if (!changed.length) return;
+  for (const row of changed) {
+    row.media = media;
+    row.preview = { error: "Checking destination…" };
+    row.exists = false;
+  }
+  renderTable(true, true);
+  const current = edits;
+  const pending = changed.map(row => row.preview);
+  setTimeout(async () => {
+    await Promise.all(changed.map(async (row, i) => {
+      if (current !== edits || row.preview !== pending[i]) return;
+      const { ok, data } = await apiPost("/api/preview-path", {
+        kind: row.kind, media, episodeTitle: row.episodeTitle
+      });
+      if (current !== edits || row.preview !== pending[i]) return;
+      row.preview = ok && data?.path ? data : { error: data?.error || "Cannot check bonus destination" };
+      row.exists = !!data?.exists;
+      if (!availableBonus(row)) row.selected = false;
+    }));
+    if (current === edits) renderTable(true, true);
+  }, 150);
+}
+
 function onEdit(num, field, value) {
   if (!edits[num]) return;
   edits[num][field] = value;
   const row = edits[num];
+  if (field === "media" && !row.bonus) syncBonusMedia(row.catalogParent);
   const prevEl = document.getElementById(`prev-${num}`);
   if (prevEl) {
     const res = computePlexPath(row);
@@ -959,7 +1022,7 @@ function onEdit(num, field, value) {
     itemEl.classList.toggle("dim", !row.selected && isHidden);
     itemEl.classList.toggle("is-movie", row.kind !== "Episode");
   }
-  if (field === "selected" && appState && appState.scan) {
+  if (field === "selected" && !row.bonus && appState && appState.scan) {
     const busy = !!(appState.phase === "scanning" || appState.phase === "extracting" || appState.phase === "ejecting");
     if (!seqUserPicked) {
       renderSequenceBar(appState.scan, busy);
@@ -979,25 +1042,26 @@ function onEdit(num, field, value) {
 
 function sequenceTargetInfo(sc) {
   if (!sc || !sc.suggestions) return { label: "", numbers: [] };
+  const order = (sc.orderNumbers || []).filter(n => !edits[n]?.bonus);
   const checked = sc.suggestions
-    .filter(s => !s.isPlayAll && edits[s.title.number] && edits[s.title.number].selected)
+    .filter(s => !s.isPlayAll && edits[s.title.number] && !edits[s.title.number].bonus && edits[s.title.number].selected)
     .map(s => s.title.number);
-  const hasPlayAll = !!(sc.orderNumbers && sc.orderNumbers.length >= 2);
+  const hasPlayAll = order.length >= 2;
   if (checked.length >= 1) {
-    if (hasPlayAll && checked.length === sc.orderNumbers.length && checked.every((n, i) => n === sc.orderNumbers[i])) {
-      return { label: `Play All (${sc.orderNumbers.length} titles)`, numbers: sc.orderNumbers.slice() };
+    if (hasPlayAll && checked.length === order.length && checked.every((n, i) => n === order[i])) {
+      return { label: `Play All (${order.length} titles)`, numbers: order };
     }
     return { label: `selected (${checked.length} title${checked.length === 1 ? "" : "s"})`, numbers: checked };
   }
   if (hasPlayAll) {
-    const orderSet = new Set(sc.orderNumbers);
+    const orderSet = new Set(order);
     const matchedOrder = sc.suggestions
       .filter(s => orderSet.has(s.title.number) && s.confidenceRank > 0 && s.kind === "Episode" && s.episode)
       .map(s => s.title.number);
-    if (matchedOrder.length >= 2 && matchedOrder.length < sc.orderNumbers.length) {
+    if (matchedOrder.length >= 2 && matchedOrder.length < order.length) {
       return { label: `matched Play All (${matchedOrder.length} titles)`, numbers: matchedOrder };
     }
-    return { label: `Play All (${sc.orderNumbers.length} titles)`, numbers: sc.orderNumbers.slice() };
+    return { label: `Play All (${order.length} titles)`, numbers: order };
   }
   const hinted = sc.suggestions.filter(s => s.episodeHint).map(s => s.title.number);
   if (hinted.length >= 2) {
@@ -1178,12 +1242,11 @@ function renderSequenceBar(sc, busy) {
   }
 
   // Zero-DB Play All sequential numbering helper.
-  const numTargets = target.numbers.length > 0 ? target.numbers : sc.orderNumbers;
   const inferNumericStart = confirmedOnly => {
     let inferredStart = -1;
     let consistentStart = true;
-    for (let k = 0; k < numTargets.length; k++) {
-      const row = edits[numTargets[k]];
+    for (let k = 0; k < target.numbers.length; k++) {
+      const row = edits[target.numbers[k]];
       if (!row || !/^\d+$/.test(String(row.episode || "").trim())) continue;
       if (confirmedOnly && !row.fromDiscHistory) continue;
       const parsed = parseInt(row.episode, 10);
@@ -1286,6 +1349,7 @@ function applyEpisodeSequence() {
       row.selected = !item.ep.exists;
     }
   }
+  for (const original of new Set(target.numbers.map(n => edits[n]?.catalogParent))) syncBonusMedia(original);
   if (blankMissingCodes.length > 0) {
     showAlert(`Assigned sequence starting at S${startSeasonKey}E${pad2(startEp.episode)}; ${blankMissingCodes.join(", ")} missing from catalog (title left blank — fill in before ripping).`, "warn", true);
   } else {
@@ -1305,8 +1369,7 @@ function applyNumericSequence() {
     showAlert("Enter a starting episode number of 1 or higher.", "warn", true);
     return;
   }
-  const target = sequenceTargetInfo(sc);
-  const targets = target.numbers.length > 0 ? target.numbers : sc.orderNumbers;
+  const targets = sequenceTargetInfo(sc).numbers;
   showAlert("");
   for (let i = 0; i < targets.length; i++) {
     const tNum = targets[i];
@@ -1324,7 +1387,7 @@ function applyNumericSequence() {
   renderTable(true);
 }
 
-function renderTable(force) {
+function renderTable(force, bonusesOnly = false) {
   const wrap = document.getElementById("tableWrap");
   const sc = appState && appState.scan;
   const busy = !!(appState && (appState.phase === "scanning" || appState.phase === "extracting" || appState.phase === "ejecting"));
@@ -1349,7 +1412,7 @@ function renderTable(force) {
     return;
   }
 
-  renderSequenceBar(sc, busy);
+  if (!bonusesOnly) renderSequenceBar(sc, busy);
 
   const rows = sc.suggestions.filter(s => showHidden || !s.hidden || (edits[s.title.number] && edits[s.title.number].selected));
   const hiddenCount = sc.suggestions.length - rows.length;
@@ -1360,12 +1423,13 @@ function renderTable(force) {
       <div>Title</div>
       <div>Detected Match</div>
       <div>Type</div>
-      <div>Plex Naming (Editable)</div>
+      <div>Plex Naming</div>
     </div>`;
 
   for (const s of rows) {
     const num = s.title.number;
     const e = edits[num] || { selected: false, kind: "Episode", media: "", season: "", episode: "", episodeTitle: "" };
+    if (bonusesOnly && !e.bonus) continue;
     const prev = computePlexPath(e);
     const idLabel = (s.title.aliases && s.title.aliases.length > 1) ? s.title.aliases.join("/") : String(num);
     const subBits = [];
@@ -1377,10 +1441,10 @@ function renderTable(force) {
       e.kind === "Episode" ? "" : "is-movie"
     ].filter(Boolean).join(" ");
 
-    html += `<article id="item-${num}" data-hidden="${s.hidden ? '1' : '0'}" class="${itemClasses}">
+    const article = `<article id="item-${num}" data-hidden="${s.hidden ? '1' : '0'}" class="${itemClasses}">
       <div class="col-rip-title">
         <label class="rip-toggle" aria-label="Select title ${esc(idLabel)}">
-          <input type="checkbox" ${e.selected ? 'checked' : ''} ${busy ? 'disabled' : ''} onchange="onEdit(${num},'selected',this.checked)">
+          <input type="checkbox" ${e.selected ? 'checked' : ''} ${busy || (e.bonus && !availableBonus(e)) ? 'disabled' : ''} onchange="onEdit(${num},'selected',this.checked)">
           <span class="title-meta mono">
             <strong class="title-num">#${esc(idLabel)}</strong>
             <span class="title-dur">${fmtRuntime(s.title.seconds)}</span>
@@ -1389,7 +1453,7 @@ function renderTable(force) {
         </label>
       </div>
       <div class="col-match">
-        <div class="match-label">${esc(s.statusLabel)}</div>
+        <div class="match-label">${esc(e.bonus ? e.episodeTitle : s.statusLabel)}</div>
         <div class="badge-row">
           <span class="badge ${esc(s.confidence)}">${esc(s.confidence)}</span>
           ${(s.playAllIndex > 0 && s.playAllCount > 0) ? `<span class="badge playall-ep">Play All ${s.playAllIndex}/${s.playAllCount}</span>` : ''}
@@ -1397,6 +1461,12 @@ function renderTable(force) {
           ${e.exists ? '<span class="badge exists">already exists</span>' : ''}
         </div>
       </div>
+      ${e.bonus ? `
+      <div class="col-type"><span class="badge">${e.kind === "DeletedScene" ? "Deleted scene" : "Extra"}</span></div>
+      <div class="col-naming">
+        <div id="prev-${num}" class="plex-preview ${prev.error ? 'err' : ''}">${esc(prev.error || prev.path)}</div>
+        ${e.conflict ? '<div class="plex-preview err">Duplicate bonus destination</div>' : ''}
+      </div>` : `
       <div class="col-type">
         <label class="field-label" for="kind-${num}">Type</label>
         <select id="kind-${num}" ${busy ? 'disabled' : ''} onchange="onEdit(${num},'kind',this.value)">
@@ -1424,8 +1494,14 @@ function renderTable(force) {
           </div>
         </div>
         <div id="prev-${num}" class="plex-preview ${prev.error ? 'err' : ''}">${esc(prev.error || prev.path)}</div>
-      </div>
+      </div>`}
     </article>`;
+    if (bonusesOnly) document.getElementById(`item-${num}`).outerHTML = article;
+    else html += article;
+  }
+  if (bonusesOnly) {
+    updateExtractButton();
+    return;
   }
   html += `</div>`;
   if (hiddenCount > 0) {
@@ -1486,10 +1562,10 @@ async function triggerExtract() {
     items.push({
       titleNumber: parseInt(numStr, 10),
       kind: e.kind,
-      media: e.media.trim(),
+      media: e.bonus ? e.media : e.media.trim(),
       season: e.season.trim(),
       episode: e.episode.trim(),
-      episodeTitle: e.episodeTitle.trim(),
+      episodeTitle: e.bonus ? e.episodeTitle : e.episodeTitle.trim(),
     });
   }
   if (!items.length) return;

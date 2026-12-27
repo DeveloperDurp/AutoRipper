@@ -622,7 +622,7 @@ func TestNativeDVDSourceFileMatching(t *testing.T) {
 			t.Fatalf("row %d: expected catalog Selected %q, got %+v", i, want, sugs[i])
 		}
 	}
-	if sugs[3].Kind != "DeletedScene" || sugs[3].Selected {
+	if sugs[3].Kind != "DeletedScene" || sugs[3].Selected || sugs[3].PlexPath != "The Office/Deleted Scenes/The Dundies.mkv" {
 		t.Fatalf("expected T11 DeletedScene unselected, got %+v", sugs[3])
 	}
 }
@@ -2855,5 +2855,37 @@ func TestWeakStage1AmbiguousMatchDoesNotSuppressCorroboratedUnrippedTail(t *test
 	}
 	if sugs[1].Episode != "5" || sugs[1].EpisodeTitle != "Ep 5" || sugs[1].Selected {
 		t.Fatalf("expected title 2 unselected S08E05 Ep 5, got %+v", sugs[1])
+	}
+}
+
+func TestMovieDVDBonusMatch(t *testing.T) {
+	titles := []model.Title{{Number: 1, Source: "01", Seconds: 5400}, {Number: 2, Source: "02", Seconds: 180}}
+	entries := []EntryNode{
+		{SourceFile: "01", Duration: "1:30:00", Item: &ItemNode{Type: "MainMovie", Title: "Movie"}},
+		{SourceFile: "02", Duration: "0:03:00", Item: &ItemNode{Type: "Extra", Title: "Behind the Scenes"}},
+	}
+	nodes := []MediaNode{{Title: "Movie", Releases: []ReleaseNode{{Discs: []DiscNode{{Titles: entries}}}}}}
+	ch := MatchCatalogWithOptions(nodes, titles, nil, MatchOptions{NativeDVD: true})
+	rows := requireSuggestions(t, BuildSuggestionsWithOptions(titles, nil, 0, ch, BuildOptions{}), 1, 2)
+	if !rows[1].Selected || rows[2].Selected || rows[2].ConfidenceRank != model.RankDVDSource ||
+		rows[2].PlexPath != "Movie/Behind The Scenes/Behind the Scenes.mkv" {
+		t.Fatalf("unexpected movie DVD selection: %+v", rows)
+	}
+}
+
+func TestBonusRequiresUniqueDirectMatch(t *testing.T) {
+	var titles []model.Title
+	ch := Choices{}
+	m := model.Match{Kind: "Extra", Media: "Show", Title: "Reel"}
+	for i, rank := range []int{model.RankDiscRuntime, model.RankCatalog, model.RankCatalog, model.RankDiscID} {
+		titles = append(titles, model.Title{Number: i})
+		ch.add(i, rank, m)
+	}
+	ch.add(1, model.RankCatalog, model.Match{Kind: "Extra", Media: "Show", Title: "Interview"})
+	for _, row := range BuildSuggestionsWithOptions(titles, nil, 0, ch, BuildOptions{}) {
+		if row.Selected || row.Title.Number < 2 && row.PlexPath != "" ||
+			row.Title.Number >= 2 && (row.Confidence != "ambiguous" || row.PlexPath != "Show/Other/Reel.mkv") {
+			t.Fatalf("unexpected weak, ambiguous or duplicate bonus: %+v", row)
+		}
 	}
 }

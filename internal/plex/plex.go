@@ -22,6 +22,7 @@ import (
 )
 
 var (
+	behindRe      = regexp.MustCompile(`(?i)\bbehind[ -]+the[ -]+scenes\b`)
 	unsafeCharsRe = regexp.MustCompile(`[\\/:*?"<>|]+`)
 	seasonNumRe   = regexp.MustCompile(`^[0-9]{1,4}$`)
 	episodeNumRe  = regexp.MustCompile(`^[0-9]{1,4}(-[0-9]{1,4})?$`)
@@ -42,6 +43,7 @@ func Component(value string) (string, error) {
 }
 
 // RelativePath builds a Plex-compliant relative path:
+//   - Bonus: <Movie or Show>/<Extra Type>/<Title>.mkv
 //   - Movie:   <Movie Name>/<Movie Name>.mkv
 //   - Episode: <Show Name>/Season <XX>/<Show Name> - S<XX>e<YY> - <Episode Name>.mkv
 func RelativePath(kind, media, season, episode, episodeTitle string) (string, error) {
@@ -50,6 +52,22 @@ func RelativePath(kind, media, season, episode, episodeTitle string) (string, er
 		return "", err
 	}
 	switch kind {
+	case "Extra", "DeletedScene":
+		folder := "Other"
+		if kind == "DeletedScene" {
+			folder = "Deleted Scenes"
+		} else if behindRe.MatchString(episodeTitle) {
+			folder = "Behind The Scenes"
+		}
+		title, err := Component(episodeTitle)
+		if err != nil {
+			return "", err
+		}
+		file, err := Component(title + ".mkv")
+		if err != nil {
+			return "", err
+		}
+		return filepath.Join(name, folder, file), nil
 	case "MainMovie":
 		file, err := Component(name + ".mkv")
 		if err != nil {

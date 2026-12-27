@@ -280,3 +280,32 @@ func TestWebUIVersionEscapingAndDefault(t *testing.T) {
 		}
 	})
 }
+
+func TestBonusPreviewChecksEditedDestination(t *testing.T) {
+	out := t.TempDir()
+	svc := service.New(service.Config{OutputDir: out}, stubDrive{}, stubMKV{}, stubCat{}, stubVerifier{})
+	defer svc.Shutdown()
+	srv := NewServer(svc)
+	dir := filepath.Join(out, "New Name", "Deleted Scenes")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "Opening.mkv"), []byte("existing"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"Original", "New Name"} {
+		body, _ := json.Marshal(model.ExtractItem{Kind: "DeletedScene", Media: name, EpisodeTitle: "Opening"})
+		req := httptest.NewRequest(http.MethodPost, "http://localhost/api/preview-path", bytes.NewReader(body))
+		req.Header.Set(RequestHeader, "1")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		var preview struct {
+			Path   string
+			Exists bool
+		}
+		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &preview) != nil ||
+			preview.Path != name+"/Deleted Scenes/Opening.mkv" || preview.Exists != (name == "New Name") {
+			t.Fatalf("preview for %q: %d %s", name, rec.Code, rec.Body)
+		}
+	}
+}

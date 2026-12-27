@@ -1180,6 +1180,9 @@ func (s *Service) recordDiscEntriesLocked(scan *model.DiscScan, skipped []confir
 
 	recordOne := func(h *discRipHistory, rec confirmedTitle, addRipped bool) {
 		it := rec.item
+		if model.IsBonus(it.Kind) {
+			return // A fresh catalog match is required on every scan.
+		}
 		h.confirmedByTitle[it.TitleNumber] = rec
 		if !addRipped || it.Kind != "Episode" {
 			return
@@ -1237,7 +1240,7 @@ func applyDiscHistoryToSuggestions(scan *model.DiscScan, hist *discRipHistory, o
 	wantCatalogMedia := normalizeMediaKey(scan.CatalogMedia)
 	for i := range scan.Suggestions {
 		sg := &scan.Suggestions[i]
-		if sg.IsPlayAll || sg.Confidence == "catalog" || sg.Confidence == "likely" {
+		if sg.IsPlayAll || (model.IsBonus(sg.Kind) && sg.PlexPath != "") || sg.Confidence == "catalog" || sg.Confidence == "likely" {
 			continue
 		}
 		rec, ok := hist.confirmedByTitle[sg.Title.Number]
@@ -1574,6 +1577,14 @@ func (s *Service) Extract(ctx context.Context, req model.ExtractRequest) error {
 		titleMap[t.Number] = t
 	}
 
+	bonuses := make(map[int]*model.Suggestion)
+	for i := range scan.Suggestions {
+		sg := &scan.Suggestions[i]
+		if model.IsBonus(sg.Kind) && sg.Confidence == "catalog" && sg.PlexPath != "" {
+			bonuses[sg.Title.Number] = sg
+		}
+	}
+
 	type extractJob struct {
 		item  model.ExtractItem
 		title model.Title
@@ -1595,6 +1606,14 @@ func (s *Service) Extract(ctx context.Context, req model.ExtractRequest) error {
 			return fmt.Errorf("title %d selected more than once", item.TitleNumber)
 		}
 		seenTitle[item.TitleNumber] = true
+		if model.IsBonus(item.Kind) {
+			sg := bonuses[item.TitleNumber]
+			if sg == nil || sg.Kind != item.Kind || sg.EpisodeTitle != item.EpisodeTitle {
+				s.mu.Unlock()
+				return fmt.Errorf("title %d does not match a unique catalog bonus feature", item.TitleNumber)
+			}
+			item.Season, item.Episode = "", ""
+		}
 
 		rel, err := plex.RelativePath(item.Kind, item.Media, item.Season, item.Episode, item.EpisodeTitle)
 		if err != nil {

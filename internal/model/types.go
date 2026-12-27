@@ -36,6 +36,10 @@ type Title struct {
 	Aliases  []int    `json:"aliases,omitempty"` // Physical DVD title IDs sharing identical chapter timings.
 }
 
+func IsBonus(kind string) bool {
+	return kind == "Extra" || kind == "DeletedScene"
+}
+
 // Match represents a catalog identification for a title.
 type Match struct {
 	Kind    string `json:"kind"` // "Episode", "MainMovie", "Extra", "DeletedScene", etc.
@@ -130,7 +134,8 @@ type Suggestion struct {
 	ConfidenceRank  int     `json:"confidenceRank"`
 	StatusLabel     string  `json:"statusLabel"`
 	Ambiguous       []Match `json:"ambiguous,omitempty"`
-	Kind            string  `json:"kind"` // "Episode", "MainMovie", "Extra", ""
+	Kind            string  `json:"kind"`                    // "Episode", "MainMovie", "Extra", "DeletedScene", ""
+	CatalogParent   string  `json:"catalogParent,omitempty"` // Original grouping across confirmed edits and reloads.
 	Media           string  `json:"media"`
 	Season          string  `json:"season"`
 	Episode         string  `json:"episode"`
@@ -178,7 +183,7 @@ type DiscScan struct {
 // ExtractItem is one user-confirmed (or edited) title to extract.
 type ExtractItem struct {
 	TitleNumber  int    `json:"titleNumber"`
-	Kind         string `json:"kind"` // "Episode" or "MainMovie"
+	Kind         string `json:"kind"` // "Episode", "MainMovie", "Extra", or "DeletedScene"
 	Media        string `json:"media"`
 	Season       string `json:"season,omitempty"`
 	Episode      string `json:"episode,omitempty"`
