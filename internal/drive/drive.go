@@ -8,7 +8,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,13 +22,14 @@ const (
 	cdromEject       = 0x5309
 	cdromDriveStatus = 0x5326
 
-	StatusNoInfo       = 0
-	StatusNoDisc       = 1
-	StatusTrayOpen     = 2
-	StatusNotReady     = 3
-	StatusDiscOK       = 4
+	StatusNoInfo   = 0
+	StatusNoDisc   = 1
+	StatusTrayOpen = 2
+	StatusNotReady = 3
+	StatusDiscOK   = 4
 
 	maxUnreadableProbeAttempts = 3
+	failedProbeRetryDelay      = time.Minute
 	defaultEventsPollPath      = "/sys/module/block/parameters/events_dfl_poll_msecs"
 )
 
@@ -55,18 +55,34 @@ type probeCacheEntry struct {
 	diskSeq            string
 	props              model.DriveProps
 	fromUdev           bool
+	monitored          bool
 	unreadableAttempts int
+	volumeFailures     int
+	volumeRetryAfter   time.Time
+	probeFailures      int
+	probeErr           error
+	retryAfter         time.Time
+}
+
+// Keep the udev sequence for comparing hints, but never let it authorize
+// RefreshAfterEvent's fast path, even if sysfs recovers between calls.
+func (entry probeCacheEntry) detectedProps(monitoredSeq bool) model.DriveProps {
+	if entry.fromUdev || !monitoredSeq {
+		entry.props.DiskSeq = ""
+	}
+	return entry.props
 }
 
 // LinuxManager implements Manager using /dev/sr*, udevadm, blkid, sysfs, and ioctl.
 type LinuxManager struct {
-	Sleep              func(time.Duration)
-	globDevs           func() ([]string, error)
+	Sleep              func(time.Duration) // Optional test hook. Default waits are cancellable.
+	now                func() time.Time
+	globDevs           func() []string
 	driveStatus        func(string) (int, error)
 	diskSeqFn          func(string) (string, error)
 	eventPollEnabledFn func(string) bool
 	udevPropsFn        func(context.Context, string) map[string]string
-	blkidFn            func(context.Context, string, map[string]string) map[string]string
+	blkidFn            func(context.Context, string) (map[string]string, error)
 	volumeSetFn        func(string) (string, error)
 
 	mu         sync.Mutex
@@ -75,7 +91,7 @@ type LinuxManager struct {
 }
 
 func NewLinuxManager() *LinuxManager {
-	return &LinuxManager{Sleep: time.Sleep}
+	return &LinuxManager{}
 }
 
 func (m *LinuxManager) DriveStatus(dev string) (int, error) {
@@ -127,6 +143,15 @@ func (m *LinuxManager) getCachedProbe(dev string) (probeCacheEntry, bool, uint64
 	return entry, ok, m.cacheGen
 }
 
+func (m *LinuxManager) clearMonitored(dev string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if e, ok := m.probeCache[dev]; ok && e.monitored {
+		e.monitored = false
+		m.probeCache[dev] = e
+	}
+}
+
 func (m *LinuxManager) setCachedProbeIfGen(dev string, gen uint64, entry probeCacheEntry) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -142,9 +167,6 @@ func (m *LinuxManager) setCachedProbeIfGen(dev string, gen uint64, entry probeCa
 func (m *LinuxManager) pruneMissingCache(present []string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if len(m.probeCache) == 0 {
-		return
-	}
 	for dev := range m.probeCache {
 		if !slices.Contains(present, dev) {
 			delete(m.probeCache, dev)
@@ -218,9 +240,12 @@ func linuxDevMajorMinor(rdev uint64) (uint32, uint32) {
 	return major, minor
 }
 
-func (m *LinuxManager) CheckBusy(dev string) error {
-	// Check if any makemkvcon process currently has an open .mkv file descriptor.
-	entries, _ := filepath.Glob("/proc/[0-9]*")
+func checkMakeMKV(procRoot, dev string) error {
+	drive, err := os.Stat(dev)
+	if err != nil {
+		return err
+	}
+	entries, _ := filepath.Glob(filepath.Join(procRoot, "[0-9]*"))
 	for _, proc := range entries {
 		comm, err := os.ReadFile(filepath.Join(proc, "comm"))
 		if err != nil || !strings.HasPrefix(strings.TrimSpace(string(comm)), "makemkvcon") {
@@ -230,12 +255,26 @@ func (m *LinuxManager) CheckBusy(dev string) error {
 		if err != nil {
 			continue
 		}
+		var output string
+		var usesDrive bool
 		for _, fd := range fds {
-			target, err := os.Readlink(filepath.Join(proc, "fd", fd.Name()))
-			if err == nil && strings.HasSuffix(strings.ToLower(target), ".mkv") {
-				return fmt.Errorf("%w: MakeMKV is currently writing %s", ErrDriveBusy, filepath.Base(target))
+			path := filepath.Join(proc, "fd", fd.Name())
+			if target, err := os.Readlink(path); err == nil && strings.HasSuffix(strings.ToLower(target), ".mkv") {
+				output = filepath.Base(target)
+			} else if !usesDrive {
+				usesDrive = matchesDrive(dev, drive, path)
 			}
 		}
+		if usesDrive && output != "" {
+			return fmt.Errorf("%w: MakeMKV is currently writing %s", ErrDriveBusy, output)
+		}
+	}
+	return nil
+}
+
+func (m *LinuxManager) CheckBusy(dev string) error {
+	if err := checkMakeMKV("/proc", dev); err != nil {
+		return err
 	}
 	statPath := filepath.Join(sysBlockDir(dev), "stat")
 	b, err := os.ReadFile(statPath)
@@ -251,6 +290,32 @@ func (m *LinuxManager) CheckBusy(dev string) error {
 	return nil
 }
 
+func matchesDrive(dev string, drive os.FileInfo, fd string) bool {
+	info, err := os.Stat(fd)
+	if err != nil {
+		return false
+	}
+	if os.SameFile(drive, info) {
+		return true
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return false
+	}
+	if info.Mode()&os.ModeDevice != 0 && info.Mode()&os.ModeCharDevice == 0 {
+		dst, ok := drive.Sys().(*syscall.Stat_t)
+		return ok && drive.Mode()&os.ModeDevice != 0 && drive.Mode()&os.ModeCharDevice == 0 && dst.Rdev == st.Rdev
+	}
+	// MakeMKV can use the matching SCSI generic node instead of the block node.
+	if info.Mode()&os.ModeCharDevice == 0 {
+		return false
+	}
+	maj, min := linuxDevMajorMinor(uint64(st.Rdev))
+	sg, _ := os.Stat(fmt.Sprintf("/sys/dev/char/%d:%d/device", maj, min))
+	sr, _ := os.Stat(filepath.Join(sysBlockDir(dev), "device"))
+	return sg != nil && sr != nil && os.SameFile(sg, sr)
+}
+
 func (m *LinuxManager) Detect(ctx context.Context, requested string) (model.DriveProps, error) {
 	if err := ctx.Err(); err != nil {
 		return model.DriveProps{}, err
@@ -263,13 +328,11 @@ func (m *LinuxManager) Detect(ctx context.Context, requested string) (model.Driv
 		}
 		devs = []string{resolved}
 	} else {
-		glob := m.globDevs
-		if glob == nil {
-			glob = func() ([]string, error) { return filepath.Glob("/dev/sr[0-9]*") }
+		if m.globDevs != nil {
+			devs = m.globDevs()
+		} else {
+			devs, _ = filepath.Glob("/dev/sr[0-9]*")
 		}
-		matches, _ := glob()
-		sort.Strings(matches)
-		devs = matches
 		m.pruneMissingCache(devs)
 	}
 
@@ -277,6 +340,7 @@ func (m *LinuxManager) Detect(ctx context.Context, requested string) (model.Driv
 	var openTrays []string
 	var notReady []string
 	var unreadable []string
+	var probeErrors []error
 	for _, dev := range devs {
 		if err := ctx.Err(); err != nil {
 			return model.DriveProps{}, err
@@ -286,32 +350,29 @@ func (m *LinuxManager) Detect(ctx context.Context, requested string) (model.Driv
 			found = append(found, props)
 			continue
 		}
-		if statusErr == nil {
-			switch status {
-			case StatusTrayOpen:
-				openTrays = append(openTrays, dev)
-			case StatusNotReady:
-				notReady = append(notReady, dev)
-			case StatusDiscOK:
-				unreadable = append(unreadable, dev)
-			}
+		if requested != "" {
+			dev = requested
+		}
+		if statusErr != nil {
+			probeErrors = append(probeErrors, fmt.Errorf("probe %s: %w", dev, statusErr))
+			continue
+		}
+		switch status {
+		case StatusTrayOpen:
+			openTrays = append(openTrays, dev)
+		case StatusDiscOK:
+			unreadable = append(unreadable, dev)
+		case StatusNoDisc:
+		default:
+			notReady = append(notReady, dev)
 		}
 	}
 	if err := ctx.Err(); err != nil {
 		return model.DriveProps{}, err
 	}
 	if len(found) == 0 {
-		if requested != "" {
-			if len(openTrays) > 0 {
-				return model.DriveProps{}, fmt.Errorf("%w (%s)", ErrTrayOpen, requested)
-			}
-			if len(notReady) > 0 {
-				return model.DriveProps{}, fmt.Errorf("%w (%s)", ErrDriveNotReady, requested)
-			}
-			if len(unreadable) > 0 {
-				return model.DriveProps{}, fmt.Errorf("%w (%s)", ErrDiscUnreadable, requested)
-			}
-			return model.DriveProps{}, fmt.Errorf("%w in %s", ErrNoDisc, requested)
+		if len(probeErrors) > 0 {
+			return model.DriveProps{}, errors.Join(probeErrors...)
 		}
 		if len(devs) == 0 {
 			return model.DriveProps{}, fmt.Errorf("%w (no optical drives found)", ErrNoDisc)
@@ -324,6 +385,9 @@ func (m *LinuxManager) Detect(ctx context.Context, requested string) (model.Driv
 		}
 		if len(unreadable) > 0 {
 			return model.DriveProps{}, fmt.Errorf("%w (%s)", ErrDiscUnreadable, strings.Join(unreadable, ", "))
+		}
+		if requested != "" {
+			return model.DriveProps{}, fmt.Errorf("%w in %s", ErrNoDisc, requested)
 		}
 		return model.DriveProps{}, fmt.Errorf("%w in any optical drive", ErrNoDisc)
 	}
@@ -341,146 +405,165 @@ func (m *LinuxManager) probeDevice(ctx context.Context, dev string) (model.Drive
 	curSeq, _ := m.DiskSeq(dev)
 	cached, hasCache, gen := m.getCachedProbe(dev)
 	monitoredSeq := curSeq != "" && m.kernelEventPollingEnabled(dev)
-	seqMatchesCache := hasCache && monitoredSeq && cached.diskSeq == curSeq
+	if !monitoredSeq {
+		m.clearMonitored(dev)
+		cached.monitored = false
+	}
+	seqMatchesCache := hasCache && monitoredSeq && cached.monitored && cached.diskSeq == curSeq
 
-	// Fast path for positive direct-probed entries (e.g. containers without host /run/udev):
-	// when in-kernel media-event monitoring is active, the kernel tracks eject/insert
-	// via non-spinning GET_EVENT_STATUS_NOTIFICATION and increments sysfs diskseq on
-	// every media change. Skip all device opens, CDROM_DRIVE_STATUS ioctls, blkid -p
-	// probes, and ISO9660 sector reads while diskseq is unchanged.
-	//
-	// Udev-backed entries (fromUdev == true) and cached negative/unreadable entries are
-	// checked against udevadm below because udev updates its database asynchronously
-	// after the kernel increments diskseq; udevadm reads only /sys and /run/udev without
-	// opening /dev/sr* or spinning up the drive.
+	// Monitored diskseq tracks eject/insert without waking the drive. Direct
+	// probes can skip even udevadm. For udev-backed and negative entries we
+	// must still check the asynchronous udev database for late media updates.
 	if seqMatchesCache && !cached.fromUdev && cached.props.HasMedia {
-		return cached.props, StatusDiscOK, nil
+		return m.cachedMedia(ctx, cached, gen, monitoredSeq)
 	}
 
-	udevFn := m.udevPropsFn
-	if udevFn == nil {
-		udevFn = udevProps
-	}
-	info := udevFn(ctx, dev)
-	fromUdev := info["ID_CDROM_MEDIA"] == "1"
-
-	// Fast path for udev-backed entries (hosts with udev): udevadm confirmed media
-	// metadata without opening /dev/sr*. When udev still reports the same cached media,
-	// return cached props (including DVD VolumeSet) without opening /dev/sr* to read
-	// ISO9660 sector 16.
-	if hasCache && cached.props.HasMedia && fromUdev {
-		udevMapped := PropsFromMap(dev, info)
-		if udevMapped.DiskSeq == "" {
-			udevMapped.DiskSeq = curSeq
+	udev := m.udevMedia(ctx, dev)
+	props := udev
+	fromUdev := udev.HasMedia
+	// udevadm combines current kernel properties with asynchronous database
+	// values. Even a matching DISKSEQ can accompany the previous disc's UUID.
+	// Probe each new monitored generation directly. A successful empty read
+	// can accept a late udev hint, but a failed probe must retry independently.
+	if monitoredSeq {
+		fromUdev = fromUdev && seqMatchesCache && cached.probeErr == nil &&
+			props.FSUUID != "" && (props.DiskSeq == "" || props.DiskSeq == curSeq)
+	} else if fromUdev && curSeq != "" {
+		if props.DiskSeq != "" && props.DiskSeq != curSeq {
+			return model.DriveProps{}, StatusNotReady, ErrDriveNotReady
 		}
-		if sameCachedMedia(cached.props, udevMapped, seqMatchesCache) {
+		fromUdev = !hasCache || (cached.probeErr == nil && cached.diskSeq == curSeq &&
+			sameCachedMedia(cached.props, props, false))
+	}
+	if fromUdev && cached.diskSeq == curSeq && cached.props.HasMedia && sameCachedMedia(cached.props, props, seqMatchesCache) {
+		return m.cachedMedia(ctx, cached, gen, monitoredSeq)
+	}
+
+	if !fromUdev {
+		if seqMatchesCache && cached.unreadableAttempts >= maxUnreadableProbeAttempts {
 			return cached.props, StatusDiscOK, nil
 		}
-	}
-
-	// After checking udev (so a late udev ID_CDROM_MEDIA=1 update is still picked up),
-	// return a cached unreadable result without issuing another DriveStatus ioctl or
-	// blkid -p probe on the same monitored diskseq.
-	if !fromUdev && seqMatchesCache && !cached.fromUdev && !cached.props.HasMedia && cached.unreadableAttempts >= maxUnreadableProbeAttempts {
-		return cached.props, StatusDiscOK, nil
-	}
-
-	status := StatusNoInfo
-	var statusErr error
-	if !fromUdev {
-		statusFn := m.driveStatus
-		if statusFn == nil {
-			statusFn = m.DriveStatus
+		now := m.now
+		if now == nil {
+			now = time.Now
 		}
-		status, statusErr = statusFn(dev)
-		if statusErr == nil && status == StatusDiscOK {
-			blkid := m.blkidFn
-			if blkid == nil {
-				blkid = mergeBlkid
+		if seqMatchesCache && cached.probeErr != nil && now().Before(cached.retryAfter) {
+			return model.DriveProps{}, StatusDiscOK, cached.probeErr
+		}
+		var status int
+		var err error
+		props, status, err = m.directProbe(ctx, dev)
+		if status == StatusDiscOK && !props.HasMedia && monitoredSeq && udev.HasMedia && udev.IsDVD && !usableUUID(udev.FSUUID) && ctx.Err() == nil {
+			// A readable PVD can independently establish an anonymous DVD.
+			// Do not carry over any database identity or format flags.
+			dvd := probeCacheEntry{diskSeq: curSeq, monitored: true, props: model.DriveProps{Device: dev, DiskSeq: curSeq, HasMedia: true}}
+			m.readVolume(&dvd)
+			if dvd.props.IsDVD {
+				return m.finishProbe(ctx, dvd, gen, true, monitoredSeq)
 			}
-			info = blkid(ctx, dev, info)
 		}
-	}
-	props := PropsFromMap(dev, info)
-	if props.DiskSeq == "" {
-		if curSeq != "" {
-			props.DiskSeq = curSeq
-		} else if seq, err := m.DiskSeq(dev); err == nil {
-			props.DiskSeq = seq
-		}
-	}
-	if props.HasMedia && props.IsDVD {
-		vsFn := m.volumeSetFn
-		if vsFn == nil {
-			vsFn = ReadISO9660VolumeSet
-		}
-		if vs, err := vsFn(dev); err == nil && vs != "" {
-			props.VolumeSet = vs
-		}
-	}
-
-	if ctx.Err() == nil {
-		afterSeq, _ := m.DiskSeq(dev)
-		seqStable := curSeq == afterSeq
-		cacheSeq := afterSeq
-		if cacheSeq == "" {
-			cacheSeq = props.DiskSeq
-		}
-		canCacheDirect := seqStable && monitoredSeq
-		if props.HasMedia {
-			if (fromUdev && seqStable) || (!fromUdev && canCacheDirect) {
-				m.setCachedProbeIfGen(dev, gen, probeCacheEntry{
-					diskSeq:  cacheSeq,
-					props:    props,
-					fromUdev: fromUdev,
-				})
-			} else {
-				m.InvalidateCache(dev)
-			}
-		} else if statusErr == nil && status == StatusDiscOK {
-			if canCacheDirect {
-				attempts := 1
-				if hasCache && !cached.fromUdev && !cached.props.HasMedia && cached.diskSeq == cacheSeq {
-					attempts = cached.unreadableAttempts + 1
+		if err != nil || status != StatusDiscOK {
+			// Preserve blkid errors without reopening a stable disc every poll.
+			if monitoredSeq && status == StatusDiscOK && ctx.Err() == nil {
+				failure := probeCacheEntry{diskSeq: curSeq, monitored: true, probeErr: err, probeFailures: 1}
+				if seqMatchesCache {
+					failure.probeFailures += cached.probeFailures
 				}
-				m.setCachedProbeIfGen(dev, gen, probeCacheEntry{
-					diskSeq:            cacheSeq,
-					props:              props,
-					unreadableAttempts: attempts,
-				})
-			} else {
-				m.InvalidateCache(dev)
+				if failure.probeFailures >= maxUnreadableProbeAttempts {
+					failure.retryAfter = now().Add(failedProbeRetryDelay)
+				}
+				m.setCachedProbeIfGen(dev, gen, failure)
+				return model.DriveProps{}, status, err
 			}
+			m.InvalidateCache(dev)
+			return model.DriveProps{}, status, err
+		}
+		props.DiskSeq = curSeq
+		applyDVDHint(&props, udev)
+	}
+	entry := probeCacheEntry{props: props, diskSeq: curSeq, fromUdev: fromUdev, monitored: monitoredSeq}
+	if props.HasMedia {
+		if ctx.Err() == nil {
+			m.readVolume(&entry)
+		}
+	} else {
+		entry.unreadableAttempts = 1
+		if seqMatchesCache {
+			entry.unreadableAttempts += cached.unreadableAttempts
+		}
+	}
+	return m.finishProbe(ctx, entry, gen, fromUdev || monitoredSeq || (curSeq != "" && (props.HasMedia || hasCache)), monitoredSeq)
+}
+
+// Retry failed sector reads up to the immediate limit, then after a cooldown.
+func (m *LinuxManager) cachedMedia(ctx context.Context, entry probeCacheEntry, gen uint64, monitoredSeq bool) (model.DriveProps, int, error) {
+	now := m.now
+	if now == nil {
+		now = time.Now
+	}
+	if entry.volumeFailures > 0 && (entry.volumeFailures < maxUnreadableProbeAttempts || !now().Before(entry.volumeRetryAfter)) && ctx.Err() == nil {
+		m.readVolume(&entry)
+		return m.finishProbe(ctx, entry, gen, true, monitoredSeq)
+	}
+	return entry.detectedProps(monitoredSeq), StatusDiscOK, nil
+}
+
+func (m *LinuxManager) finishProbe(ctx context.Context, entry probeCacheEntry, gen uint64, cache, monitoredSeq bool) (model.DriveProps, int, error) {
+	dev := entry.props.Device
+	if ctx.Err() == nil {
+		if after, _ := m.DiskSeq(dev); after != entry.diskSeq {
+			m.InvalidateCache(dev)
+			return model.DriveProps{}, StatusNotReady, ErrDriveNotReady
+		}
+		if cache {
+			m.setCachedProbeIfGen(dev, gen, entry)
 		} else {
-			// Empty tray, open tray, spinning up (StatusNotReady), or error: never cache.
 			m.InvalidateCache(dev)
 		}
 	}
+	return entry.detectedProps(monitoredSeq), StatusDiscOK, nil
+}
 
-	return props, status, statusErr
+func (m *LinuxManager) readVolume(entry *probeCacheEntry) {
+	props := &entry.props
+	if !props.IsDVD && (entry.fromUdev || props.IsBluRay) {
+		return
+	}
+	var volume string
+	var err error
+	if m.volumeSetFn != nil {
+		volume, err = m.volumeSetFn(props.Device)
+	} else {
+		var pvd []byte
+		pvd, err = readSector16(props.Device)
+		if err == nil && isISO9660PVD(pvd) {
+			props.IsDVD = true
+			volume = ParseISO9660VolumeSet(pvd)
+		}
+	}
+	if err != nil {
+		entry.volumeFailures++
+		if entry.volumeFailures >= maxUnreadableProbeAttempts {
+			now := m.now
+			if now == nil {
+				now = time.Now
+			}
+			entry.volumeRetryAfter = now().Add(failedProbeRetryDelay)
+		}
+		return
+	}
+	entry.volumeFailures = 0
+	entry.volumeRetryAfter = time.Time{}
+	props.VolumeSet = volume
 }
 
 func sameCachedMedia(a, b model.DriveProps, monitoredSeq bool) bool {
-	if a.Device != b.Device || !a.HasMedia || !b.HasMedia {
+	if a.IsDVD != b.IsDVD || a.IsBluRay != b.IsBluRay || a.DiskSeq != b.DiskSeq ||
+		a.FSUUID != b.FSUUID || a.FSLabel != b.FSLabel {
 		return false
 	}
-	if a.IsDVD != b.IsDVD || a.IsBluRay != b.IsBluRay {
-		return false
-	}
-	if a.DiskSeq != "" || b.DiskSeq != "" {
-		if a.DiskSeq != b.DiskSeq {
-			return false
-		}
-	}
-	if a.FSUUID != "" || b.FSUUID != "" {
-		return a.FSUUID == b.FSUUID && a.FSLabel == b.FSLabel
-	}
-	if a.FSLabel != "" || b.FSLabel != "" {
-		return a.FSLabel == b.FSLabel
-	}
-	// When neither UUID nor label is present (e.g. unlabeled DVD), match only while
-	// a verified, non-empty, kernel-monitored diskseq is unchanged.
-	return monitoredSeq && a.DiskSeq != "" && a.DiskSeq == b.DiskSeq
+	// Unmonitored cache hits require a usable UUID; anonymous discs need an unchanged monitored sequence.
+	return usableUUID(a.FSUUID) || (monitoredSeq && a.DiskSeq != "")
 }
 
 // PropsFromMap converts udev/blkid key-value pairs into DriveProps.
@@ -508,71 +591,90 @@ func ParseKeyValue(out string) map[string]string {
 	return res
 }
 
-func udevProps(ctx context.Context, dev string) map[string]string {
+func (m *LinuxManager) udevMedia(ctx context.Context, dev string) model.DriveProps {
+	if m.udevPropsFn != nil {
+		return PropsFromMap(dev, m.udevPropsFn(ctx, dev))
+	}
 	cmd := exec.CommandContext(ctx, "udevadm", "info", "--query=property", "--name", dev)
 	out, err := cmd.Output()
 	if err != nil {
-		return map[string]string{}
+		return model.DriveProps{Device: dev}
 	}
-	return ParseKeyValue(string(out))
+	return PropsFromMap(dev, ParseKeyValue(string(out)))
 }
 
-func mergeBlkid(ctx context.Context, dev string, info map[string]string) map[string]string {
+func applyDVDHint(props *model.DriveProps, udev model.DriveProps) {
+	if !props.IsBluRay && udev.IsDVD && udev.HasMedia && usableUUID(props.FSUUID) && props.FSUUID == udev.FSUUID &&
+		(udev.DiskSeq == "" || udev.DiskSeq == props.DiskSeq) {
+		props.IsDVD = true
+	}
+}
+
+// A direct probe must never inherit an identity from the asynchronous udev database.
+func (m *LinuxManager) directProbe(ctx context.Context, dev string) (model.DriveProps, int, error) {
+	statusFn := m.driveStatus
+	if statusFn == nil {
+		statusFn = m.DriveStatus
+	}
+	status, err := statusFn(dev)
+	if err != nil || status != StatusDiscOK {
+		return model.DriveProps{}, status, err
+	}
+	if err := ctx.Err(); err != nil {
+		return model.DriveProps{}, status, err
+	}
+	blkid := m.blkidFn
+	if blkid == nil {
+		blkid = blkidProps
+	}
+	info, err := blkid(ctx, dev)
+	if err != nil {
+		return model.DriveProps{}, status, fmt.Errorf("blkid: %w", err)
+	}
+	return PropsFromMap(dev, info), status, nil
+}
+
+func blkidProps(ctx context.Context, dev string) (map[string]string, error) {
 	cmd := exec.CommandContext(ctx, "blkid", "-p", "-o", "export", dev)
 	out, err := cmd.Output()
 	if err != nil {
-		return info
+		return nil, err
 	}
 	parsed := ParseKeyValue(string(out))
 	if len(parsed) == 0 {
-		return info
+		return nil, nil
 	}
-	merged := make(map[string]string, len(info)+5)
-	for k, v := range info {
-		merged[k] = v
+	info := map[string]string{
+		"ID_CDROM_MEDIA": "1",
+		"ID_FS_LABEL":    parsed["LABEL"],
+		"ID_FS_UUID":     parsed["UUID"],
 	}
-	merged["ID_CDROM_MEDIA"] = "1"
-	if parsed["LABEL"] != "" && merged["ID_FS_LABEL"] == "" {
-		merged["ID_FS_LABEL"] = parsed["LABEL"]
+	if ver := parsed["VERSION"]; ver == "2.50" || ver == "2.60" {
+		info["ID_CDROM_MEDIA_BD"] = "1"
 	}
-	if parsed["UUID"] != "" && merged["ID_FS_UUID"] == "" {
-		merged["ID_FS_UUID"] = parsed["UUID"]
-	}
-	ver := parsed["VERSION"]
-	if ver == "2.50" || ver == "2.60" {
-		merged["ID_CDROM_MEDIA_BD"] = "1"
-	} else if merged["ID_CDROM_MEDIA_DVD"] != "1" {
-		if ok, _ := hasISO9660PVD(dev); ok {
-			merged["ID_CDROM_MEDIA_DVD"] = "1"
-		}
-	}
-	return merged
+	return info, nil
 }
 
-func hasISO9660PVD(dev string) (bool, error) {
+func isISO9660PVD(buf []byte) bool {
+	return len(buf) >= 6 && string(buf[:6]) == "\x01CD001"
+}
+
+func readSector16(dev string) ([]byte, error) {
 	f, err := os.Open(dev)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	defer f.Close()
 	buf := make([]byte, 2048)
-	n, err := f.ReadAt(buf, 16*2048)
-	if err != nil || n < 6 {
-		return false, err
-	}
-	return string(buf[:6]) == "\x01CD001", nil
+	_, err = f.ReadAt(buf, 16*2048)
+	return buf, err
 }
 
 // ReadISO9660VolumeSet extracts the 128-byte Volume Set Identifier from sector 16.
 // Many TV DVDs embed season/disc tags here (e.g. "S5_D2_R0") even when the UDF label omits them.
 func ReadISO9660VolumeSet(dev string) (string, error) {
-	f, err := os.Open(dev)
+	buf, err := readSector16(dev)
 	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	buf := make([]byte, 2048)
-	if _, err := f.ReadAt(buf, 16*2048); err != nil {
 		return "", err
 	}
 	return ParseISO9660VolumeSet(buf), nil
@@ -580,50 +682,93 @@ func ReadISO9660VolumeSet(dev string) (string, error) {
 
 // ParseISO9660VolumeSet parses the Volume Set ID from a 2048-byte Primary Volume Descriptor.
 func ParseISO9660VolumeSet(pvd []byte) string {
-	if len(pvd) < 318 || string(pvd[:6]) != "\x01CD001" {
+	if len(pvd) < 318 || !isISO9660PVD(pvd) {
 		return ""
 	}
 	return strings.Trim(model.Clean(string(pvd[190:318])), " \x00")
 }
 
-// RefreshAfterEvent returns nil if DISKSEQ is unchanged. If DISKSEQ changed, it waits
-// for the drive to settle and verifies the same filesystem UUID is still inserted.
+func usableUUID(uuid string) bool {
+	return strings.Trim(strings.TrimSpace(uuid), "0-_ ") != ""
+}
+
+// RefreshAfterEvent verifies the scanned disc at operation boundaries. Only an
+// unchanged monitored sequence proves continuity without an independent probe.
+// A non-nil result tells callers to refresh sequence-dependent scan state.
 func (m *LinuxManager) RefreshAfterEvent(ctx context.Context, dev, oldSeq, oldUUID string) (*model.DriveProps, error) {
-	if oldSeq == "" {
-		return nil, nil
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	if cur, err := m.DiskSeq(dev); err == nil && cur == oldSeq {
-		return nil, nil
+	cur, _ := m.DiskSeq(dev)
+	if oldSeq != "" && cur == oldSeq && m.kernelEventPollingEnabled(dev) {
+		return nil, ctx.Err()
 	}
-	if oldUUID == "" {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	m.InvalidateCache(dev)
+	if !usableUUID(oldUUID) {
 		return nil, fmt.Errorf("%w: no filesystem UUID available to verify disc identity", ErrDiscChanged)
 	}
-	sleep := m.Sleep
-	if sleep == nil {
-		sleep = time.Sleep
-	}
+	var lastErr error
 	for attempt := 0; attempt < 16; attempt++ {
 		if attempt > 0 {
-			select {
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			default:
-				sleep(time.Second)
+			if m.Sleep != nil {
+				m.Sleep(time.Second)
+			} else {
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-time.After(time.Second):
+				}
 			}
+			cur, _ = m.DiskSeq(dev)
 		}
-		m.InvalidateCache(dev)
-		props, err := m.Detect(ctx, dev)
-		if err != nil {
-			continue
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-		cur, err := m.DiskSeq(dev)
-		if err != nil || cur == "" || props.DiskSeq != cur || props.FSUUID == "" {
+		props, _, err := m.directProbe(ctx, dev)
+		lastErr = err
+		monitored := cur != "" && m.kernelEventPollingEnabled(dev)
+		reusableSeq := ""
+		if monitored {
+			reusableSeq = cur
+		}
+		event := oldSeq != reusableSeq
+		props.DiskSeq = cur
+		if event && props.HasMedia && props.FSUUID == oldUUID && ctx.Err() == nil {
+			if !props.IsBluRay {
+				applyDVDHint(&props, m.udevMedia(ctx, dev))
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			entry := probeCacheEntry{props: props}
+			m.readVolume(&entry)
+			props = entry.props
+		}
+		after, _ := m.DiskSeq(dev)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if err != nil || !props.HasMedia || props.FSUUID == "" || cur != after {
 			continue
 		}
 		if props.FSUUID != oldUUID {
 			return nil, fmt.Errorf("%w: filesystem UUID changed (%s -> %s)", ErrDiscChanged, oldUUID, props.FSUUID)
 		}
+		if monitored && !m.kernelEventPollingEnabled(dev) {
+			reusableSeq = ""
+			event = oldSeq != ""
+		}
+		if !event {
+			return nil, nil
+		}
+		props.DiskSeq = reusableSeq
 		return &props, nil
+	}
+	if lastErr != nil {
+		return nil, fmt.Errorf("%w: could not verify disc identity: %w", ErrDiscChanged, lastErr)
 	}
 	return nil, fmt.Errorf("%w: could not verify disc identity after drive event", ErrDiscChanged)
 }
@@ -640,9 +785,6 @@ func (m *LinuxManager) Eject(ctx context.Context, dev string) error {
 	if bin, err := exec.LookPath("eject"); err == nil {
 		if err := exec.CommandContext(ctx, bin, dev).Run(); err == nil {
 			return nil
-		}
-		if err := ctx.Err(); err != nil {
-			return err
 		}
 	}
 	if err := ctx.Err(); err != nil {
