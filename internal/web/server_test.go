@@ -1,15 +1,22 @@
 package web
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"html"
+	"io"
+	"maps"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"gitlab.durp.info/durfy/apps/autoripper/internal/catalog"
@@ -38,9 +45,8 @@ func (stubMKV) Info(_ context.Context, _ string) (makemkv.InfoResult, error) {
 		Titles: []model.Title{{Number: 3, Seconds: 10143, Source: "00100.mpls", Size: 40000000000}},
 	}, nil
 }
-func (stubMKV) ExtractMKV(_ context.Context, _ string, _ int, staging string, _ makemkv.ProgressFunc) (string, error) {
-	_ = os.WriteFile(filepath.Join(staging, "t.mkv"), []byte("ok"), 0o644)
-	return `MSG:5005,128,1,"1 titles saved","%1 titles saved","1"`, nil
+func (stubMKV) ExtractMKV(context.Context, string, int, string, makemkv.ProgressFunc) (string, error) {
+	panic("unexpected extraction")
 }
 
 type stubCat struct{}
@@ -60,33 +66,60 @@ func (stubCat) Lookup(_ context.Context, _ string, _ bool) ([]catalog.MediaNode,
 	}}, "live", nil
 }
 
-type stubVerifier struct{}
+func testService(t *testing.T, version string, mk makemkv.Runner) *service.Service {
+	t.Helper()
+	svc := service.New(service.Config{Version: version, OutputDir: t.TempDir()}, stubDrive{}, mk, stubCat{}, nil)
+	t.Cleanup(svc.Shutdown)
+	return svc
+}
 
-func (stubVerifier) Verify(_ context.Context, _ string, _ model.Title) error { return nil }
+func postRequest(path, body string) *http.Request {
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080"+path, strings.NewReader(body))
+	req.Header.Set("X-AutoRipper-Request", "1")
+	return req
+}
+
+func checkJSON(t *testing.T, rec *httptest.ResponseRecorder, status int, want map[string]string) {
+	t.Helper()
+	var got map[string]string
+	if rec.Code != status || rec.Result().Header.Get("Content-Type") != "application/json" || json.Unmarshal(rec.Body.Bytes(), &got) != nil || !maps.Equal(got, want) {
+		t.Fatalf("got %d %v %s, want %d JSON %v", rec.Code, rec.Header(), rec.Body, status, want)
+	}
+}
+
+func indexWithVersion(t *testing.T, srv *Server, want string) string {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/", nil))
+	body := rec.Body.String()
+	_, badge, _ := strings.Cut(body, `id="appVersion"`)
+	_, badge, _ = strings.Cut(badge, ">")
+	version, _, ok := strings.Cut(badge, "</span>")
+	if rec.Code != http.StatusOK || !ok || html.UnescapeString(version) != want {
+		t.Fatalf("GET / code=%d version badge=%q, want %q", rec.Code, version, want)
+	}
+	return body
+}
 
 func TestWebUIAndAPI(t *testing.T) {
-	svc := service.New(service.Config{Version: "v0.1.5", OutputDir: t.TempDir()}, stubDrive{}, stubMKV{}, stubCat{}, stubVerifier{})
+	svc := testService(t, "v0.1.5", stubMKV{})
 	if err := svc.Scan(context.Background(), ""); err != nil {
 		t.Fatalf("Scan failed: %v", err)
 	}
 	srv := NewServer(svc)
 
-	// 0. Healthcheck endpoint returns 200 OK with version.
 	rec := httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/healthz", nil))
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"ok"`) || !strings.Contains(rec.Body.String(), `"v0.1.5"`) {
-		t.Fatalf("unexpected GET /healthz: code=%d body=%s", rec.Code, rec.Body.String())
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://evil.example/healthz", nil))
+	checkJSON(t, rec, http.StatusOK, map[string]string{"status": "ok", "version": "v0.1.5"})
+
+	htmlBody := indexWithVersion(t, srv, "v0.1.5")
+	if !strings.Contains(htmlBody, "AutoRipper") || !strings.Contains(htmlBody, `id="seqBar"`) || !strings.Contains(htmlBody, " ch`") {
+		t.Fatal("missing brand, sequence picker or chapter formatting in index source")
+	}
+	if strings.Count(htmlBody, `"X-AutoRipper-Request": "1"`) != 2 {
+		t.Fatal("expected request header in index source for POST with and without a body")
 	}
 
-	// 1. HTML index page serves embedded UI with version badge, chapter display, and episode sequence picker.
-	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/", nil))
-	htmlBody := rec.Body.String()
-	if rec.Code != http.StatusOK || !strings.Contains(htmlBody, "AutoRipper") || !strings.Contains(htmlBody, `id="appVersion"`) || !strings.Contains(htmlBody, ">v0.1.5<") || !strings.Contains(htmlBody, `id="seqBar"`) || !strings.Contains(htmlBody, " ch`") {
-		t.Fatalf("unexpected GET /: code=%d missing expected UI controls or version", rec.Code)
-	}
-
-	// 2. GET /api/state returns Interstellar suggestion and version.
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/state", nil))
 	if rec.Code != http.StatusOK {
@@ -99,46 +132,58 @@ func TestWebUIAndAPI(t *testing.T) {
 	if st.Version != "v0.1.5" {
 		t.Fatalf("expected state version v0.1.5, got %q", st.Version)
 	}
-	if st.Scan == nil || len(st.Scan.Suggestions) != 1 || st.Scan.Suggestions[0].PlexPath != "Interstellar/Interstellar.mkv" {
+	if st.Scan == nil || st.Scan.ScanID == "" || len(st.Scan.Suggestions) != 1 || st.Scan.Suggestions[0].PlexPath != "Interstellar/Interstellar.mkv" {
 		t.Fatalf("unexpected state suggestions: %+v", st.Scan)
 	}
 
-	// 3. POST /api/preview-path validates Plex path formatting.
-	body := bytes.NewBufferString(`{"kind":"Episode","media":"The Office","season":"5","episode":"6","episodeTitle":"Customer Survey"}`)
-	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/preview-path", body)
-	req.Header.Set(RequestHeader, "1")
+	req := postRequest("/api/preview-path", `{"kind":"Episode","media":"The Office","season":"5","episode":"6","episodeTitle":"Customer Survey"}`)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "The Office - S05e06 - Customer Survey.mkv") {
-		t.Fatalf("unexpected preview-path response: %d %s", rec.Code, rec.Body.String())
-	}
+	checkJSON(t, rec, http.StatusOK, map[string]string{"path": "The Office/Season 05/The Office - S05e06 - Customer Survey.mkv"})
 
-	// 4. POST /api/extract rejects empty selection cleanly.
-	req = httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/extract", bytes.NewBufferString(`{"items":[]}`))
-	req.Header.Set(RequestHeader, "1")
+	req = postRequest("/api/extract", fmt.Sprintf(`{"scanId":%q,"items":[]}`, st.Scan.ScanID))
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 on empty extract, got %d", rec.Code)
+	checkJSON(t, rec, http.StatusBadRequest, map[string]string{"error": "no titles selected for extraction"})
+}
+
+func TestJSONBody(t *testing.T) {
+	svc := testService(t, "", stubMKV{})
+	srv := NewServer(svc)
+	for _, tc := range []struct{ path, body string }{
+		{"/api/scan", "{} garbage"},
+		{"/api/scan", "{}{}"},
+		{"/api/scan", "{}" + strings.Repeat(" ", maxJSONBodyBytes)},
+		{"/api/lookup", "{} null"},
+		{"/api/extract", "{} ["},
+		{"/api/preview-path", ""},
+	} {
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, postRequest(tc.path, tc.body))
+		checkJSON(t, rec, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
 	}
+	if st := svc.State(); st.Phase != "idle" {
+		t.Fatalf("rejected JSON started a scan: %s", st.Phase)
+	}
+	rec := httptest.NewRecorder()
+	req := postRequest("/api/preview-path", "{} \r\n\t")
+	req.Body = io.NopCloser(iotest.OneByteReader(req.Body))
+	srv.ServeHTTP(rec, req)
+	checkJSON(t, rec, http.StatusOK, map[string]string{"error": "empty or invalid media name"})
 }
 
 func TestCSRFProtectionRejectsCrossOriginAndDNSRebinding(t *testing.T) {
-	svc := service.New(service.Config{OutputDir: t.TempDir()}, stubDrive{}, stubMKV{}, stubCat{}, stubVerifier{})
-	defer svc.Shutdown()
+	svc := testService(t, "", stubMKV{})
 	srv := NewServer(svc, "ripper.durp.info")
 
-	for _, path := range []string{"/api/scan", "/api/eject", "/api/cancel", "/api/extract", "/api/lookup"} {
-		// Missing custom header must be rejected with 403.
+	for _, path := range []string{"/api/scan", "/api/preview-path", "/api/eject", "/api/cancel", "/api/extract", "/api/lookup"} {
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080"+path, bytes.NewBufferString(`{}`)))
 		if rec.Code != http.StatusForbidden {
 			t.Fatalf("POST %s without %s: got %d, want 403", path, RequestHeader, rec.Code)
 		}
 
-		// Cross-site Sec-Fetch-Site must be rejected with 403 even with header.
-		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080"+path, bytes.NewBufferString(`{}`))
-		req.Header.Set(RequestHeader, "1")
+		req := postRequest(path, "{}")
 		req.Header.Set("Sec-Fetch-Site", "cross-site")
 		rec = httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)
@@ -146,7 +191,6 @@ func TestCSRFProtectionRejectsCrossOriginAndDNSRebinding(t *testing.T) {
 			t.Fatalf("POST %s cross-site: got %d, want 403", path, rec.Code)
 		}
 
-		// Mismatched Origin must be rejected with 403.
 		req = httptest.NewRequest(http.MethodPost, "http://ripper.durp.info:8080"+path, bytes.NewBufferString(`{}`))
 		req.Header.Set(RequestHeader, "1")
 		req.Header.Set("Origin", "https://evil.example")
@@ -168,14 +212,16 @@ func TestCSRFProtectionRejectsCrossOriginAndDNSRebinding(t *testing.T) {
 		}
 	}
 
-	// DNS rebinding against GET /api/state is also rejected with 403.
 	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://evil.example/api/cancel", nil))
+	checkJSON(t, rec, http.StatusForbidden, map[string]string{"error": "untrusted Host header"})
+
+	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://evil.example:8080/api/state", nil))
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("GET /api/state with untrusted Host: got %d, want 403", rec.Code)
 	}
 
-	// Configured allowed Host with matching Origin succeeds.
 	req := httptest.NewRequest(http.MethodPost, "http://ripper.durp.info:8080/api/cancel", nil)
 	req.Header.Set(RequestHeader, "1")
 	req.Header.Set("Sec-Fetch-Site", "same-origin")
@@ -188,37 +234,29 @@ func TestCSRFProtectionRejectsCrossOriginAndDNSRebinding(t *testing.T) {
 }
 
 type blockingMKV struct {
+	stubMKV
 	started chan struct{}
 	release chan struct{}
 }
 
-func (b *blockingMKV) Info(ctx context.Context, _ string) (makemkv.InfoResult, error) {
+func (b *blockingMKV) Info(ctx context.Context, device string) (makemkv.InfoResult, error) {
 	close(b.started)
 	select {
 	case <-b.release:
+		return b.stubMKV.Info(ctx, device)
 	case <-ctx.Done():
 		return makemkv.InfoResult{}, ctx.Err()
 	}
-	return makemkv.InfoResult{
-		Label:  "Interstellar",
-		Medium: "Blu-ray disc",
-		Titles: []model.Title{{Number: 3, Seconds: 10143, Source: "00100.mpls", Size: 40000000000}},
-	}, nil
-}
-
-func (b *blockingMKV) ExtractMKV(_ context.Context, _ string, _ int, _ string, _ makemkv.ProgressFunc) (string, error) {
-	return "", nil
 }
 
 func TestHandleScanSurvivesRequestCancelAndRejectsConcurrent(t *testing.T) {
 	mk := &blockingMKV{started: make(chan struct{}), release: make(chan struct{})}
-	svc := service.New(service.Config{OutputDir: t.TempDir()}, stubDrive{}, mk, stubCat{}, stubVerifier{})
-	defer svc.Shutdown()
+	svc := testService(t, "", mk)
 	srv := NewServer(svc)
 
 	reqCtx, cancelReq := context.WithCancel(context.Background())
-	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/scan", bytes.NewBufferString(`{}`)).WithContext(reqCtx)
-	req.Header.Set(RequestHeader, "1")
+	defer cancelReq()
+	req := postRequest("/api/scan", "").WithContext(reqCtx)
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusAccepted {
@@ -227,10 +265,13 @@ func TestHandleScanSurvivesRequestCancelAndRejectsConcurrent(t *testing.T) {
 	// Simulate net/http canceling the request context immediately after ServeHTTP returns.
 	cancelReq()
 
-	<-mk.started
-	// A second scan while scanning must be rejected with 409 Conflict.
-	req2 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/scan", bytes.NewBufferString(`{}`))
-	req2.Header.Set(RequestHeader, "1")
+	select {
+	case <-mk.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for scan to start")
+	}
+
+	req2 := postRequest("/api/scan", "{}")
 	rec2 := httptest.NewRecorder()
 	srv.ServeHTTP(rec2, req2)
 	if rec2.Code != http.StatusConflict {
@@ -238,32 +279,20 @@ func TestHandleScanSurvivesRequestCancelAndRejectsConcurrent(t *testing.T) {
 	}
 
 	close(mk.release)
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		st := svc.State()
-		if st.Phase == "ready" {
-			return
-		}
-		if st.Phase == "error" {
-			t.Fatalf("scan failed after request context canceled: %s", st.Message)
-		}
-		time.Sleep(10 * time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := svc.WaitWorkers(ctx); err != nil {
+		t.Fatal(err)
 	}
-	t.Fatalf("timed out waiting for scan to reach ready, phase=%s", svc.State().Phase)
+	if st := svc.State(); st.Phase != "ready" {
+		t.Fatalf("scan after request cancellation: phase=%s message=%s", st.Phase, st.Message)
+	}
 }
 
 func TestWebUIVersionEscapingAndDefault(t *testing.T) {
 	t.Run("escapes HTML in version string", func(t *testing.T) {
-		svc := service.New(service.Config{Version: `v1.0"><script>alert(1)</script>`, OutputDir: t.TempDir()}, stubDrive{}, stubMKV{}, stubCat{}, stubVerifier{})
-		defer svc.Shutdown()
-		srv := NewServer(svc)
-
-		rec := httptest.NewRecorder()
-		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/", nil))
-		if rec.Code != http.StatusOK {
-			t.Fatalf("GET / code=%d", rec.Code)
-		}
-		body := rec.Body.String()
+		svc := testService(t, `v1.0"><script>alert(1)</script>`, stubMKV{})
+		body := indexWithVersion(t, NewServer(svc), svc.Version())
 		if strings.Contains(body, "<script>alert(1)</script>") {
 			t.Fatalf("version string was not HTML-escaped in index page")
 		}
@@ -273,20 +302,136 @@ func TestWebUIVersionEscapingAndDefault(t *testing.T) {
 	})
 
 	t.Run("defaults to non-empty version when unset", func(t *testing.T) {
-		svc := service.New(service.Config{OutputDir: t.TempDir()}, stubDrive{}, stubMKV{}, stubCat{}, stubVerifier{})
-		defer svc.Shutdown()
-		if svc.Version() == "" || svc.State().Version == "" {
+		svc := testService(t, "", stubMKV{})
+		if svc.Version() == "" || svc.State().Version != svc.Version() {
 			t.Fatalf("expected non-empty default version, got Version()=%q State().Version=%q", svc.Version(), svc.State().Version)
 		}
+		indexWithVersion(t, NewServer(svc), svc.Version())
 	})
 }
 
-func TestBonusPreviewChecksEditedDestination(t *testing.T) {
-	out := t.TempDir()
-	svc := service.New(service.Config{OutputDir: out}, stubDrive{}, stubMKV{}, stubCat{}, stubVerifier{})
-	defer svc.Shutdown()
+func TestStateEncodingFailure(t *testing.T) {
+	rec := httptest.NewRecorder()
+	st := model.AppState{Progress: model.ProgressState{TotalPercent: math.NaN()}}
+	want := map[string]string{"error": "failed to encode response"}
+	writeJSON(rec, http.StatusOK, st)
+	checkJSON(t, rec, http.StatusInternalServerError, want)
+
+	srv := NewServer(testService(t, "", stubMKV{}))
+	initial := srv.svc.State()
+	encoded, err := json.Marshal(initial)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, started := range []bool{false, true} {
+		ch := make(chan model.AppState, 2)
+		if started {
+			ch <- initial
+		}
+		ch <- st
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		rec := httptest.NewRecorder()
+		srv.streamEvents(rec, httptest.NewRequestWithContext(ctx, "GET", "/api/events", nil), ch)
+		if ctx.Err() != nil || len(ch) != 0 {
+			t.Errorf("stream did not stop on invalid state: %v", ctx.Err())
+		}
+		cancel()
+		if !started {
+			checkJSON(t, rec, http.StatusInternalServerError, want)
+		} else if !rec.Flushed || rec.Body.String() != "event: state\ndata: "+string(encoded)+"\n\n" {
+			t.Fatalf("unexpected stream after encoding failure: %s", rec.Body)
+		}
+	}
+}
+
+type brokenStream struct {
+	*httptest.ResponseRecorder
+	failWrite bool
+	writes    int
+	flushes   int
+}
+
+func (w *brokenStream) Write(b []byte) (int, error) {
+	w.writes++
+	if w.failWrite {
+		return 0, io.ErrClosedPipe
+	}
+	return w.ResponseRecorder.Write(b)
+}
+
+func (w *brokenStream) FlushError() error {
+	w.flushes++
+	return io.ErrClosedPipe
+}
+
+func TestEventsStopOnDeliveryFailure(t *testing.T) {
+	srv := NewServer(testService(t, "", stubMKV{}))
+	for _, tc := range []struct {
+		failWrite bool
+		flushes   int
+	}{{true, 0}, {false, 1}} {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		w := &brokenStream{ResponseRecorder: httptest.NewRecorder(), failWrite: tc.failWrite}
+		srv.ServeHTTP(w, httptest.NewRequestWithContext(ctx, "GET", "http://localhost/api/events", nil))
+		if ctx.Err() != nil || w.writes != 1 || w.flushes != tc.flushes {
+			t.Errorf("failWrite=%v: writes=%d flushes=%d context=%v", tc.failWrite, w.writes, w.flushes, ctx.Err())
+		}
+		cancel()
+	}
+}
+
+func TestEventStream(t *testing.T) {
+	svc := testService(t, "", stubMKV{})
 	srv := NewServer(svc)
-	dir := filepath.Join(out, "New Name", "Deleted Scenes")
+	done := make(chan struct{})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(done)
+		srv.ServeHTTP(w, r)
+	}))
+	defer ts.Close()
+	defer svc.BeginShutdown()
+	client := ts.Client()
+	client.Timeout = 3 * time.Second
+	res, err := client.Get(ts.URL + "/api/events")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK || res.Header.Get("Content-Type") != "text/event-stream" || res.Header.Get("Cache-Control") != "no-cache" {
+		t.Fatalf("GET /api/events: %d %v", res.StatusCode, res.Header)
+	}
+	reader := bufio.NewScanner(res.Body)
+	readState := func() model.AppState {
+		t.Helper()
+		if !reader.Scan() || reader.Text() != "event: state" || !reader.Scan() {
+			t.Fatalf("missing state event: %v", reader.Err())
+		}
+		data, ok := bytes.CutPrefix(reader.Bytes(), []byte("data: "))
+		var st model.AppState
+		if !ok || json.Unmarshal(data, &st) != nil || !reader.Scan() || reader.Text() != "" {
+			t.Fatalf("invalid state event: %q, %v", reader.Text(), reader.Err())
+		}
+		return st
+	}
+	initial := readState()
+	if err := svc.Scan(context.Background(), ""); err != nil {
+		t.Fatal(err)
+	}
+	if next := readState(); initial.Phase != "idle" || next.Phase != "scanning" || next.Revision <= initial.Revision {
+		t.Fatalf("events: %+v -> %+v", initial, next)
+	}
+	res.Body.Close()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("handler did not exit on disconnect")
+	}
+}
+
+func TestBonusPreviewChecksEditedDestination(t *testing.T) {
+	svc := testService(t, "", stubMKV{})
+	srv := NewServer(svc)
+	dir := filepath.Join(svc.State().OutputDir, "New Name", "Deleted Scenes")
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		t.Fatal(err)
 	}
@@ -295,8 +440,7 @@ func TestBonusPreviewChecksEditedDestination(t *testing.T) {
 	}
 	for _, name := range []string{"Original", "New Name"} {
 		body, _ := json.Marshal(model.ExtractItem{Kind: "DeletedScene", Media: name, EpisodeTitle: "Opening"})
-		req := httptest.NewRequest(http.MethodPost, "http://localhost/api/preview-path", bytes.NewReader(body))
-		req.Header.Set(RequestHeader, "1")
+		req := postRequest("/api/preview-path", string(body))
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)
 		var preview struct {

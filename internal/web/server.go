@@ -81,9 +81,6 @@ func (s *Server) routes() {
 
 func normalizeHost(hostport string) string {
 	h := strings.TrimSpace(hostport)
-	if h == "" {
-		return ""
-	}
 	if host, _, err := net.SplitHostPort(h); err == nil {
 		h = host
 	} else if strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") {
@@ -116,11 +113,7 @@ func (s *Server) requireTrustedHost(next http.HandlerFunc) http.HandlerFunc {
 }
 
 func (s *Server) requireSameOrigin(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if !s.isTrustedHost(r.Host) {
-			writeError(w, http.StatusForbidden, "untrusted Host header")
-			return
-		}
+	return s.requireTrustedHost(func(w http.ResponseWriter, r *http.Request) {
 		if strings.TrimSpace(r.Header.Get(RequestHeader)) != "1" {
 			writeError(w, http.StatusForbidden, "missing required "+RequestHeader+" header")
 			return
@@ -137,16 +130,22 @@ func (s *Server) requireSameOrigin(next http.HandlerFunc) http.HandlerFunc {
 			}
 		}
 		next(w, r)
-	}
+	})
 }
 
 func decodeJSON(w http.ResponseWriter, r *http.Request, dst any, allowEmpty bool) error {
 	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
-	err := json.NewDecoder(r.Body).Decode(dst)
-	if allowEmpty && errors.Is(err, io.EOF) {
-		return nil
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(dst); err != nil {
+		if allowEmpty && err == io.EOF {
+			return nil
+		}
+		return err
 	}
-	return err
+	if err := dec.Decode(new(json.RawMessage)); err != io.EOF {
+		return errors.New("expected end of JSON body")
+	}
+	return nil
 }
 
 func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
@@ -180,34 +179,41 @@ func (s *Server) handleState(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
-	flusher, ok := w.(http.Flusher)
-	if !ok {
+	if _, ok := w.(http.Flusher); !ok {
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
 		return
 	}
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-
 	ch, unsub := s.svc.Subscribe()
 	defer unsub()
+	s.streamEvents(w, r, ch)
+}
 
+func (s *Server) streamEvents(w http.ResponseWriter, r *http.Request, ch <-chan model.AppState) {
+	rc := http.NewResponseController(w)
+	started := false
 	for {
 		select {
 		case <-r.Context().Done():
 			return
 		case <-s.svc.Done():
 			return
-		case st, open := <-ch:
-			if !open {
-				return
-			}
+		case st := <-ch:
 			b, err := json.Marshal(st)
 			if err != nil {
-				continue
+				if !started {
+					writeError(w, http.StatusInternalServerError, "failed to encode response")
+				}
+				return
 			}
-			_, _ = fmt.Fprintf(w, "event: state\ndata: %s\n\n", b)
-			flusher.Flush()
+			if !started {
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.Header().Set("Cache-Control", "no-cache")
+				w.Header().Set("Connection", "keep-alive")
+				started = true
+			}
+			if _, err := fmt.Fprintf(w, "event: state\ndata: %s\n\n", b); err != nil || rc.Flush() != nil {
+				return
+			}
 		}
 	}
 }
@@ -297,9 +303,14 @@ func (s *Server) handleEject(w http.ResponseWriter, r *http.Request) {
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		status = http.StatusInternalServerError
+		b = []byte(`{"error":"failed to encode response"}`)
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
+	_, _ = w.Write(append(b, '\n'))
 }
 
 func writeError(w http.ResponseWriter, status int, msg string) {
