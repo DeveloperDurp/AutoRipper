@@ -2858,6 +2858,68 @@ func TestWeakStage1AmbiguousMatchDoesNotSuppressCorroboratedUnrippedTail(t *test
 	}
 }
 
+func TestConfirmedEpisodeDoesNotCountAsStandaloneExtraAnchor(t *testing.T) {
+	nodes := []MediaNode{{
+		Title: "Extras Anchor Show",
+		Releases: []ReleaseNode{{
+			Title: "Season 1",
+			Discs: []DiscNode{
+				{
+					Name: "Season 1 Disc 1",
+					Titles: []EntryNode{
+						{Duration: "0:42:00", Item: &ItemNode{Type: "Episode", Title: "Ep 1", Season: "1", Episode: "1"}},
+						{Duration: "0:42:00", Item: &ItemNode{Type: "Episode", Title: "Ep 2", Season: "1", Episode: "2"}},
+					},
+				},
+				{
+					Name: "Season 1 Disc 2",
+					Titles: []EntryNode{
+						{Duration: "0:42:00", Item: &ItemNode{Type: "Episode", Title: "Ep 3", Season: "1", Episode: "3"}},
+						{Duration: "0:42:00", Item: &ItemNode{Type: "Episode", Title: "Ep 4", Season: "1", Episode: "4"}},
+						{Duration: "0:10:00", Item: &ItemNode{Type: "Extra", Title: "Behind the Scenes"}},
+						{Duration: "0:12:00", Item: &ItemNode{Type: "Extra", Title: "Deleted Scenes"}},
+					},
+				},
+			},
+		}},
+	}}
+	titles := []model.Title{
+		{Number: 1, Seconds: 2520},
+		{Number: 2, Seconds: 2520},
+		{Number: 3, Seconds: 5040}, // Play All
+		{Number: 4, Seconds: 600},  // genuine extra 1
+		{Number: 5, Seconds: 720},  // genuine extra 2, or confirmed E05
+	}
+	existing := map[int]bool{1: true, 2: true}
+
+	run := func(confirmed map[int]ConfirmedEpisode) []model.Suggestion {
+		ch := MatchCatalogWithOptions(nodes, titles, titles[:2], MatchOptions{
+			Season:                 1,
+			DiscNumber:             2,
+			PlayAllNum:             3,
+			ExistingEpisodes:       existing,
+			ConfirmedTitleEpisodes: confirmed,
+		})
+		return BuildSuggestionsWithOptions(titles, titles[:2], 3, ch, BuildOptions{
+			Label:            "EXTRAS_ANCHOR_SHOW_S1_D2",
+			FallbackMedia:    "Extras Anchor Show",
+			Season:           1,
+			DiscNumber:       2,
+			ExistingEpisodes: existing,
+		})
+	}
+
+	sugsConf := run(map[int]ConfirmedEpisode{5: {Season: "1", EpStart: 5, EpEnd: 5}})
+	if sugsConf[0].Episode != "3" || sugsConf[1].Episode != "4" || sugsConf[0].Selected || sugsConf[1].Selected {
+		t.Fatalf("confirmed E05 must not count as extra anchor; want unselected E03/E04, got %+v, %+v", sugsConf[0], sugsConf[1])
+	}
+
+	sugsExtras := run(nil)
+	if sugsExtras[0].Episode != "3" || sugsExtras[1].Episode != "4" || !sugsExtras[0].Selected || !sugsExtras[1].Selected {
+		t.Fatalf("two genuine extras should auto-select E03/E04, got %+v, %+v", sugsExtras[0], sugsExtras[1])
+	}
+}
+
 func TestMovieDVDBonusMatch(t *testing.T) {
 	titles := []model.Title{{Number: 1, Source: "01", Seconds: 5400}, {Number: 2, Source: "02", Seconds: 180}}
 	entries := []EntryNode{

@@ -134,10 +134,6 @@ func ScanExistingEpisodes(outputDir, media string, season int) map[int]bool {
 // ScanExistingSeason inspects <outputDir>/<media>/Season <XX>/ (including Season 00 specials)
 // using os.OpenRoot containment and returns the set of existing episode numbers for that season.
 func ScanExistingSeason(outputDir, media string, season int) map[int]bool {
-	return scanExistingSeason(outputDir, media, season)
-}
-
-func scanExistingSeason(outputDir, media string, season int) map[int]bool {
 	if outputDir == "" || strings.TrimSpace(media) == "" || season < 0 {
 		return nil
 	}
@@ -148,9 +144,6 @@ func scanExistingSeason(outputDir, media string, season int) map[int]bool {
 	outputDir = plex.OutputRootPath(outputDir)
 	seasonDirName := fmt.Sprintf("Season %s", model.Pad2(strconv.Itoa(season)))
 	relDir := filepath.Join(mediaComp, seasonDirName)
-	if _, err := plex.SafeJoin(outputDir, relDir); err != nil {
-		return nil
-	}
 	root, err := os.OpenRoot(outputDir)
 	if err != nil {
 		return nil
@@ -180,9 +173,9 @@ func scanExistingSeason(outputDir, media string, season int) map[int]bool {
 		if len(m) < 3 {
 			continue
 		}
-		sn, err1 := strconv.Atoi(m[1])
-		ep1, err2 := strconv.Atoi(m[2])
-		if err1 != nil || err2 != nil || sn != season || ep1 <= 0 {
+		sn, _ := strconv.Atoi(m[1])
+		ep1, _ := strconv.Atoi(m[2])
+		if sn != season || ep1 <= 0 {
 			continue
 		}
 		existing[ep1] = true
@@ -217,14 +210,7 @@ func parseEpisodeIdentity(entry EntryNode) (snInt int, snNorm, epStr string, epS
 	if entry.Item == nil || entry.Item.Type != "Episode" || strings.TrimSpace(entry.Item.Title) == "" {
 		return 0, "", "", 0, 0, false
 	}
-	rawSeason := strings.TrimSpace(entry.Item.Season)
-	if rawSeason == "" {
-		return 0, "", "", 0, 0, false
-	}
-	snNorm = strings.TrimLeft(rawSeason, "0")
-	if snNorm == "" {
-		snNorm = "0"
-	}
+	snNorm = normalizeSeasonStr(entry.Item.Season)
 	var err error
 	snInt, err = strconv.Atoi(snNorm)
 	if err != nil || snInt < 0 || snInt > maxEpisodeNumber {
@@ -262,11 +248,7 @@ func parseShortDurationEpisode(entry EntryNode) (snInt int, snNorm, epStr string
 	if !ok {
 		return 0, "", "", 0, 0, false
 	}
-	rawDur := strings.TrimSpace(entry.Duration)
-	if rawDur == "" {
-		return 0, "", "", 0, 0, false
-	}
-	parsed, err := makemkv.ParseSeconds(rawDur)
+	parsed, err := makemkv.ParseSeconds(entry.Duration)
 	if err != nil || parsed <= 0 || parsed >= 300 {
 		return 0, "", "", 0, 0, false
 	}
@@ -407,7 +389,6 @@ func ExtractSeasonEpisodes(nodes []MediaNode, season int, outputDir string) (str
 							Season:  sSnNorm,
 							Episode: sEpStr,
 							Title:   strings.TrimSpace(entry.Item.Title),
-							Seconds: 0,
 						}
 						if prev, exists := shortByKey[sk]; exists {
 							if isExtendedTitle(prev.Title) && !isExtendedTitle(scand.Title) {
@@ -584,7 +565,7 @@ func ExtractSeasonEpisodes(nodes []MediaNode, season int, outputDir string) (str
 			}
 			ex, loaded := existingBySeason[snInt]
 			if !loaded {
-				ex = scanExistingSeason(outputDir, best.mediaTitle, snInt)
+				ex = ScanExistingSeason(outputDir, best.mediaTitle, snInt)
 				existingBySeason[snInt] = ex
 			}
 			if epStart, epEnd, ok := parseEpisodeSpan(merged[i].Episode); ok && len(ex) > 0 {
@@ -741,10 +722,7 @@ func MatchCatalogWithOptions(nodes []MediaNode, titles []model.Title, order []mo
 					}
 					sn, ep := strings.TrimSpace(entry.Item.Season), strings.TrimSpace(entry.Item.Episode)
 					if entry.Item.Type == "Episode" {
-						snNorm := strings.TrimLeft(sn, "0")
-						if sn != "" && snNorm == "" {
-							snNorm = "0"
-						}
+						snNorm := normalizeSeasonStr(sn)
 						if opts.Season > 0 && sn != "" && snNorm != strconv.Itoa(opts.Season) {
 							continue
 						}
@@ -778,7 +756,6 @@ func MatchCatalogWithOptions(nodes []MediaNode, titles []model.Title, order []mo
 								shortSeasons[sSnNorm] = append(shortSeasons[sSnNorm], epEntry{
 									epNum:         sEpInt,
 									epEnd:         sEpEnd,
-									duration:      0,
 									discIdx:       discIdx,
 									fromShortStub: true,
 									match:         m,
@@ -860,11 +837,11 @@ func MatchCatalogWithOptions(nodes []MediaNode, titles []model.Title, order []mo
 						dvdDiscMatches = append(dvdDiscMatches, *dm)
 					}
 				}
-				matchDiscRuntimes(choices, titles, disc.Name, discEps, discExtras, opts.PlayAllNum, opts.DiscNumber, opts.ConfirmedStartEp)
+				matchDiscRuntimes(choices, titles, disc.Name, discEps, discExtras, opts)
 
 				// Track disc extras corroboration against non-episode titles on the scanned disc.
 				if len(discExtras) > 0 {
-					exMatches := matchStandaloneExtras(titles, orderSet, opts.PlayAllNum, discExtras)
+					exMatches := matchStandaloneExtras(titles, orderSet, opts.PlayAllNum, discExtras, opts.ConfirmedTitleEpisodes)
 					score := len(exMatches)
 					if score > bestExtraScore {
 						bestExtraScore = score
@@ -915,14 +892,11 @@ func MatchCatalogWithOptions(nodes []MediaNode, titles []model.Title, order []mo
 				}
 			}
 
-			// Deduplicate per-season episode entries by epNum before running sequence matching.
-			dedupedSeasons := make(map[string][]epEntry, len(seasons))
 			hasAnyPositiveDur := false
 			hasAnyShortStub := false
 			for sn, eps := range seasons {
-				deduped := dedupeSeasonEpisodes(eps)
-				dedupedSeasons[sn] = deduped
-				for _, e := range deduped {
+				seasons[sn] = dedupeSeasonEpisodes(eps)
+				for _, e := range seasons[sn] {
 					if e.duration > 0 {
 						hasAnyPositiveDur = true
 					}
@@ -932,7 +906,7 @@ func MatchCatalogWithOptions(nodes []MediaNode, titles []model.Title, order []mo
 				}
 			}
 
-			matchRuns(choices, observed, len(order) > 0, dedupedSeasons, opts.DiscNumber, opts.ConfirmedStartEp, opts.ConfirmedTitleEpisodes)
+			matchRuns(choices, observed, len(order) > 0, seasons, opts.anchoredStart(), opts.ConfirmedTitleEpisodes)
 
 			if bestExtraTied {
 				bestExtraDisc = -1
@@ -940,13 +914,13 @@ func MatchCatalogWithOptions(nodes []MediaNode, titles []model.Title, order []mo
 			releaseSummaries = append(releaseSummaries, releaseExtrasMatch{
 				mediaTitle:       strings.TrimSpace(media.Title),
 				mediaYear:        media.Year,
-				seasons:          dedupedSeasons,
+				seasons:          seasons,
 				seasonDiscCounts: seasonDiscCounts,
 				matchedDisc:      bestExtraDisc,
 				extraScore:       bestExtraScore,
 				extraMatches:     bestExtraMatches,
 				isAltCut:         isExtendedTitle(release.Title),
-				isMetadataOnly:   len(dedupedSeasons) > 0 && !hasAnyPositiveDur,
+				isMetadataOnly:   len(seasons) > 0 && !hasAnyPositiveDur,
 				isTVMaze:         release.Title == "TVMaze Episode Guide",
 				hasShortStub:     hasAnyShortStub,
 			})
@@ -1050,7 +1024,6 @@ func MatchCatalogWithOptions(nodes []MediaNode, titles []model.Title, order []mo
 						for sn, eps := range other.seasons {
 							for _, e := range eps {
 								if e.fromShortStub {
-									e.duration = 0
 									compatSiblingStubs[sn] = append(compatSiblingStubs[sn], e)
 									continue
 								}
@@ -1161,6 +1134,27 @@ func dedupeSeasonEpisodes(eps []epEntry) []epEntry {
 	return out
 }
 
+// A confirmed start takes precedence over the Disc 1 label, even on a retry.
+func (opts MatchOptions) anchoredStart() int {
+	if opts.ConfirmedStartEp > 0 {
+		return opts.ConfirmedStartEp
+	}
+	if opts.DiscNumber == 1 {
+		return 1
+	}
+	return 0
+}
+
+func firstDiscEpisode(eps []durEntry) int {
+	first := 0
+	for _, e := range eps {
+		if start, _, ok := parseEpisodeSpan(e.match.Episode); ok && (first == 0 || start < first) {
+			first = start
+		}
+	}
+	return first
+}
+
 // matchDVDSources checks whether a native DVD scan (where Size and GlobalDiscID are unavailable)
 // matches a DVD catalog disc where every episode has verifiable metadata and matches by exact
 // (SourceFile, Duration). Returns nil if the disc does not match cleanly.
@@ -1211,33 +1205,14 @@ func matchDVDSources(titles []model.Title, disc DiscNode, discSeasonEpTotal int,
 		if len(discEps) != discSeasonEpTotal {
 			return nil
 		}
-		if opts.DiscNumber == 1 || opts.ConfirmedStartEp > 0 {
-			wantStart := opts.ConfirmedStartEp
-			if wantStart <= 0 {
-				wantStart = 1
-			}
-			minEp := 0
-			for _, ep := range discEps {
-				if epStart, _, ok := parseEpisodeSpan(ep.match.Episode); ok {
-					if minEp == 0 || epStart < minEp {
-						minEp = epStart
-					}
-				}
-			}
-			if minEp != wantStart {
-				return nil
-			}
+		if start := opts.anchoredStart(); start > 0 && firstDiscEpisode(discEps) != start {
+			return nil
 		}
 		var epHits []dvdTitleHit
-		allNumeric := true
+		used := make(map[int]bool, len(discEps))
 		for _, ep := range discEps {
-			if !numericSourceRe.MatchString(ep.sourceFile) {
-				allNumeric = false
-				break
-			}
-			cands := bySource[ep.sourceFile]
 			var matched []model.Title
-			for _, t := range cands {
+			for _, t := range bySource[ep.sourceFile] {
 				if absInt(t.Seconds-ep.duration) <= model.ToleranceSeconds {
 					if t.Segments != "" && ep.segmentMap != "" && t.Segments != ep.segmentMap {
 						continue
@@ -1245,19 +1220,17 @@ func matchDVDSources(titles []model.Title, disc DiscNode, discSeasonEpTotal int,
 					matched = append(matched, t)
 				}
 			}
-			if len(matched) != 1 {
+			if len(matched) != 1 || used[matched[0].Number] {
 				return nil
 			}
+			used[matched[0].Number] = true
 			epHits = append(epHits, dvdTitleHit{titleNum: matched[0].Number, match: ep.match})
-		}
-		if !allNumeric || len(epHits) != len(discEps) {
-			return nil
 		}
 		return discMatch(epHits)
 	}
 
 	// Movie DVD disc: single MainMovie matching numeric SourceFile + Duration (no episodes on disc).
-	if discSeasonEpTotal == 0 && len(discEps) == 0 && len(discMovies) == 1 && numericSourceRe.MatchString(discMovies[0].sourceFile) {
+	if discSeasonEpTotal == 0 && len(discEps) == 0 && len(discMovies) == 1 {
 		mv := discMovies[0]
 		var matched []model.Title
 		for _, t := range bySource[mv.sourceFile] {
@@ -1335,10 +1308,13 @@ func applyDVDDiscMatches(choices Choices, matches []dvdDiscMatch) bool {
 
 // matchStandaloneExtras matches non-episode scanned titles against a catalog disc's extras
 // (>= 2 minutes) where each extra duration maps cleanly without ambiguity.
-func matchStandaloneExtras(titles []model.Title, orderSet map[int]bool, playAllNum int, discExtras []durEntry) map[int]model.Match {
+func matchStandaloneExtras(titles []model.Title, orderSet map[int]bool, playAllNum int, discExtras []durEntry, confirmed map[int]ConfirmedEpisode) map[int]model.Match {
 	var pool []model.Title
 	for _, t := range titles {
 		if (playAllNum > 0 && t.Number == playAllNum) || orderSet[t.Number] {
+			continue
+		}
+		if _, ok := confirmed[t.Number]; ok {
 			continue
 		}
 		if t.Seconds >= 120 {
@@ -1378,8 +1354,18 @@ func matchStandaloneExtras(titles []model.Title, orderSet map[int]bool, playAllN
 	return matched
 }
 
+func overlapsExisting(eps []epEntry, existing map[int]bool) bool {
+	for _, e := range eps {
+		for ep := e.epNum; ep <= e.epEnd; ep++ {
+			if existing[ep] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 type flatWindow struct {
-	startIdx    int
 	eps         []epEntry
 	hasDurs     bool
 	hasBorrowed bool
@@ -1540,7 +1526,7 @@ func matchFlatPlayAll(
 				!subseqCompatibleWithConfirmedTitles(order, fullIndices, sn, slice, opts.ConfirmedTitleEpisodes) {
 				continue
 			}
-			windows = append(windows, flatWindow{startIdx: j, eps: slice, hasDurs: allHasDurs, hasBorrowed: hasBorrowed})
+			windows = append(windows, flatWindow{eps: slice, hasDurs: allHasDurs, hasBorrowed: hasBorrowed})
 		}
 		if len(windows) == 0 {
 			continue
@@ -1609,17 +1595,16 @@ func matchFlatPlayAll(
 		}
 		hasExtrasAnchor := len(onDisc) > 0
 
-		// 0. If this physical disc already has a confirmed Play All starting episode from an
-		// earlier extraction attempt, reject incompatible catalog windows (e.g. an incomplete
-		// catalog containing only E13-18) so they never override confirmed disc history.
-		if opts.ConfirmedStartEp > 0 {
-			pool := windows
-			if hasExtrasAnchor {
-				pool = onDisc
-			}
+		pool := windows
+		if hasExtrasAnchor {
+			pool = onDisc
+		}
+
+		// Never let a partial catalog or library gaps advance an anchored disc.
+		if start := opts.anchoredStart(); start > 0 {
 			var anchored []flatWindow
 			for _, w := range pool {
-				if w.eps[0].epNum == opts.ConfirmedStartEp {
+				if w.eps[0].epNum == start {
 					anchored = append(anchored, w)
 				}
 			}
@@ -1629,31 +1614,6 @@ func matchFlatPlayAll(
 					rank = model.RankFlatLikely
 				}
 				addWindow(choices, order, anchored[0], rank)
-			}
-			continue
-		}
-
-		// 1. Disc 1 anchor (from the inserted disc's own label) runs BEFORE single-window and
-		// library-gap heuristics so Disc 1 always anchors to Episode 1 and never maps onto a
-		// later disc's window (e.g. E07-E12) when Episode 1 is absent from an incomplete catalog
-		// or when Disc 1 episodes already exist on disk.
-		if opts.DiscNumber == 1 {
-			pool := windows
-			if hasExtrasAnchor {
-				pool = onDisc
-			}
-			var firstWins []flatWindow
-			for _, w := range pool {
-				if w.startIdx == 0 && w.eps[0].epNum == 1 {
-					firstWins = append(firstWins, w)
-				}
-			}
-			if len(firstWins) == 1 {
-				rank := model.RankFlatCorroborated
-				if firstWins[0].hasDurs && !firstWins[0].hasBorrowed {
-					rank = model.RankFlatLikely
-				}
-				addWindow(choices, order, firstWins[0], rank)
 			}
 			continue
 		}
@@ -1670,10 +1630,6 @@ func matchFlatPlayAll(
 		// Never auto-select based on library gaps alone (which could mislabel a reinserted disc);
 		// require inserted-disc extras corroboration (hasExtrasAnchor) before promoting to RankFlatLikely.
 		if len(opts.ExistingEpisodes) > 0 {
-			pool := windows
-			if hasExtrasAnchor {
-				pool = onDisc
-			}
 			maxExisting := 0
 			for ep := range opts.ExistingEpisodes {
 				if ep > maxExisting {
@@ -1683,19 +1639,7 @@ func matchFlatPlayAll(
 			var unripped []flatWindow
 			var nextAfter []flatWindow
 			for _, w := range pool {
-				anyExists := false
-				for _, e := range w.eps {
-					for ep := e.epNum; ep <= e.epEnd; ep++ {
-						if opts.ExistingEpisodes[ep] {
-							anyExists = true
-							break
-						}
-					}
-					if anyExists {
-						break
-					}
-				}
-				if !anyExists {
+				if !overlapsExisting(w.eps, opts.ExistingEpisodes) {
 					unripped = append(unripped, w)
 					if maxExisting > 0 && w.eps[0].epNum == maxExisting+1 {
 						nextAfter = append(nextAfter, w)
@@ -1705,19 +1649,7 @@ func matchFlatPlayAll(
 			if len(unripped) == 1 {
 				seasonUnrippedCount := 0
 				for _, w := range windows {
-					anyEx := false
-					for _, e := range w.eps {
-						for ep := e.epNum; ep <= e.epEnd; ep++ {
-							if opts.ExistingEpisodes[ep] {
-								anyEx = true
-								break
-							}
-						}
-						if anyEx {
-							break
-						}
-					}
-					if !anyEx {
+					if !overlapsExisting(w.eps, opts.ExistingEpisodes) {
 						seasonUnrippedCount++
 					}
 				}
@@ -1746,14 +1678,7 @@ func matchFlatPlayAll(
 			if hasLocalExtrasAnchor {
 				seasonMaxEp := eps[len(eps)-1].epEnd
 				seasonDiscCount := seasonDiscCounts[sn]
-				discHasFinale := false
-				for _, e := range eps {
-					if e.discIdx == matchedExtraDisc && e.epEnd == seasonMaxEp {
-						discHasFinale = true
-						break
-					}
-				}
-				if discHasFinale && (opts.DiscNumber == 0 || opts.DiscNumber >= seasonDiscCount) {
+				if opts.DiscNumber == 0 || opts.DiscNumber >= seasonDiscCount {
 					tail := onDisc[len(onDisc)-1]
 					if tail.eps[len(tail.eps)-1].epEnd == seasonMaxEp {
 						addWindow(choices, order, tail, model.RankFlatCorroborated)
@@ -1839,9 +1764,6 @@ func matchSubsequenceRuns(
 		}
 	}
 	retainedStrongMatches := collectRetainedStrongEpisodeMatches(choices)
-	if matchedInOrder >= m {
-		return
-	}
 
 	// Only use positional ConfirmedStartEp when per-title confirmed spans are absent;
 	// when per-title ConfirmedTitleEpisodes exist, validate confirmed titles directly
@@ -1951,11 +1873,9 @@ func matchSubsequenceRuns(
 					if l >= 3 && indices[l-1]-indices[0]+1 == l {
 						continue
 					}
-					// Validate against retained stronger matches (>= RankFlatAmbiguous) on order titles.
 					if !subseqCompatibleWithRetainedMatches(order, indices, sn, w, retainedStrongMatches) {
 						continue
 					}
-					// Validate against confirmed per-title disc history (including skipped titles and season).
 					if !subseqCompatibleWithConfirmedTitles(order, indices, sn, w, opts.ConfirmedTitleEpisodes) {
 						continue
 					}
@@ -1984,7 +1904,7 @@ func matchSubsequenceRuns(
 		// Preserve slot conflicts across releases so an incomplete release missing a neighboring
 		// episode never erases a full release's slot-replacement conflict.
 		groupsByKey := make(map[string]*subseqGroup, len(cands))
-		var groupKeys []string
+		var groups []*subseqGroup
 		for _, c := range cands {
 			key := subseqAssignmentKey(c)
 			g, exists := groupsByKey[key]
@@ -2000,7 +1920,7 @@ func matchSubsequenceRuns(
 					extrasAnchored:  c.extrasAnchored,
 				}
 				groupsByKey[key] = g
-				groupKeys = append(groupKeys, key)
+				groups = append(groups, g)
 				continue
 			}
 			for k := 0; k < l; k++ {
@@ -2012,11 +1932,6 @@ func matchSubsequenceRuns(
 			if c.extrasAnchored {
 				g.extrasAnchored = true
 			}
-		}
-		sort.Strings(groupKeys)
-		groups := make([]*subseqGroup, 0, len(groupKeys))
-		for _, k := range groupKeys {
-			groups = append(groups, groupsByKey[k])
 		}
 
 		likelyRank := model.RankSubseqLikely + l
@@ -2051,19 +1966,7 @@ func matchSubsequenceRuns(
 			}
 			var unripped, nextAfter []*subseqGroup
 			for _, g := range groups {
-				anyExists := false
-				for _, e := range g.rep.eps {
-					for ep := e.epNum; ep <= e.epEnd; ep++ {
-						if opts.ExistingEpisodes[ep] {
-							anyExists = true
-							break
-						}
-					}
-					if anyExists {
-						break
-					}
-				}
-				if !anyExists {
+				if !overlapsExisting(g.rep.eps, opts.ExistingEpisodes) {
 					unripped = append(unripped, g)
 					if maxExisting > 0 && g.rep.eps[0].epNum == maxExisting+1 {
 						nextAfter = append(nextAfter, g)
@@ -2166,9 +2069,6 @@ func subseqCompatibleWithRetainedMatches(order []model.Title, indices []int, sn 
 		titleToSlot[order[idx].Number] = slot
 	}
 	for tNum, ms := range retained {
-		if len(ms) == 0 {
-			continue
-		}
 		slot, matched := titleToSlot[tNum]
 		for pm := range ms {
 			pmSeason := normalizeSeasonStr(pm.Season)
@@ -2193,39 +2093,36 @@ func subseqCompatibleWithRetainedMatches(order []model.Title, indices []int, sn 
 	return true
 }
 
+// A confirmed title must keep its full span. No other title can claim any part of it.
+func matchesConfirmedEpisode(title int, sn string, start, end int, confirmed map[int]ConfirmedEpisode) bool {
+	for owner, conf := range confirmed {
+		sameSeason := normalizeSeasonStr(conf.Season) == sn
+		if owner == title {
+			if !sameSeason || start != conf.EpStart || end != conf.EpEnd {
+				return false
+			}
+		} else if sameSeason && start <= conf.EpEnd && end >= conf.EpStart {
+			return false
+		}
+	}
+	return true
+}
+
 func subseqCompatibleWithConfirmedTitles(order []model.Title, indices []int, sn string, w []epEntry, confirmed map[int]ConfirmedEpisode) bool {
 	if len(confirmed) == 0 {
 		return true
 	}
-	idxToSlot := make(map[int]int, len(indices))
+	matched := make(map[int]bool, len(indices))
 	for slot, idx := range indices {
-		idxToSlot[idx] = slot
+		matched[idx] = true
+		if !matchesConfirmedEpisode(order[idx].Number, sn, w[slot].epNum, w[slot].epEnd, confirmed) {
+			return false
+		}
 	}
+	// A title explicitly confirmed as an episode on this disc must not be skipped.
 	for idx, t := range order {
-		conf, ok := confirmed[t.Number]
-		if !ok {
-			continue
-		}
-		slot, matched := idxToSlot[idx]
-		if !matched {
-			// A title explicitly confirmed as an episode on this disc must not be skipped.
+		if _, ok := confirmed[t.Number]; ok && !matched[idx] {
 			return false
-		}
-		if normalizeSeasonStr(conf.Season) != sn || w[slot].epNum != conf.EpStart || w[slot].epEnd != conf.EpEnd {
-			return false
-		}
-	}
-	// Reject if any matched episode overlaps an episode span confirmed to a different title in the same season.
-	for slot, idx := range indices {
-		tNum := order[idx].Number
-		e := w[slot]
-		for confTitle, conf := range confirmed {
-			if confTitle == tNum || normalizeSeasonStr(conf.Season) != sn {
-				continue
-			}
-			if e.epNum <= conf.EpEnd && e.epEnd >= conf.EpStart {
-				return false
-			}
 		}
 	}
 	return true
@@ -2366,15 +2263,9 @@ func pruneConflictingWeakRuns(choices Choices) {
 func uniqueRuntimeSubsequence(order []model.Title, w []epEntry, pinFirst bool) ([]int, int) {
 	m := len(order)
 	l := len(w)
-	if l == 0 || m < l {
-		return nil, 0
-	}
 	if pinFirst {
 		if absInt(order[0].Seconds-w[0].duration) > model.ToleranceSeconds {
 			return nil, 0
-		}
-		if l == 1 {
-			return []int{0}, 1
 		}
 		rest, cnt := uniqueRuntimeSubsequence(order[1:], w[1:], false)
 		if cnt != 1 {
@@ -2522,31 +2413,17 @@ func hasSlotReplacementConflict(order []model.Title, indices []int, eps []epEntr
 
 // matchDiscRuntimes matches a full catalog disc across editions (e.g. 1080p vs 4K)
 // when all episodes on that disc have pairwise-distinct runtimes and match cleanly.
-func matchDiscRuntimes(choices Choices, titles []model.Title, discName string, discEps, discExtras []durEntry, playAllNum, discNumber, confirmedStartEp int) {
+func matchDiscRuntimes(choices Choices, titles []model.Title, discName string, discEps, discExtras []durEntry, opts MatchOptions) {
 	if len(discEps) < 2 {
 		return
 	}
-	if discNumber == 1 {
+	if opts.DiscNumber == 1 {
 		if dNum := ParseDiscNumber(discName); dNum > 0 && dNum != 1 {
 			return
 		}
 	}
-	if discNumber == 1 || confirmedStartEp > 0 {
-		wantStart := confirmedStartEp
-		if wantStart <= 0 {
-			wantStart = 1
-		}
-		minEp := 0
-		for _, e := range discEps {
-			if epStart, _, ok := parseEpisodeSpan(e.match.Episode); ok {
-				if minEp == 0 || epStart < minEp {
-					minEp = epStart
-				}
-			}
-		}
-		if minEp != wantStart {
-			return
-		}
+	if start := opts.anchoredStart(); start > 0 && firstDiscEpisode(discEps) != start {
+		return
 	}
 	durs := make([]int, len(discEps))
 	for i, e := range discEps {
@@ -2561,7 +2438,7 @@ func matchDiscRuntimes(choices Choices, titles []model.Title, discName string, d
 
 	var pool []model.Title
 	for _, t := range titles {
-		if playAllNum <= 0 || t.Number != playAllNum {
+		if opts.PlayAllNum <= 0 || t.Number != opts.PlayAllNum {
 			pool = append(pool, t)
 		}
 	}
@@ -2586,6 +2463,12 @@ func matchDiscRuntimes(choices Choices, titles []model.Title, discName string, d
 			return
 		}
 		for _, h := range hits {
+			if len(opts.ConfirmedTitleEpisodes) > 0 {
+				start, end, _ := parseEpisodeSpan(e.match.Episode)
+				if !matchesConfirmedEpisode(h.Number, normalizeSeasonStr(e.match.Season), start, end, opts.ConfirmedTitleEpisodes) {
+					return
+				}
+			}
 			seen[h.Number] = true
 		}
 		epHits = append(epHits, hitGroup{titles: hits, match: e.match})
@@ -2617,6 +2500,9 @@ func matchDiscRuntimes(choices Choices, titles []model.Title, discName string, d
 			}
 		}
 		if len(hits) == 1 {
+			if _, confirmed := opts.ConfirmedTitleEpisodes[hits[0].Number]; confirmed {
+				continue
+			}
 			seen[hits[0].Number] = true
 			extraHits = append(extraHits, hitGroup{titles: hits, match: ex.match})
 		}
@@ -2633,11 +2519,7 @@ func matchDiscRuntimes(choices Choices, titles []model.Title, discName string, d
 	}
 }
 
-func matchRuns(choices Choices, observed []model.Title, hasOrder bool, seasons map[string][]epEntry, discNumber, confirmedStartEp int, confirmed map[int]ConfirmedEpisode) {
-	wantStart := confirmedStartEp
-	if wantStart <= 0 && discNumber == 1 {
-		wantStart = 1
-	}
+func matchRuns(choices Choices, observed []model.Title, hasOrder bool, seasons map[string][]epEntry, wantStart int, confirmed map[int]ConfirmedEpisode) {
 	for sn, eps := range seasons {
 		if len(confirmed) > 0 {
 			seasonConflict := false
@@ -2651,7 +2533,6 @@ func matchRuns(choices Choices, observed []model.Title, hasOrder bool, seasons m
 				continue
 			}
 		}
-		sort.Slice(eps, func(i, j int) bool { return eps[i].epNum < eps[j].epNum })
 		baseIdx := -1
 		if wantStart > 0 {
 			for idx, e := range eps {
@@ -2712,22 +2593,8 @@ func matchRuns(choices Choices, observed []model.Title, hasOrder bool, seasons m
 				if len(confirmed) > 0 {
 					conflict := false
 					for _, p := range run {
-						if conf, ok := confirmed[p.t.Number]; ok {
-							if p.epNum != conf.EpStart || p.epEnd != conf.EpEnd {
-								conflict = true
-								break
-							}
-						}
-						for confTitle, conf := range confirmed {
-							if confTitle == p.t.Number {
-								continue
-							}
-							if p.epNum <= conf.EpEnd && p.epEnd >= conf.EpStart {
-								conflict = true
-								break
-							}
-						}
-						if conflict {
+						if !matchesConfirmedEpisode(p.t.Number, sn, p.epNum, p.epEnd, confirmed) {
+							conflict = true
 							break
 						}
 					}
@@ -2767,7 +2634,7 @@ func BuildSuggestionsWithOptions(titles, order []model.Title, playAllNum int, ch
 	}
 
 	// Detect likely episode cluster when there is no Play All order and no catalog matches.
-	likelyEpCluster := make(map[int]bool)
+	var likelyEpCluster map[int]bool
 	if len(order) == 0 && len(choices) == 0 {
 		likelyEpCluster = detectEpisodeCluster(titles, playAllNum)
 	}
@@ -2921,9 +2788,6 @@ func BuildSuggestionsWithOptions(titles, order []model.Title, playAllNum int, ch
 				case bestRank >= model.RankDVDSource:
 					s.Confidence = "catalog"
 					s.StatusLabel = m.Describe(bestRank) + " [DVD catalog match]"
-				case bestRank >= model.RankDiscRuntime:
-					s.Confidence = "likely"
-					s.StatusLabel = m.Describe(bestRank) + " [likely by runtime]"
 				case bestRank >= model.RankSubseqLikely:
 					s.Confidence = "likely"
 					s.StatusLabel = m.Describe(bestRank) + " [likely by runtime]"
@@ -3014,7 +2878,7 @@ func BuildSuggestionsWithOptions(titles, order []model.Title, playAllNum int, ch
 				s.Season = strconv.Itoa(opts.Season)
 			}
 			s.StatusLabel = "Likely episode (matching runtime & chapters — verify)"
-		} else if inOrder[t.Number] == 0 && t.Seconds < 480 {
+		} else if t.Seconds < 480 {
 			s.Confidence = "unidentified"
 			s.StatusLabel = "Short unidentified title"
 			s.Hidden = true
@@ -3082,9 +2946,6 @@ func detectEpisodeCluster(titles []model.Title, playAllNum int) map[int]bool {
 	var bestCluster []model.Title
 	for _, anchor := range cands {
 		tol := anchor.Seconds / 5
-		if tol < 120 {
-			tol = 120
-		}
 		var cluster []model.Title
 		for _, c := range cands {
 			if absInt(c.Seconds-anchor.Seconds) <= tol {
