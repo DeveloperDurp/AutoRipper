@@ -182,7 +182,7 @@ func publishWithHooks(
 	}
 	defer root.Close()
 
-	if err := ensureContainedParents(root, rel); err != nil {
+	if err := checkParents(root, rel, true); err != nil {
 		return err
 	}
 	parentRel := filepath.Clean(filepath.Dir(rel))
@@ -319,7 +319,43 @@ func copyFileToOpenFileContext(ctx context.Context, src string, out *os.File) er
 	return out.Close()
 }
 
-func ensureContainedParents(root *os.Root, rel string) error {
+// OutputRootPath uses the same path cleaning as publication. The trailing
+// directory component prevents a blocking open when the root points to a FIFO.
+func OutputRootPath(dir string) string {
+	return filepath.Clean(dir) + "/."
+}
+
+// DestinationExists reports whether the destination is a regular file. Treat
+// non-regular files and unsafe parents as conflicts, never as completed rips.
+func DestinationExists(rootDir, rel string) (bool, error) {
+	root, err := os.OpenRoot(OutputRootPath(rootDir))
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer root.Close()
+	if err := checkParents(root, rel, false); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	info, err := root.Lstat(rel)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !info.Mode().IsRegular() {
+		return false, fmt.Errorf("destination %q is not a regular file", rel)
+	}
+	return true, nil
+}
+
+func checkParents(root *os.Root, rel string, create bool) error {
 	parent := filepath.Clean(filepath.Dir(rel))
 	if parent == "." || parent == "" {
 		return nil
@@ -345,7 +381,7 @@ func ensureContainedParents(root *os.Root, rel string) error {
 			}
 			continue
 		}
-		if !os.IsNotExist(err) {
+		if !create || !os.IsNotExist(err) {
 			return err
 		}
 		if mkErr := root.Mkdir(cur, 0o755); mkErr != nil && !os.IsExist(mkErr) {

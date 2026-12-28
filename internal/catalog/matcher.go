@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"gitlab.durp.info/durfy/apps/autoripper/internal/makemkv"
 	"gitlab.durp.info/durfy/apps/autoripper/internal/model"
@@ -144,6 +145,7 @@ func scanExistingSeason(outputDir, media string, season int) map[int]bool {
 	if err != nil {
 		return nil
 	}
+	outputDir = plex.OutputRootPath(outputDir)
 	seasonDirName := fmt.Sprintf("Season %s", model.Pad2(strconv.Itoa(season)))
 	relDir := filepath.Join(mediaComp, seasonDirName)
 	if _, err := plex.SafeJoin(outputDir, relDir); err != nil {
@@ -160,7 +162,7 @@ func scanExistingSeason(outputDir, media string, season int) map[int]bool {
 			return nil
 		}
 	}
-	dirFile, err := root.Open(relDir)
+	dirFile, err := root.OpenFile(relDir, os.O_RDONLY|syscall.O_DIRECTORY, 0)
 	if err != nil {
 		return nil
 	}
@@ -171,7 +173,7 @@ func scanExistingSeason(outputDir, media string, season int) map[int]bool {
 	}
 	existing := make(map[int]bool)
 	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".mkv") {
+		if !e.Type().IsRegular() || !strings.HasSuffix(strings.ToLower(e.Name()), ".mkv") {
 			continue
 		}
 		m := plexEpisodeRe.FindStringSubmatch(e.Name())
@@ -2966,8 +2968,9 @@ func BuildSuggestionsWithOptions(titles, order []model.Title, playAllNum int, ch
 						s.CatalogParent = m.Media
 						s.PlexPath = rel
 						if opts.OutputDir != "" {
-							if _, err := os.Lstat(filepath.Join(opts.OutputDir, rel)); err == nil {
-								s.Exists = true
+							s.Exists, err = plex.DestinationExists(opts.OutputDir, rel)
+							if err != nil {
+								autoSelectEligible = false
 							}
 						}
 						if bonus {

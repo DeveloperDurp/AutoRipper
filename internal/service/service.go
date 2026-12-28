@@ -107,6 +107,7 @@ func New(cfg Config, dm drive.Manager, mk makemkv.Runner, cat catalog.Client, ve
 		home, _ := os.UserHomeDir()
 		cfg.OutputDir = filepath.Join(home, "Videos")
 	}
+	cfg.OutputDir = filepath.Clean(cfg.OutputDir)
 	if cfg.StagingDir == "" {
 		cfg.StagingDir = cfg.OutputDir
 	}
@@ -1295,8 +1296,7 @@ func applyDiscHistoryToSuggestions(scan *model.DiscScan, hist *discRipHistory, o
 		if rel, err := plex.RelativePath(item.Kind, item.Media, item.Season, item.Episode, item.EpisodeTitle); err == nil {
 			sg.PlexPath = rel
 			if outputDir != "" {
-				_, statErr := os.Lstat(filepath.Join(outputDir, rel))
-				sg.Exists = statErr == nil
+				sg.Exists, _ = plex.DestinationExists(outputDir, rel)
 			}
 		}
 		if !sameMapping {
@@ -1705,19 +1705,106 @@ func (s *Service) Extract(ctx context.Context, req model.ExtractRequest) error {
 			s.mu.Unlock()
 		}
 
+		recordFile := func(idx int, job extractJob, skipped bool) {
+			var seasonExisting map[int]bool
+			var hasSeasonNum bool
+			if job.item.Kind == "Episode" {
+				if sn, ok := parseSeasonString(job.item.Season); ok && sn >= 0 {
+					hasSeasonNum = true
+					seasonExisting = catalog.ScanExistingSeason(s.cfg.OutputDir, job.item.Media, sn)
+					if epStart, epEnd, ok := catalog.ParseEpisodeSpan(job.item.Episode); ok {
+						if seasonExisting == nil {
+							seasonExisting = make(map[int]bool)
+						}
+						for ep := epStart; ep <= epEnd; ep++ {
+							seasonExisting[ep] = true
+						}
+					}
+				}
+			}
+			s.mu.Lock()
+			rec := makeConfirmed(job)
+			if skipped {
+				s.state.Progress.CurrentTitle = job.label
+				s.state.Progress.CurrentDest = job.rel
+				skippedItems = append(skippedItems, rec)
+				s.state.Progress.Skipped = append(s.state.Progress.Skipped, job.rel)
+			} else {
+				hadOutcome = true
+				s.state.Progress.Completed = append(s.state.Progress.Completed, job.rel)
+				s.recordDiscEntriesLocked(scan, skippedItems, &rec, true)
+				skippedItems = nil
+			}
+			s.state.Progress.CurrentIndex = idx + 1
+			s.state.Progress.TitlePercent = 100
+			s.state.Progress.TotalPercent = float64(idx+1) * 100.0 / float64(len(jobs))
+			// Update suggestion with the actually confirmed naming and destination path.
+			if s.state.Scan != nil {
+				for si := range s.state.Scan.Suggestions {
+					sg := &s.state.Scan.Suggestions[si]
+					if sg.Title.Number == job.title.Number {
+						sg.Kind = job.item.Kind
+						sg.Media = job.item.Media
+						sg.Season = job.item.Season
+						sg.Episode = job.item.Episode
+						sg.EpisodeTitle = job.item.EpisodeTitle
+						sg.PlexPath = job.rel
+					}
+					if sg.PlexPath == job.rel {
+						sg.Exists = true
+						sg.Selected = false
+					}
+				}
+				if job.item.Kind == "Episode" && hasSeasonNum && len(s.state.Scan.SeasonEpisodes) > 0 {
+					itemMedia := normalizeMediaKey(job.item.Media)
+					scanMedia := normalizeMediaKey(s.state.Scan.CatalogMedia)
+					if scanMedia == "" {
+						scanMedia = normalizeMediaKey(s.state.Scan.QueryTitle)
+					}
+					if itemMedia != "" && itemMedia == scanMedia {
+						for ei := range s.state.Scan.SeasonEpisodes {
+							if !sameEpisodeSeason(s.state.Scan.SeasonEpisodes[ei].Season, job.item.Season) {
+								continue
+							}
+							epStart, epEnd, ok := catalog.ParseEpisodeSpan(s.state.Scan.SeasonEpisodes[ei].Episode)
+							if !ok {
+								continue
+							}
+							allCovered := true
+							for ep := epStart; ep <= epEnd; ep++ {
+								if !seasonExisting[ep] {
+									allCovered = false
+									break
+								}
+							}
+							if allCovered {
+								s.state.Scan.SeasonEpisodes[ei].Exists = true
+							}
+						}
+					}
+				}
+			}
+			s.broadcastLocked()
+			s.mu.Unlock()
+		}
+
+		if err := os.MkdirAll(s.cfg.OutputDir, 0o755); err != nil {
+			s.failExtractionAndNotify(opID, extCtx, scan, true, "Cannot prepare output directory: %v", err)
+			return
+		}
 		for idx, job := range jobs {
 			if extCtx.Err() != nil {
 				s.failState(opID, "Extraction cancelled by user.")
 				return
 			}
-			if _, err := os.Lstat(job.dest); err == nil {
+			exists, err := plex.DestinationExists(s.cfg.OutputDir, job.rel)
+			if err != nil {
+				recordFailure(job, err)
+				continue
+			}
+			if exists {
 				s.addLog("Skipping already existing file: %s", job.rel)
-				skippedItems = append(skippedItems, makeConfirmed(job))
-				s.mu.Lock()
-				s.state.Progress.Skipped = append(s.state.Progress.Skipped, job.rel)
-				s.state.Progress.CurrentIndex = idx + 1
-				s.broadcastLocked()
-				s.mu.Unlock()
+				recordFile(idx, job, true)
 				continue
 			}
 
@@ -1833,78 +1920,7 @@ func (s *Service) Extract(ctx context.Context, req model.ExtractRequest) error {
 			}
 
 			s.addLog("Saved %s", job.dest)
-			hadOutcome = true
-			rec := makeConfirmed(job)
-			var seasonExisting map[int]bool
-			var hasSeasonNum bool
-			if job.item.Kind == "Episode" {
-				if sn, ok := parseSeasonString(job.item.Season); ok && sn >= 0 {
-					hasSeasonNum = true
-					seasonExisting = catalog.ScanExistingSeason(s.cfg.OutputDir, job.item.Media, sn)
-					if epStart, epEnd, ok := catalog.ParseEpisodeSpan(job.item.Episode); ok {
-						if seasonExisting == nil {
-							seasonExisting = make(map[int]bool)
-						}
-						for ep := epStart; ep <= epEnd; ep++ {
-							seasonExisting[ep] = true
-						}
-					}
-				}
-			}
-			s.mu.Lock()
-			s.state.Progress.Completed = append(s.state.Progress.Completed, job.rel)
-			s.state.Progress.TitlePercent = 100
-			s.state.Progress.TotalPercent = float64(idx+1) * 100.0 / float64(len(jobs))
-			s.recordDiscEntriesLocked(scan, skippedItems, &rec, true)
-			skippedItems = nil
-			// Update suggestion with the actually confirmed naming and destination path.
-			if s.state.Scan != nil {
-				for si := range s.state.Scan.Suggestions {
-					if s.state.Scan.Suggestions[si].Title.Number == job.title.Number {
-						s.state.Scan.Suggestions[si].Kind = job.item.Kind
-						s.state.Scan.Suggestions[si].Media = job.item.Media
-						s.state.Scan.Suggestions[si].Season = job.item.Season
-						s.state.Scan.Suggestions[si].Episode = job.item.Episode
-						s.state.Scan.Suggestions[si].EpisodeTitle = job.item.EpisodeTitle
-						s.state.Scan.Suggestions[si].PlexPath = job.rel
-						s.state.Scan.Suggestions[si].Exists = true
-						s.state.Scan.Suggestions[si].Selected = false
-					} else if s.state.Scan.Suggestions[si].PlexPath == job.rel {
-						s.state.Scan.Suggestions[si].Exists = true
-						s.state.Scan.Suggestions[si].Selected = false
-					}
-				}
-				if job.item.Kind == "Episode" && hasSeasonNum && len(s.state.Scan.SeasonEpisodes) > 0 {
-					itemMedia := normalizeMediaKey(job.item.Media)
-					scanMedia := normalizeMediaKey(s.state.Scan.CatalogMedia)
-					if scanMedia == "" {
-						scanMedia = normalizeMediaKey(s.state.Scan.QueryTitle)
-					}
-					if itemMedia != "" && itemMedia == scanMedia {
-						for ei := range s.state.Scan.SeasonEpisodes {
-							if !sameEpisodeSeason(s.state.Scan.SeasonEpisodes[ei].Season, job.item.Season) {
-								continue
-							}
-							epStart, epEnd, ok := catalog.ParseEpisodeSpan(s.state.Scan.SeasonEpisodes[ei].Episode)
-							if !ok {
-								continue
-							}
-							allCovered := true
-							for ep := epStart; ep <= epEnd; ep++ {
-								if !seasonExisting[ep] {
-									allCovered = false
-									break
-								}
-							}
-							if allCovered {
-								s.state.Scan.SeasonEpisodes[ei].Exists = true
-							}
-						}
-					}
-				}
-			}
-			s.broadcastLocked()
-			s.mu.Unlock()
+			recordFile(idx, job, false)
 		}
 
 		if extCtx.Err() != nil {
@@ -1925,9 +1941,18 @@ func (s *Service) Extract(ctx context.Context, req model.ExtractRequest) error {
 		}
 
 		msg := fmt.Sprintf("Done! Saved %d file(s).", len(s.State().Progress.Completed))
-		ejected := false
+		ejected, unverified := false, false
 		if autoEject && scan.Device != "" && extCtx.Err() == nil {
-			if err := s.drives.Eject(extCtx, scan.Device); err != nil {
+			_, err := s.drives.RefreshAfterEvent(extCtx, scan.Device, curSeq, scan.FSUUID)
+			if extCtx.Err() != nil {
+				s.failState(opID, "Extraction cancelled.")
+				return
+			}
+			if err != nil {
+				unverified = true
+				msg += " Disc identity could not be verified. Disc not ejected."
+				s.addLog("Warning: skipping auto-eject: %v", err)
+			} else if err := s.drives.Eject(extCtx, scan.Device); err != nil {
 				if extCtx.Err() != nil {
 					s.failState(opID, "Extraction cancelled.")
 					return
@@ -1943,7 +1968,7 @@ func (s *Service) Extract(ctx context.Context, req model.ExtractRequest) error {
 		if s.activeOpID == opID {
 			s.activeCancel = nil
 		}
-		if ejected {
+		if ejected || unverified {
 			s.lastSeenKey = ""
 			s.scanSeq++
 			s.state.Scan = nil
