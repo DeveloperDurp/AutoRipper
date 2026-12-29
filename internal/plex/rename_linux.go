@@ -15,29 +15,7 @@ const (
 )
 
 func linkAt(oldDirFD int, oldPath string, newDirFD int, newName string) error {
-	oldPtr, err := syscall.BytePtrFromString(oldPath)
-	if err != nil {
-		return err
-	}
-	newPtr, err := syscall.BytePtrFromString(newName)
-	if err != nil {
-		return err
-	}
-	_, _, errno := syscall.Syscall6(
-		syscall.SYS_LINKAT,
-		uintptr(oldDirFD),
-		uintptr(unsafe.Pointer(oldPtr)),
-		uintptr(newDirFD),
-		uintptr(unsafe.Pointer(newPtr)),
-		0,
-		0,
-	)
-	runtime.KeepAlive(oldPtr)
-	runtime.KeepAlive(newPtr)
-	if errno != 0 {
-		return &os.LinkError{Op: "linkat", Old: oldPath, New: newName, Err: errno}
-	}
-	return nil
+	return pathAtSyscall("linkat", syscall.SYS_LINKAT, 0, oldDirFD, oldPath, newDirFD, newName)
 }
 
 func renameAtNoReplace(oldDirFD int, oldPath string, newDirFD int, newName string) error {
@@ -50,6 +28,10 @@ func renameAtNoReplace(oldDirFD int, oldPath string, newDirFD int, newName strin
 	default:
 		return syscall.ENOSYS
 	}
+	return pathAtSyscall("renameat2", sysno, renameNoReplace, oldDirFD, oldPath, newDirFD, newName)
+}
+
+func pathAtSyscall(op string, sysno, flags uintptr, oldDirFD int, oldPath string, newDirFD int, newName string) error {
 	oldPtr, err := syscall.BytePtrFromString(oldPath)
 	if err != nil {
 		return err
@@ -64,13 +46,13 @@ func renameAtNoReplace(oldDirFD int, oldPath string, newDirFD int, newName strin
 		uintptr(unsafe.Pointer(oldPtr)),
 		uintptr(newDirFD),
 		uintptr(unsafe.Pointer(newPtr)),
-		uintptr(renameNoReplace),
+		flags,
 		0,
 	)
 	runtime.KeepAlive(oldPtr)
 	runtime.KeepAlive(newPtr)
 	if errno != 0 {
-		return &os.LinkError{Op: "renameat2", Old: oldPath, New: newName, Err: errno}
+		return &os.LinkError{Op: op, Old: oldPath, New: newName, Err: errno}
 	}
 	return nil
 }

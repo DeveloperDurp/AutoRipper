@@ -15,8 +15,8 @@ import (
 	"time"
 )
 
-// DefaultGotifyPriority is the default Gotify message priority.
-const DefaultGotifyPriority = 5
+// defaultGotifyPriority is the default Gotify message priority.
+const defaultGotifyPriority = 5
 
 const (
 	maxListedFiles     = 10
@@ -61,12 +61,12 @@ type gotifyPayload struct {
 }
 
 // ParseGotifyPriority parses an optional Gotify priority string.
-// An empty string resolves to DefaultGotifyPriority. Invalid or negative values
+// An empty string resolves to defaultGotifyPriority. Invalid or negative values
 // return an error without echoing the raw input.
 func ParseGotifyPriority(raw string) (int, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		return DefaultGotifyPriority, nil
+		return defaultGotifyPriority, nil
 	}
 	n, err := strconv.Atoi(raw)
 	if err != nil || n < 0 {
@@ -134,11 +134,6 @@ func NewGotifyFromConfig(rawURL, token string, priority int) (*GotifyClient, err
 	}, nil
 }
 
-// Endpoint returns the validated Gotify message endpoint URL.
-func (c *GotifyClient) Endpoint() string {
-	return c.endpoint
-}
-
 // Priority returns the configured Gotify message priority.
 func (c *GotifyClient) Priority() int {
 	return c.priority
@@ -146,7 +141,7 @@ func (c *GotifyClient) Priority() int {
 
 // Notify formats ev and posts it to Gotify's /message endpoint using X-Gotify-Key.
 func (c *GotifyClient) Notify(ctx context.Context, ev Event) error {
-	title, body := FormatEvent(ev)
+	title, body := formatEvent(ev)
 	payload, err := json.Marshal(gotifyPayload{
 		Title:    title,
 		Message:  body,
@@ -188,8 +183,8 @@ func sanitizeHTTPError(err error) error {
 	return errors.New("Gotify request failed: [REDACTED]")
 }
 
-// FormatEvent turns an extraction Event into a concise notification title and body.
-func FormatEvent(ev Event) (title, message string) {
+// formatEvent turns an extraction Event into a concise notification title and body.
+func formatEvent(ev Event) (title, message string) {
 	label := strings.TrimSpace(ev.DiscLabel)
 
 	if ev.Success {

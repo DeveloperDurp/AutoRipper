@@ -107,8 +107,8 @@ func TestConfigureSettingsConcurrent(t *testing.T) {
 
 func TestConfigureSettingsRejectsUnsupportedConfigDir(t *testing.T) {
 	badDir := filepath.Join(t.TempDir(), "custom-mkv-dir")
-	if _, _, err := ResolveSettingsDir(badDir); err == nil {
-		t.Fatal("expected ResolveSettingsDir to reject directory not named .MakeMKV")
+	if _, _, err := resolveSettingsDir(badDir); err == nil {
+		t.Fatal("expected resolveSettingsDir to reject directory not named .MakeMKV")
 	}
 	if _, err := ConfigureSettings(SettingsOptions{ConfigDir: badDir, Key: "T-key"}); err == nil {
 		t.Fatal("expected ConfigureSettings to reject directory not named .MakeMKV")

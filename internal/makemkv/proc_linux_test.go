@@ -24,7 +24,7 @@ func TestExtractMKVOversizedLine(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
-			r := ExecRunner{Command: []string{"sh", "-c", script}}
+			r := ExecRunner{command: []string{"sh", "-c", script}}
 			out, err := r.ExtractMKV(ctx, "/dev/null", 0, t.TempDir(), nil)
 			if !errors.Is(err, bufio.ErrTooLong) || ctx.Err() != nil {
 				t.Errorf("expected scanner error before timeout, got %v (context %v)", err, ctx.Err())
@@ -54,7 +54,7 @@ func TestExtractMKVCancelKillsProcessGroup(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		_, err := (&ExecRunner{Command: []string{script}}).ExtractMKV(ctx, "/dev/null", 0, tmp, nil)
+		_, err := (&ExecRunner{command: []string{script}}).ExtractMKV(ctx, "/dev/null", 0, tmp, nil)
 		done <- err
 	}()
 

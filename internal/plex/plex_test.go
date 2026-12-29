@@ -360,13 +360,18 @@ func TestVerifyFFProbeJSON(t *testing.T) {
 		Seconds: 1300,
 		Parts:   []uint64{9000000, 45000000, 63000000}, // 100s, 500s, 700s
 	}
-	if err := VerifyFFProbeJSON(raw, title); err != nil {
+	if err := verifyFFProbeJSON(raw, title); err != nil {
 		t.Fatalf("expected valid ffprobe verification, got %v", err)
+	}
+	// Decoding the codec as a string rejects malformed stream metadata.
+	badStream := bytes.Replace(raw, []byte(`"mpeg2video"`), []byte("42"), 1)
+	if err := verifyFFProbeJSON(badStream, title); err == nil {
+		t.Fatal("accepted numeric codec_name")
 	}
 	// Wrong chapter marker should fail verification.
 	badTitle := title
 	badTitle.Parts = []uint64{18000000, 36000000, 63000000}
-	if err := VerifyFFProbeJSON(raw, badTitle); err == nil {
+	if err := verifyFFProbeJSON(raw, badTitle); err == nil {
 		t.Fatal("expected chapter mismatch error")
 	}
 }

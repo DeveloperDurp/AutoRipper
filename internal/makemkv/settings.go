@@ -15,10 +15,10 @@ type SettingsOptions struct {
 	SDFStop   string // Optional LibreDrive stop list/wildcard -> sdf_Stop = "<val>".
 }
 
-// ResolveSettingsDir validates and resolves the MakeMKV settings directory and the HOME
+// resolveSettingsDir validates and resolves the MakeMKV settings directory and the HOME
 // directory makemkvcon needs in order to read it. Because makemkvcon always reads
 // $HOME/.MakeMKV/settings.conf, any explicit ConfigDir must end with ".MakeMKV".
-func ResolveSettingsDir(configDir string) (dir, homeDir string, err error) {
+func resolveSettingsDir(configDir string) (dir, homeDir string, err error) {
 	raw := strings.TrimSpace(configDir)
 	if raw == "" {
 		home, err := os.UserHomeDir()
@@ -53,7 +53,7 @@ func ConfigureSettings(opts SettingsOptions) (bool, error) {
 		return false, nil
 	}
 
-	dir, _, err := ResolveSettingsDir(opts.ConfigDir)
+	dir, _, err := resolveSettingsDir(opts.ConfigDir)
 	if err != nil || len(updates) == 0 {
 		return false, err
 	}

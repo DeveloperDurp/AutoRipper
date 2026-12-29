@@ -19,9 +19,9 @@ import (
 	"gitlab.durp.info/durfy/apps/autoripper/internal/service"
 )
 
-// RequestHeader is a non-simple custom header required on mutating API routes to
+// requestHeader is a non-simple custom header required on mutating API routes to
 // prevent cross-origin browser requests (CSRF) against the LAN service.
-const RequestHeader = "X-AutoRipper-Request"
+const requestHeader = "X-AutoRipper-Request"
 
 const maxJSONBodyBytes = 1 << 20 // 1 MiB
 
@@ -114,8 +114,8 @@ func (s *Server) requireTrustedHost(next http.HandlerFunc) http.HandlerFunc {
 
 func (s *Server) requireSameOrigin(next http.HandlerFunc) http.HandlerFunc {
 	return s.requireTrustedHost(func(w http.ResponseWriter, r *http.Request) {
-		if strings.TrimSpace(r.Header.Get(RequestHeader)) != "1" {
-			writeError(w, http.StatusForbidden, "missing required "+RequestHeader+" header")
+		if strings.TrimSpace(r.Header.Get(requestHeader)) != "1" {
+			writeError(w, http.StatusForbidden, "missing required "+requestHeader+" header")
 			return
 		}
 		if site := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); site != "" && site != "same-origin" && site != "none" {

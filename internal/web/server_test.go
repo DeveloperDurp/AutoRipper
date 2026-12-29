@@ -180,7 +180,7 @@ func TestCSRFProtectionRejectsCrossOriginAndDNSRebinding(t *testing.T) {
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080"+path, bytes.NewBufferString(`{}`)))
 		if rec.Code != http.StatusForbidden {
-			t.Fatalf("POST %s without %s: got %d, want 403", path, RequestHeader, rec.Code)
+			t.Fatalf("POST %s without %s: got %d, want 403", path, requestHeader, rec.Code)
 		}
 
 		req := postRequest(path, "{}")
@@ -192,7 +192,7 @@ func TestCSRFProtectionRejectsCrossOriginAndDNSRebinding(t *testing.T) {
 		}
 
 		req = httptest.NewRequest(http.MethodPost, "http://ripper.durp.info:8080"+path, bytes.NewBufferString(`{}`))
-		req.Header.Set(RequestHeader, "1")
+		req.Header.Set(requestHeader, "1")
 		req.Header.Set("Origin", "https://evil.example")
 		rec = httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)
@@ -202,7 +202,7 @@ func TestCSRFProtectionRejectsCrossOriginAndDNSRebinding(t *testing.T) {
 
 		// DNS rebinding: Origin matches untrusted Host + same-origin Sec-Fetch-Site + custom header -> still 403!
 		req = httptest.NewRequest(http.MethodPost, "http://evil.example:8080"+path, bytes.NewBufferString(`{}`))
-		req.Header.Set(RequestHeader, "1")
+		req.Header.Set(requestHeader, "1")
 		req.Header.Set("Sec-Fetch-Site", "same-origin")
 		req.Header.Set("Origin", "http://evil.example:8080")
 		rec = httptest.NewRecorder()
@@ -223,7 +223,7 @@ func TestCSRFProtectionRejectsCrossOriginAndDNSRebinding(t *testing.T) {
 	}
 
 	req := httptest.NewRequest(http.MethodPost, "http://ripper.durp.info:8080/api/cancel", nil)
-	req.Header.Set(RequestHeader, "1")
+	req.Header.Set(requestHeader, "1")
 	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	req.Header.Set("Origin", "http://ripper.durp.info:8080")
 	rec = httptest.NewRecorder()

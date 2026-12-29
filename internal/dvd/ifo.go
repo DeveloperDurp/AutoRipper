@@ -25,8 +25,8 @@ type LayoutResult struct {
 	PlayAll *model.Title
 }
 
-// PartsKey builds a canonical map key for a slice of 90 kHz chapter durations.
-func PartsKey(parts []uint64) string {
+// partsKey builds a canonical map key for a slice of 90 kHz chapter durations.
+func partsKey(parts []uint64) string {
 	var b strings.Builder
 	for i, p := range parts {
 		if i > 0 {
@@ -43,7 +43,7 @@ func AliasKey(t model.Title) string {
 	if t.CellSig == "" || len(t.Parts) < 2 {
 		return ""
 	}
-	return t.CellSig + "|" + PartsKey(t.Parts)
+	return t.CellSig + "|" + partsKey(t.Parts)
 }
 
 // Layout finds an exact chapter-by-chapter decomposition of a Play All title,
@@ -121,11 +121,11 @@ func ReadTitlesFromDevice(dev string) ([]model.Title, error) {
 		return nil, err
 	}
 	defer f.Close()
-	return ReadTitlesFromReader(f)
+	return readTitlesFromReader(f)
 }
 
-// ReadTitlesFromReader reads DVD titles from an io.ReaderAt representing a DVD image/device.
-func ReadTitlesFromReader(r io.ReaderAt) ([]model.Title, error) {
+// readTitlesFromReader reads DVD titles from an io.ReaderAt representing a DVD image/device.
+func readTitlesFromReader(r io.ReaderAt) ([]model.Title, error) {
 	files, err := findISO9660VideoTS(r)
 	if err != nil {
 		return nil, err
@@ -139,7 +139,7 @@ func ReadTitlesFromReader(r io.ReaderAt) ([]model.Title, error) {
 		return nil, fmt.Errorf("read VIDEO_TS.IFO: %w", err)
 	}
 
-	return ParseTitles(vmg, func(vts int) ([]byte, error) {
+	return parseTitles(vmg, func(vts int) ([]byte, error) {
 		name := fmt.Sprintf("VTS_%02d_0.IFO", vts)
 		loc, ok := files[name]
 		if !ok {
@@ -243,10 +243,10 @@ func ifoTable(ifo, pointers []byte, index int) []byte {
 	return table[:last+1]
 }
 
-// ParseTitles extracts every DVD title's chapter durations (in 90 kHz ticks) from
+// parseTitles extracts every DVD title's chapter durations (in 90 kHz ticks) from
 // VIDEO_TS.IFO (VMG) and a loader for each VTS_XX_0.IFO. An incomplete read
 // returns no titles so the caller can fall back to a full disc scan.
-func ParseTitles(vmg []byte, loadVTS func(vts int) ([]byte, error)) ([]model.Title, error) {
+func parseTitles(vmg []byte, loadVTS func(vts int) ([]byte, error)) ([]model.Title, error) {
 	if len(vmg) < 0xE0 || string(vmg[:12]) != "DVDVIDEO-VMG" {
 		return nil, errors.New("invalid VIDEO_TS.IFO header")
 	}
@@ -496,7 +496,7 @@ func (set *titleSet) readPGC(pgcn int) ([]cellPlayback, []byte, error) {
 			continue
 		}
 		cells[i] = cellPlayback{
-			ticks:       DecodeDVDTimeTicks(pgc[cp+4 : cp+8]),
+			ticks:       decodeDVDTimeTicks(pgc[cp+4 : cp+8]),
 			firstSector: binary.BigEndian.Uint32(pgc[cp+8 : cp+12]),
 			lastSector:  binary.BigEndian.Uint32(pgc[cp+20 : cp+24]),
 		}
@@ -504,8 +504,8 @@ func (set *titleSet) readPGC(pgcn int) ([]cellPlayback, []byte, error) {
 	return cells, pgMap, nil
 }
 
-// DecodeDVDTimeTicks decodes a 4-byte DVD BCD duration (HH, MM, SS, FF+rate) into 90 kHz ticks.
-func DecodeDVDTimeTicks(b []byte) uint64 {
+// decodeDVDTimeTicks decodes a 4-byte DVD BCD duration (HH, MM, SS, FF+rate) into 90 kHz ticks.
+func decodeDVDTimeTicks(b []byte) uint64 {
 	if len(b) < 4 {
 		return 0
 	}

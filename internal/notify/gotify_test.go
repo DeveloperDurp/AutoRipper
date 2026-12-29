@@ -14,7 +14,7 @@ import (
 
 func TestNewGotifyFromConfig(t *testing.T) {
 	t.Run("disabled when both empty", func(t *testing.T) {
-		c, err := NewGotifyFromConfig("", "", DefaultGotifyPriority)
+		c, err := NewGotifyFromConfig("", "", defaultGotifyPriority)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -95,8 +95,8 @@ func TestNewGotifyFromConfig(t *testing.T) {
 			if err != nil {
 				t.Fatalf("NewGotifyFromConfig(%q) failed: %v", tc.in, err)
 			}
-			if c.Endpoint() != tc.want {
-				t.Fatalf("Endpoint(%q) = %q, want %q", tc.in, c.Endpoint(), tc.want)
+			if c.endpoint != tc.want {
+				t.Fatalf("Endpoint(%q) = %q, want %q", tc.in, c.endpoint, tc.want)
 			}
 			if c.Priority() != 0 {
 				t.Fatalf("Priority() = %d, want 0", c.Priority())
@@ -329,7 +329,7 @@ func TestFormatEvent(t *testing.T) {
 		for i := range files {
 			files[i] = "TV Shows/Show/Season 01/Show - S01E01.mkv"
 		}
-		title, msg := FormatEvent(Event{
+		title, msg := formatEvent(Event{
 			Success:   true,
 			Completed: files,
 			Skipped:   []string{"existing.mkv"},
@@ -351,7 +351,7 @@ func TestFormatEvent(t *testing.T) {
 
 	t.Run("failure with counts and multibyte UTF-8 truncation", func(t *testing.T) {
 		longErr := strings.Repeat("日本語—", 80)
-		title, msg := FormatEvent(Event{
+		title, msg := formatEvent(Event{
 			Success:   false,
 			DiscLabel: "DISC_1",
 			Completed: []string{"ok.mkv"},

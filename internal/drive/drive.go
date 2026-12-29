@@ -22,11 +22,11 @@ const (
 	cdromEject       = 0x5309
 	cdromDriveStatus = 0x5326
 
-	StatusNoInfo   = 0
-	StatusNoDisc   = 1
-	StatusTrayOpen = 2
-	StatusNotReady = 3
-	StatusDiscOK   = 4
+	statusNoInfo   = 0
+	statusNoDisc   = 1
+	statusTrayOpen = 2
+	statusNotReady = 3
+	statusDiscOK   = 4
 
 	maxUnreadableProbeAttempts = 3
 	failedProbeRetryDelay      = time.Minute
@@ -75,7 +75,7 @@ func (entry probeCacheEntry) detectedProps(monitoredSeq bool) model.DriveProps {
 
 // LinuxManager implements Manager using /dev/sr*, udevadm, blkid, sysfs, and ioctl.
 type LinuxManager struct {
-	Sleep              func(time.Duration) // Optional test hook. Default waits are cancellable.
+	sleep              func(time.Duration) // Optional test hook. Default waits are cancellable.
 	now                func() time.Time
 	globDevs           func() []string
 	driveStatus        func(string) (int, error)
@@ -90,24 +90,31 @@ type LinuxManager struct {
 	probeCache map[string]probeCacheEntry
 }
 
-func NewLinuxManager() *LinuxManager {
-	return &LinuxManager{}
+func (m *LinuxManager) nowTime() time.Time {
+	if m.now != nil {
+		return m.now()
+	}
+	return time.Now()
 }
 
-func (m *LinuxManager) DriveStatus(dev string) (int, error) {
+func driveStatus(dev string) (int, error) {
+	return cdromIoctl(dev, cdromDriveStatus)
+}
+
+func cdromIoctl(dev string, req uintptr) (int, error) {
 	f, err := os.OpenFile(dev, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return StatusNoInfo, err
+		return statusNoInfo, err
 	}
 	defer f.Close()
-	r1, _, errno := syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), cdromDriveStatus, 0)
+	r1, _, errno := syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), req, 0)
 	if errno != 0 {
-		return StatusNoInfo, errno
+		return statusNoInfo, errno
 	}
 	return int(r1), nil
 }
 
-func (m *LinuxManager) DiskSeq(dev string) (string, error) {
+func (m *LinuxManager) diskSeq(dev string) (string, error) {
 	if m.diskSeqFn != nil {
 		return m.diskSeqFn(dev)
 	}
@@ -358,11 +365,11 @@ func (m *LinuxManager) Detect(ctx context.Context, requested string) (model.Driv
 			continue
 		}
 		switch status {
-		case StatusTrayOpen:
+		case statusTrayOpen:
 			openTrays = append(openTrays, dev)
-		case StatusDiscOK:
+		case statusDiscOK:
 			unreadable = append(unreadable, dev)
-		case StatusNoDisc:
+		case statusNoDisc:
 		default:
 			notReady = append(notReady, dev)
 		}
@@ -402,7 +409,7 @@ func (m *LinuxManager) Detect(ctx context.Context, requested string) (model.Driv
 }
 
 func (m *LinuxManager) probeDevice(ctx context.Context, dev string) (model.DriveProps, int, error) {
-	curSeq, _ := m.DiskSeq(dev)
+	curSeq, _ := m.diskSeq(dev)
 	cached, hasCache, gen := m.getCachedProbe(dev)
 	monitoredSeq := curSeq != "" && m.kernelEventPollingEnabled(dev)
 	if !monitoredSeq {
@@ -430,7 +437,7 @@ func (m *LinuxManager) probeDevice(ctx context.Context, dev string) (model.Drive
 			props.FSUUID != "" && (props.DiskSeq == "" || props.DiskSeq == curSeq)
 	} else if fromUdev && curSeq != "" {
 		if props.DiskSeq != "" && props.DiskSeq != curSeq {
-			return model.DriveProps{}, StatusNotReady, ErrDriveNotReady
+			return model.DriveProps{}, statusNotReady, ErrDriveNotReady
 		}
 		fromUdev = !hasCache || (cached.probeErr == nil && cached.diskSeq == curSeq &&
 			sameCachedMedia(cached.props, props, false))
@@ -441,19 +448,15 @@ func (m *LinuxManager) probeDevice(ctx context.Context, dev string) (model.Drive
 
 	if !fromUdev {
 		if seqMatchesCache && cached.unreadableAttempts >= maxUnreadableProbeAttempts {
-			return cached.props, StatusDiscOK, nil
+			return cached.props, statusDiscOK, nil
 		}
-		now := m.now
-		if now == nil {
-			now = time.Now
-		}
-		if seqMatchesCache && cached.probeErr != nil && now().Before(cached.retryAfter) {
-			return model.DriveProps{}, StatusDiscOK, cached.probeErr
+		if seqMatchesCache && cached.probeErr != nil && m.nowTime().Before(cached.retryAfter) {
+			return model.DriveProps{}, statusDiscOK, cached.probeErr
 		}
 		var status int
 		var err error
 		props, status, err = m.directProbe(ctx, dev)
-		if status == StatusDiscOK && !props.HasMedia && monitoredSeq && udev.HasMedia && udev.IsDVD && !usableUUID(udev.FSUUID) && ctx.Err() == nil {
+		if status == statusDiscOK && !props.HasMedia && monitoredSeq && udev.HasMedia && udev.IsDVD && !usableUUID(udev.FSUUID) && ctx.Err() == nil {
 			// A readable PVD can independently establish an anonymous DVD.
 			// Do not carry over any database identity or format flags.
 			dvd := probeCacheEntry{diskSeq: curSeq, monitored: true, props: model.DriveProps{Device: dev, DiskSeq: curSeq, HasMedia: true}}
@@ -462,15 +465,15 @@ func (m *LinuxManager) probeDevice(ctx context.Context, dev string) (model.Drive
 				return m.finishProbe(ctx, dvd, gen, true, monitoredSeq)
 			}
 		}
-		if err != nil || status != StatusDiscOK {
+		if err != nil || status != statusDiscOK {
 			// Preserve blkid errors without reopening a stable disc every poll.
-			if monitoredSeq && status == StatusDiscOK && ctx.Err() == nil {
+			if monitoredSeq && status == statusDiscOK && ctx.Err() == nil {
 				failure := probeCacheEntry{diskSeq: curSeq, monitored: true, probeErr: err, probeFailures: 1}
 				if seqMatchesCache {
 					failure.probeFailures += cached.probeFailures
 				}
 				if failure.probeFailures >= maxUnreadableProbeAttempts {
-					failure.retryAfter = now().Add(failedProbeRetryDelay)
+					failure.retryAfter = m.nowTime().Add(failedProbeRetryDelay)
 				}
 				m.setCachedProbeIfGen(dev, gen, failure)
 				return model.DriveProps{}, status, err
@@ -497,23 +500,19 @@ func (m *LinuxManager) probeDevice(ctx context.Context, dev string) (model.Drive
 
 // Retry failed sector reads up to the immediate limit, then after a cooldown.
 func (m *LinuxManager) cachedMedia(ctx context.Context, entry probeCacheEntry, gen uint64, monitoredSeq bool) (model.DriveProps, int, error) {
-	now := m.now
-	if now == nil {
-		now = time.Now
-	}
-	if entry.volumeFailures > 0 && (entry.volumeFailures < maxUnreadableProbeAttempts || !now().Before(entry.volumeRetryAfter)) && ctx.Err() == nil {
+	if entry.volumeFailures > 0 && (entry.volumeFailures < maxUnreadableProbeAttempts || !m.nowTime().Before(entry.volumeRetryAfter)) && ctx.Err() == nil {
 		m.readVolume(&entry)
 		return m.finishProbe(ctx, entry, gen, true, monitoredSeq)
 	}
-	return entry.detectedProps(monitoredSeq), StatusDiscOK, nil
+	return entry.detectedProps(monitoredSeq), statusDiscOK, nil
 }
 
 func (m *LinuxManager) finishProbe(ctx context.Context, entry probeCacheEntry, gen uint64, cache, monitoredSeq bool) (model.DriveProps, int, error) {
 	dev := entry.props.Device
 	if ctx.Err() == nil {
-		if after, _ := m.DiskSeq(dev); after != entry.diskSeq {
+		if after, _ := m.diskSeq(dev); after != entry.diskSeq {
 			m.InvalidateCache(dev)
-			return model.DriveProps{}, StatusNotReady, ErrDriveNotReady
+			return model.DriveProps{}, statusNotReady, ErrDriveNotReady
 		}
 		if cache {
 			m.setCachedProbeIfGen(dev, gen, entry)
@@ -521,7 +520,7 @@ func (m *LinuxManager) finishProbe(ctx context.Context, entry probeCacheEntry, g
 			m.InvalidateCache(dev)
 		}
 	}
-	return entry.detectedProps(monitoredSeq), StatusDiscOK, nil
+	return entry.detectedProps(monitoredSeq), statusDiscOK, nil
 }
 
 func (m *LinuxManager) readVolume(entry *probeCacheEntry) {
@@ -538,17 +537,13 @@ func (m *LinuxManager) readVolume(entry *probeCacheEntry) {
 		pvd, err = readSector16(props.Device)
 		if err == nil && isISO9660PVD(pvd) {
 			props.IsDVD = true
-			volume = ParseISO9660VolumeSet(pvd)
+			volume = parseISO9660VolumeSet(pvd)
 		}
 	}
 	if err != nil {
 		entry.volumeFailures++
 		if entry.volumeFailures >= maxUnreadableProbeAttempts {
-			now := m.now
-			if now == nil {
-				now = time.Now
-			}
-			entry.volumeRetryAfter = now().Add(failedProbeRetryDelay)
+			entry.volumeRetryAfter = m.nowTime().Add(failedProbeRetryDelay)
 		}
 		return
 	}
@@ -566,8 +561,8 @@ func sameCachedMedia(a, b model.DriveProps, monitoredSeq bool) bool {
 	return usableUUID(a.FSUUID) || (monitoredSeq && a.DiskSeq != "")
 }
 
-// PropsFromMap converts udev/blkid key-value pairs into DriveProps.
-func PropsFromMap(dev string, info map[string]string) model.DriveProps {
+// propsFromMap converts udev/blkid key-value pairs into DriveProps.
+func propsFromMap(dev string, info map[string]string) model.DriveProps {
 	return model.DriveProps{
 		Device:   dev,
 		DiskSeq:  info["DISKSEQ"],
@@ -579,8 +574,8 @@ func PropsFromMap(dev string, info map[string]string) model.DriveProps {
 	}
 }
 
-// ParseKeyValue parses KEY=VALUE lines (used for both udevadm and blkid -o export).
-func ParseKeyValue(out string) map[string]string {
+// parseKeyValue parses KEY=VALUE lines (used for both udevadm and blkid -o export).
+func parseKeyValue(out string) map[string]string {
 	res := make(map[string]string)
 	for _, line := range strings.Split(out, "\n") {
 		k, v, ok := strings.Cut(strings.TrimSpace(line), "=")
@@ -593,14 +588,14 @@ func ParseKeyValue(out string) map[string]string {
 
 func (m *LinuxManager) udevMedia(ctx context.Context, dev string) model.DriveProps {
 	if m.udevPropsFn != nil {
-		return PropsFromMap(dev, m.udevPropsFn(ctx, dev))
+		return propsFromMap(dev, m.udevPropsFn(ctx, dev))
 	}
 	cmd := exec.CommandContext(ctx, "udevadm", "info", "--query=property", "--name", dev)
 	out, err := cmd.Output()
 	if err != nil {
 		return model.DriveProps{Device: dev}
 	}
-	return PropsFromMap(dev, ParseKeyValue(string(out)))
+	return propsFromMap(dev, parseKeyValue(string(out)))
 }
 
 func applyDVDHint(props *model.DriveProps, udev model.DriveProps) {
@@ -614,10 +609,10 @@ func applyDVDHint(props *model.DriveProps, udev model.DriveProps) {
 func (m *LinuxManager) directProbe(ctx context.Context, dev string) (model.DriveProps, int, error) {
 	statusFn := m.driveStatus
 	if statusFn == nil {
-		statusFn = m.DriveStatus
+		statusFn = driveStatus
 	}
 	status, err := statusFn(dev)
-	if err != nil || status != StatusDiscOK {
+	if err != nil || status != statusDiscOK {
 		return model.DriveProps{}, status, err
 	}
 	if err := ctx.Err(); err != nil {
@@ -631,7 +626,7 @@ func (m *LinuxManager) directProbe(ctx context.Context, dev string) (model.Drive
 	if err != nil {
 		return model.DriveProps{}, status, fmt.Errorf("blkid: %w", err)
 	}
-	return PropsFromMap(dev, info), status, nil
+	return propsFromMap(dev, info), status, nil
 }
 
 func blkidProps(ctx context.Context, dev string) (map[string]string, error) {
@@ -640,7 +635,7 @@ func blkidProps(ctx context.Context, dev string) (map[string]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	parsed := ParseKeyValue(string(out))
+	parsed := parseKeyValue(string(out))
 	if len(parsed) == 0 {
 		return nil, nil
 	}
@@ -670,22 +665,12 @@ func readSector16(dev string) ([]byte, error) {
 	return buf, err
 }
 
-// ReadISO9660VolumeSet extracts the 128-byte Volume Set Identifier from sector 16.
-// Many TV DVDs embed season/disc tags here (e.g. "S5_D2_R0") even when the UDF label omits them.
-func ReadISO9660VolumeSet(dev string) (string, error) {
-	buf, err := readSector16(dev)
-	if err != nil {
-		return "", err
-	}
-	return ParseISO9660VolumeSet(buf), nil
-}
-
-// ParseISO9660VolumeSet parses the Volume Set ID from a 2048-byte Primary Volume Descriptor.
-func ParseISO9660VolumeSet(pvd []byte) string {
+// parseISO9660VolumeSet parses the Volume Set ID from a 2048-byte Primary Volume Descriptor.
+func parseISO9660VolumeSet(pvd []byte) string {
 	if len(pvd) < 318 || !isISO9660PVD(pvd) {
 		return ""
 	}
-	return strings.Trim(model.Clean(string(pvd[190:318])), " \x00")
+	return model.Clean(string(pvd[190:318]))
 }
 
 func usableUUID(uuid string) bool {
@@ -699,7 +684,7 @@ func (m *LinuxManager) RefreshAfterEvent(ctx context.Context, dev, oldSeq, oldUU
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	cur, _ := m.DiskSeq(dev)
+	cur, _ := m.diskSeq(dev)
 	if oldSeq != "" && cur == oldSeq && m.kernelEventPollingEnabled(dev) {
 		return nil, ctx.Err()
 	}
@@ -713,8 +698,8 @@ func (m *LinuxManager) RefreshAfterEvent(ctx context.Context, dev, oldSeq, oldUU
 	var lastErr error
 	for attempt := 0; attempt < 16; attempt++ {
 		if attempt > 0 {
-			if m.Sleep != nil {
-				m.Sleep(time.Second)
+			if m.sleep != nil {
+				m.sleep(time.Second)
 			} else {
 				select {
 				case <-ctx.Done():
@@ -722,7 +707,7 @@ func (m *LinuxManager) RefreshAfterEvent(ctx context.Context, dev, oldSeq, oldUU
 				case <-time.After(time.Second):
 				}
 			}
-			cur, _ = m.DiskSeq(dev)
+			cur, _ = m.diskSeq(dev)
 		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -747,7 +732,7 @@ func (m *LinuxManager) RefreshAfterEvent(ctx context.Context, dev, oldSeq, oldUU
 			m.readVolume(&entry)
 			props = entry.props
 		}
-		after, _ := m.DiskSeq(dev)
+		after, _ := m.diskSeq(dev)
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
@@ -790,14 +775,6 @@ func (m *LinuxManager) Eject(ctx context.Context, dev string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	f, err := os.OpenFile(dev, os.O_RDONLY|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), cdromEject, 0)
-	if errno != 0 {
-		return errno
-	}
-	return nil
+	_, err := cdromIoctl(dev, cdromEject)
+	return err
 }

@@ -195,7 +195,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	dm := drive.NewLinuxManager()
+	dm := &drive.LinuxManager{}
 	mk := &makemkv.ExecRunner{ConfigDir: mkvCfgDir}
 	cat := catalog.NewCompositeClient(
 		catalog.NewTheDiscDBClient(cfg.cacheDir),

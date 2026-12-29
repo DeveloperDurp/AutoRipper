@@ -12,12 +12,12 @@ import (
 func TestDecodeDVDTimeTicks(t *testing.T) {
 	// 00:01:02.15 @ 30fps (bits 7:6 = 0b11) -> 62*90000 + 15*3000 = 5625000 ticks
 	ntsc := []byte{0x00, 0x01, 0x02, 0xC0 | 0x15}
-	if got := DecodeDVDTimeTicks(ntsc); got != 5625000 {
+	if got := decodeDVDTimeTicks(ntsc); got != 5625000 {
 		t.Fatalf("NTSC ticks = %d, want 5625000", got)
 	}
 	// 00:00:10.10 @ 25fps (bits 7:6 = 0b01) -> 10*90000 + 10*3600 = 936000 ticks
 	pal := []byte{0x00, 0x00, 0x10, 0x40 | 0x10}
-	if got := DecodeDVDTimeTicks(pal); got != 936000 {
+	if got := decodeDVDTimeTicks(pal); got != 936000 {
 		t.Fatalf("PAL ticks = %d, want 936000", got)
 	}
 }
@@ -123,14 +123,14 @@ func syntheticIFO() ([]byte, []byte) {
 
 func TestParseTitlesSyntheticIFO(t *testing.T) {
 	vmg, vts := syntheticIFO()
-	titles, err := ParseTitles(vmg, func(n int) ([]byte, error) {
+	titles, err := parseTitles(vmg, func(n int) ([]byte, error) {
 		if n != 1 {
 			t.Fatalf("requested VTS %d, want 1", n)
 		}
 		return vts, nil
 	})
 	if err != nil {
-		t.Fatalf("ParseTitles error: %v", err)
+		t.Fatalf("parseTitles error: %v", err)
 	}
 	if len(titles) != 1 {
 		t.Fatalf("got %d titles, want 1", len(titles))
@@ -189,7 +189,7 @@ func TestParseTitlesRejectsInvalidTables(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			vmg, vts := syntheticIFO()
 			corrupt(vmg, vts)
-			if titles, err := ParseTitles(vmg, func(int) ([]byte, error) { return vts, nil }); err == nil || titles != nil {
+			if titles, err := parseTitles(vmg, func(int) ([]byte, error) { return vts, nil }); err == nil || titles != nil {
 				t.Fatalf("expected invalid table error, got %+v, %v", titles, err)
 			}
 		})
@@ -204,7 +204,7 @@ func TestParseTitlesAdjacentPGCTables(t *testing.T) {
 		binary.BigEndian.PutUint16(pgc[0xE8:], 0x100)
 		binary.BigEndian.PutUint16(pgc[0xE6:], mapOff)
 		pgc[mapOff], pgc[mapOff+1] = 1, 2
-		titles, err := ParseTitles(vmg, func(int) ([]byte, error) { return vts, nil })
+		titles, err := parseTitles(vmg, func(int) ([]byte, error) { return vts, nil })
 		if err != nil || len(titles) != 1 || titles[0].Seconds != 1290 || titles[0].CellSig != "vts01:10-20,21-40" {
 			t.Fatalf("adjacent program map at %#x: got %+v, %v", mapOff, titles, err)
 		}
@@ -221,7 +221,7 @@ func TestParseTitlesRejectsPGCInAdjacentTable(t *testing.T) {
 	binary.BigEndian.PutUint16(pgc[0xE8:], sectorSize)
 	for _, last := range []uint32{0, sectorSize + 16 + 48 - 1} {
 		binary.BigEndian.PutUint32(pgcit[4:], last)
-		if titles, err := ParseTitles(vmg, func(int) ([]byte, error) { return vts, nil }); err == nil || titles != nil {
+		if titles, err := parseTitles(vmg, func(int) ([]byte, error) { return vts, nil }); err == nil || titles != nil {
 			t.Errorf("PGCIT last byte %d: got %+v, %v", last, titles, err)
 		}
 	}
@@ -241,7 +241,7 @@ func TestParseTitlesPGCBounds(t *testing.T) {
 	binary.BigEndian.PutUint32(table[28:], first)
 	vts[sectorSize+13], vts[sectorSize+17] = 2, 2
 	load := func(int) ([]byte, error) { return vts, nil }
-	if titles, err := ParseTitles(vmg, load); err != nil || len(titles) != 1 || titles[0].Seconds != 1290 {
+	if titles, err := parseTitles(vmg, load); err != nil || len(titles) != 1 || titles[0].Seconds != 1290 {
 		t.Fatalf("expected valid shared PGC, got %+v, %v", titles, err)
 	}
 
@@ -260,7 +260,7 @@ func TestParseTitlesPGCBounds(t *testing.T) {
 			original := binary.BigEndian.Uint16(pgc[tc.field:])
 			copy(pgc[tc.offset:], pgc[original:original+48])
 			binary.BigEndian.PutUint16(pgc[tc.field:], uint16(tc.offset))
-			titles, err := ParseTitles(vmg, func(int) ([]byte, error) { return data, nil })
+			titles, err := parseTitles(vmg, func(int) ([]byte, error) { return data, nil })
 			if err == nil || titles != nil {
 				t.Fatalf("expected invalid PGC offset, got %+v, %v", titles, err)
 			}
@@ -285,7 +285,7 @@ func TestParseTitlesSharedVTS(t *testing.T) {
 		loads++
 		return vts, nil
 	}
-	titles, err := ParseTitles(vmg, load)
+	titles, err := parseTitles(vmg, load)
 	if err != nil || len(titles) != 2 || !slices.Equal(Layout(titles).Aliases[AliasKey(titles[0])], []int{1, 2}) {
 		t.Fatalf("expected both physical aliases, got %+v, %v", titles, err)
 	}
@@ -293,7 +293,7 @@ func TestParseTitlesSharedVTS(t *testing.T) {
 		t.Fatalf("loaded shared VTS %d times, want once", loads)
 	}
 	ptt[7] = 19 // First title's end pointer now extends past the table.
-	if titles, err := ParseTitles(vmg, load); err == nil || titles != nil {
+	if titles, err := parseTitles(vmg, load); err == nil || titles != nil {
 		t.Fatalf("expected PTT bounds error, got %+v, %v", titles, err)
 	}
 }
@@ -305,7 +305,7 @@ func TestParseTitlesRejectsIncompleteTitleSet(t *testing.T) {
 	second := sectorSize + 8 + 12
 	vmg[second+6], vmg[second+7] = 2, 1
 	readErr := errors.New("VTS unavailable")
-	titles, err := ParseTitles(vmg, func(n int) ([]byte, error) {
+	titles, err := parseTitles(vmg, func(n int) ([]byte, error) {
 		if n == 2 {
 			return nil, readErr
 		}
@@ -316,17 +316,17 @@ func TestParseTitlesRejectsIncompleteTitleSet(t *testing.T) {
 	}
 
 	load := func(int) ([]byte, error) { return vts, nil }
-	if titles, err := ParseTitles(vmg[:second+11], load); err == nil || titles != nil {
+	if titles, err := parseTitles(vmg[:second+11], load); err == nil || titles != nil {
 		t.Fatalf("expected truncated title table error, got %+v, %v", titles, err)
 	}
 	for _, ttn := range []byte{0, 2} { // VTS 2 contains only title 1.
 		vmg[second+7] = ttn
-		if titles, err := ParseTitles(vmg, load); err == nil || titles != nil {
+		if titles, err := parseTitles(vmg, load); err == nil || titles != nil {
 			t.Fatalf("expected invalid VTS_TTN %d, got %+v, %v", ttn, titles, err)
 		}
 	}
 	vmg[second+7], vmg[second+3] = 1, 3
-	if titles, err := ParseTitles(vmg, load); err == nil || titles != nil {
+	if titles, err := parseTitles(vmg, load); err == nil || titles != nil {
 		t.Fatalf("expected chapter count mismatch, got %+v, %v", titles, err)
 	}
 }
@@ -350,7 +350,7 @@ func TestParseTitlesMalformedPTTNoPanic(t *testing.T) {
 	binary.BigEndian.PutUint32(vts[sectorSize+4:], sectorSize-1)
 	vts = vts[:2*sectorSize+16]
 
-	if _, err := ParseTitles(vmg, func(int) ([]byte, error) { return vts, nil }); err == nil {
+	if _, err := parseTitles(vmg, func(int) ([]byte, error) { return vts, nil }); err == nil {
 		t.Fatal("expected error for malformed/truncated PTT table")
 	}
 }
@@ -399,9 +399,9 @@ func TestParseTitlesMultiProgramAndMultiAngle(t *testing.T) {
 	// Cell 3: Normal cell in PG 2 (00:10:00.00) -> must be included in chapter 1!
 	copy(vts[p+0x120+48+4:p+0x120+48+8], []byte{0x00, 0x10, 0x00, 0xC0})
 
-	titles, err := ParseTitles(vmg, func(int) ([]byte, error) { return vts, nil })
+	titles, err := parseTitles(vmg, func(int) ([]byte, error) { return vts, nil })
 	if err != nil {
-		t.Fatalf("ParseTitles error: %v", err)
+		t.Fatalf("parseTitles error: %v", err)
 	}
 	// Expected total: 5m + 10m = 15m = 900s (not 20m = 1200s and not 5m = 300s).
 	if len(titles) != 1 || titles[0].Seconds != 900 {

@@ -217,29 +217,22 @@ func publishWithHooks(
 		return err
 	}
 
-	err = linkFn(atFDCWD, source, parentFD, baseName)
-	if err == nil {
-		return nil
-	}
-	if !errors.Is(err, syscall.EXDEV) && !isLinkUnsupported(err) {
-		return err
-	}
-
-	// Same filesystem without hard-link support: try kernel-atomic RENAME_NOREPLACE anchored to parentFD.
-	if isLinkUnsupported(err) {
+	commit := func(srcDirFD int, srcPath string) (renamed bool, err error) {
+		err = linkFn(srcDirFD, srcPath, parentFD, baseName)
+		if err == nil || !isLinkUnsupported(err) {
+			return false, err
+		}
 		if err := ctx.Err(); err != nil {
-			return err
+			return false, err
 		}
-		renErr := renameNoReplaceFn(atFDCWD, source, parentFD, baseName)
-		if renErr == nil {
-			return nil
+		err = renameNoReplaceFn(srcDirFD, srcPath, parentFD, baseName)
+		if isRenameNoReplaceUnsupported(err) {
+			return false, fmt.Errorf("destination filesystem does not support atomic non-overwriting publish (neither hard-link nor RENAME_NOREPLACE): %w", err)
 		}
-		if isRenameNoReplaceUnsupported(renErr) {
-			return fmt.Errorf("destination filesystem does not support atomic non-overwriting publish (neither hard-link nor RENAME_NOREPLACE): %w", renErr)
-		}
-		if !errors.Is(renErr, syscall.EXDEV) {
-			return renErr
-		}
+		return err == nil, err
+	}
+	if _, err := commit(atFDCWD, source); !errors.Is(err, syscall.EXDEV) {
+		return err
 	}
 
 	// Cross-filesystem move: stage copy directly inside parentFD using an exclusive temp file,
@@ -267,24 +260,7 @@ func publishWithHooks(
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	err = linkFn(parentFD, tmpName, parentFD, baseName)
-	if err == nil {
-		return nil
-	}
-	if isLinkUnsupported(err) {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		renErr := renameNoReplaceFn(parentFD, tmpName, parentFD, baseName)
-		if renErr == nil {
-			renamed = true // tmpName moved to baseName
-			return nil
-		}
-		if isRenameNoReplaceUnsupported(renErr) {
-			return fmt.Errorf("destination filesystem does not support atomic non-overwriting publish (neither hard-link nor RENAME_NOREPLACE): %w", renErr)
-		}
-		return renErr
-	}
+	renamed, err = commit(parentFD, tmpName)
 	return err
 }
 
@@ -355,21 +331,16 @@ func DestinationExists(rootDir, rel string) (bool, error) {
 }
 
 func checkParents(root *os.Root, rel string, create bool) error {
-	parent := filepath.Clean(filepath.Dir(rel))
-	if parent == "." || parent == "" {
+	parent := filepath.Dir(rel)
+	if parent == "." {
 		return nil
 	}
-	parts := strings.Split(parent, string(filepath.Separator))
 	cur := ""
-	for _, p := range parts {
-		if p == "" || p == "." {
+	for p := range strings.SplitSeq(parent, string(filepath.Separator)) {
+		if p == "" {
 			continue
 		}
-		if cur == "" {
-			cur = p
-		} else {
-			cur = filepath.Join(cur, p)
-		}
+		cur = filepath.Join(cur, p)
 		info, err := root.Lstat(cur)
 		if err == nil {
 			if info.Mode()&os.ModeSymlink != 0 {
@@ -456,11 +427,11 @@ func (FFProbeVerifier) Verify(ctx context.Context, path string, title model.Titl
 	if err != nil {
 		return fmt.Errorf("ffprobe failed: %w", err)
 	}
-	return VerifyFFProbeJSON(out, title)
+	return verifyFFProbeJSON(out, title)
 }
 
-// VerifyFFProbeJSON validates ffprobe JSON output against expected duration and DVD chapters.
-func VerifyFFProbeJSON(raw []byte, title model.Title) error {
+// verifyFFProbeJSON validates ffprobe JSON output against expected duration and DVD chapters.
+func verifyFFProbeJSON(raw []byte, title model.Title) error {
 	var info ffprobeOutput
 	if err := json.Unmarshal(raw, &info); err != nil {
 		return fmt.Errorf("parse ffprobe JSON: %w", err)

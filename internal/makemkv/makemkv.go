@@ -38,25 +38,28 @@ type Runner interface {
 
 // ExecRunner invokes native `makemkvcon` (or Flatpak fallback if absent).
 type ExecRunner struct {
-	Command   []string // Optional override; auto-detected if empty.
+	command   []string // Optional override; auto-detected if empty.
 	ConfigDir string   // Optional MakeMKV config dir (e.g. /config/.MakeMKV); adjusts HOME if needed.
 }
 
-func (r *ExecRunner) applyConfigEnv(cmd *exec.Cmd) error {
-	if strings.TrimSpace(r.ConfigDir) == "" {
-		return nil
+func (r *ExecRunner) buildCmd(ctx context.Context, extraArgs ...string) (*exec.Cmd, error) {
+	base := r.baseCmd()
+	args := append(base[1:], extraArgs...)
+	cmd := exec.CommandContext(ctx, base[0], args...)
+	configureProcessGroup(cmd)
+	if strings.TrimSpace(r.ConfigDir) != "" {
+		_, parent, err := resolveSettingsDir(r.ConfigDir)
+		if err != nil {
+			return nil, err
+		}
+		cmd.Env = append(cmd.Environ(), "HOME="+parent)
 	}
-	_, parent, err := ResolveSettingsDir(r.ConfigDir)
-	if err != nil {
-		return err
-	}
-	cmd.Env = append(cmd.Environ(), "HOME="+parent)
-	return nil
+	return cmd, nil
 }
 
 func (r *ExecRunner) baseCmd() []string {
-	if len(r.Command) > 0 {
-		return append([]string(nil), r.Command...)
+	if len(r.command) > 0 {
+		return append([]string(nil), r.command...)
 	}
 	if bin, err := exec.LookPath("makemkvcon"); err == nil {
 		return []string{bin}
@@ -68,11 +71,8 @@ func (r *ExecRunner) Info(ctx context.Context, dev string) (InfoResult, error) {
 	const infoTimeout = 5 * time.Minute
 	ctx, cancel := context.WithTimeout(ctx, infoTimeout)
 	defer cancel()
-	base := r.baseCmd()
-	args := append(base[1:], "-r", "--noscan", "--minlength=0", "info", "dev:"+dev)
-	cmd := exec.CommandContext(ctx, base[0], args...)
-	configureProcessGroup(cmd)
-	if err := r.applyConfigEnv(cmd); err != nil {
+	cmd, err := r.buildCmd(ctx, "-r", "--noscan", "--minlength=0", "info", "dev:"+dev)
+	if err != nil {
 		return InfoResult{}, err
 	}
 	out, err := cmd.CombinedOutput()
@@ -82,18 +82,15 @@ func (r *ExecRunner) Info(ctx context.Context, dev string) (InfoResult, error) {
 		}
 		return InfoResult{}, fmt.Errorf("MakeMKV info failed: %w: %s", err, tailMessages(string(out), 400))
 	}
-	return ParseRobot(string(out))
+	return parseRobot(string(out))
 }
 
 func (r *ExecRunner) ExtractMKV(ctx context.Context, dev string, titleIndex int, stagingDir string, onProgress ProgressFunc) (string, error) {
-	base := r.baseCmd()
-	args := append(base[1:],
+	cmd, err := r.buildCmd(ctx,
 		"-r", "--progress=-same", "--noscan", "--minlength=0",
 		"mkv", "dev:"+dev, strconv.Itoa(titleIndex), stagingDir,
 	)
-	cmd := exec.CommandContext(ctx, base[0], args...)
-	configureProcessGroup(cmd)
-	if err := r.applyConfigEnv(cmd); err != nil {
+	if err != nil {
 		return "", err
 	}
 	stdout, err := cmd.StdoutPipe()
@@ -116,9 +113,9 @@ func (r *ExecRunner) ExtractMKV(ctx context.Context, dev string, titleIndex int,
 		if onProgress == nil {
 			continue
 		}
-		if cur, tot, ok := ParsePRGV(line); ok {
+		if cur, tot, ok := parsePRGV(line); ok {
 			onProgress(cur, tot, lastMsg)
-		} else if msg, ok := ParsePRGT(line); ok {
+		} else if msg, ok := parsePRGT(line); ok {
 			lastMsg = msg
 		}
 	}
@@ -137,8 +134,8 @@ func (r *ExecRunner) ExtractMKV(ctx context.Context, dev string, titleIndex int,
 	return text, nil
 }
 
-// ParsePRGV parses `PRGV:current,total,max` into percentages (0..100).
-func ParsePRGV(line string) (currentPct, totalPct float64, ok bool) {
+// parsePRGV parses `PRGV:current,total,max` into percentages (0..100).
+func parsePRGV(line string) (currentPct, totalPct float64, ok bool) {
 	rest, found := strings.CutPrefix(line, "PRGV:")
 	if !found {
 		return 0, 0, false
@@ -160,8 +157,8 @@ func ParsePRGV(line string) (currentPct, totalPct float64, ok bool) {
 	return clampPct(cur / maxVal * 100), clampPct(tot / maxVal * 100), true
 }
 
-// ParsePRGT parses `PRGT:code,id,"name"` into the human-readable phase string.
-func ParsePRGT(line string) (string, bool) {
+// parsePRGT parses `PRGT:code,id,"name"` into the human-readable phase string.
+func parsePRGT(line string) (string, bool) {
 	rest, found := strings.CutPrefix(line, "PRGT:")
 	if !found {
 		return "", false
@@ -185,8 +182,8 @@ func clampPct(v float64) float64 {
 
 var hex40Re = regexp.MustCompile(`^[0-9a-fA-F]{40}$`)
 
-// ParseRobot parses MakeMKV `-r` robot output, preserving sparse title IDs and warnings.
-func ParseRobot(text string) (InfoResult, error) {
+// parseRobot parses MakeMKV `-r` robot output, preserving sparse title IDs and warnings.
+func parseRobot(text string) (InfoResult, error) {
 	disc := make(map[string]string)
 	fields := make(map[int]map[string]string)
 	warnSet := make(map[string]bool)

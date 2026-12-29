@@ -21,9 +21,9 @@ TINFO:4,26,0,"1156"
 TINFO:7,8,0,"1"
 TINFO:15,9,0,"1:23:45"
 `
-	res, err := ParseRobot(raw)
+	res, err := parseRobot(raw)
 	if err != nil {
-		t.Fatalf("ParseRobot error: %v", err)
+		t.Fatalf("parseRobot error: %v", err)
 	}
 	if res.Label != "House of the Dragon, The Complete Third Season: Disc 1" {
 		t.Fatalf("unexpected label: %q", res.Label)
@@ -55,7 +55,7 @@ TINFO:0,9,0,"0:20:00"
 		`CINFO:61,0,"invalid"`: strings.Repeat("A", 40),
 		"":                     strings.Repeat("A", 40),
 	} {
-		got, err := ParseRobot(raw + id)
+		got, err := parseRobot(raw + id)
 		if err != nil || got.GlobalDiscID != want {
 			t.Errorf("with %q got ID %q, %v, want %q", id, got.GlobalDiscID, err, want)
 		}
@@ -63,22 +63,22 @@ TINFO:0,9,0,"0:20:00"
 }
 
 func TestParseProgress(t *testing.T) {
-	cur, tot, ok := ParsePRGV("PRGV:32768,16384,65536")
+	cur, tot, ok := parsePRGV("PRGV:32768,16384,65536")
 	if !ok || cur != 50 || tot != 25 {
-		t.Fatalf("ParsePRGV = (%v, %v, %v), want (50, 25, true)", cur, tot, ok)
+		t.Fatalf("parsePRGV = (%v, %v, %v), want (50, 25, true)", cur, tot, ok)
 	}
 	for _, line := range []string{
 		"PRGV:NaN,1,2", "PRGV:1,NaN,2", "PRGV:1,2,NaN",
 		"PRGV:-Inf,1,2", "PRGV:1,Inf,2", "PRGV:1,2,+Inf",
 		"PRGV:1,2", "PRGV:1,2,0",
 	} {
-		if _, _, ok := ParsePRGV(line); ok {
+		if _, _, ok := parsePRGV(line); ok {
 			t.Errorf("accepted invalid progress %q", line)
 		}
 	}
-	msg, ok := ParsePRGT(`PRGT:5024,0,"Saving to MKV file"`)
+	msg, ok := parsePRGT(`PRGT:5024,0,"Saving to MKV file"`)
 	if !ok || msg != "Saving to MKV file" {
-		t.Fatalf("ParsePRGT = (%q, %v)", msg, ok)
+		t.Fatalf("parsePRGT = (%q, %v)", msg, ok)
 	}
 }
 
