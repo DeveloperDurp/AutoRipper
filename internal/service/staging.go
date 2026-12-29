@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -228,15 +229,16 @@ func (s *Service) overlapsConfiguredRoot(candidate string, candInfo os.FileInfo)
 		if dir == "" {
 			continue
 		}
-		for _, root := range [2]string{absClean(dir), canonicalRootDir(dir)} {
+		for _, root := range slices.Compact([]string{absClean(dir), canonicalRootDir(dir)}) {
 			for _, cand := range cands {
 				if rel, err := filepath.Rel(cand, root); err == nil && (rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))) {
 					return true
 				}
 			}
-		}
-		if candInfo != nil {
-			for cur := absClean(dir); ; {
+			if candInfo == nil {
+				continue
+			}
+			for cur := root; ; {
 				if ri, err := os.Stat(cur); err == nil && os.SameFile(candInfo, ri) {
 					return true
 				}
@@ -300,7 +302,7 @@ func (s *Service) cleanupStaging(path string, releaseLock func(), id stagingIden
 	}
 	key := canonicalStagingPath(path)
 	err := s.removeStaging(key, id, true)
-	s.setActiveStaging(key, false)
+	s.setActiveStaging(path, false)
 	if err != nil {
 		if !isNonTransientCleanupErr(err) {
 			s.retryStaleStaging.Store(true)

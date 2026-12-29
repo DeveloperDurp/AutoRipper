@@ -164,6 +164,27 @@ func TestConfiguredRootInodeAlias(t *testing.T) {
 	if svc.overlapsConfiguredRoot(candidate, other) || !svc.overlapsConfiguredRoot(candidate, alias) {
 		t.Fatal("expected only the configured ancestor inode to match")
 	}
+	// The symlink points below the bind mount, hiding its inode from the lexical walk.
+	library := filepath.Join(parent, "library")
+	mustMkdir(t, library)
+	svc.cfg.OutputDir = filepath.Join(t.TempDir(), "link")
+	requireStagingSetup(t, os.Symlink(library, svc.cfg.OutputDir))
+	if svc.overlapsConfiguredRoot(candidate, other) || !svc.overlapsConfiguredRoot(candidate, alias) {
+		t.Fatal("missed the ancestor of a symlink target")
+	}
+}
+
+func TestCleanupReleasesOriginalStagingKey(t *testing.T) {
+	parent := filepath.Join(t.TempDir(), "staging")
+	mustMkdir(t, parent)
+	svc := &Service{removeStagingFn: func(string) error { return nil }}
+	path := svc.setActiveStaging(filepath.Join(parent, ".disc-rip-123"), true)
+	requireStagingSetup(t, os.Rename(parent, parent+"-old"))
+	requireStagingSetup(t, os.Symlink(t.TempDir(), parent))
+	svc.cleanupStaging(path, nil, stagingIdentity{})
+	if len(svc.activeStaging) != 0 {
+		t.Fatalf("retained active staging key: %v", svc.activeStaging)
+	}
 }
 
 func awaitStaging[T any](t *testing.T, ch <-chan T) T {

@@ -345,7 +345,7 @@ func TestStateEncodingFailure(t *testing.T) {
 }
 
 type brokenStream struct {
-	*httptest.ResponseRecorder
+	http.ResponseWriter
 	failWrite bool
 	writes    int
 	flushes   int
@@ -356,7 +356,7 @@ func (w *brokenStream) Write(b []byte) (int, error) {
 	if w.failWrite {
 		return 0, io.ErrClosedPipe
 	}
-	return w.ResponseRecorder.Write(b)
+	return w.ResponseWriter.Write(b)
 }
 
 func (w *brokenStream) FlushError() error {
@@ -371,12 +371,25 @@ func TestEventsStopOnDeliveryFailure(t *testing.T) {
 		flushes   int
 	}{{true, 0}, {false, 1}} {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		w := &brokenStream{ResponseRecorder: httptest.NewRecorder(), failWrite: tc.failWrite}
+		w := &brokenStream{ResponseWriter: httptest.NewRecorder(), failWrite: tc.failWrite}
 		srv.ServeHTTP(w, httptest.NewRequestWithContext(ctx, "GET", "http://localhost/api/events", nil))
 		if ctx.Err() != nil || w.writes != 1 || w.flushes != tc.flushes {
 			t.Errorf("failWrite=%v: writes=%d flushes=%d context=%v", tc.failWrite, w.writes, w.flushes, ctx.Err())
 		}
 		cancel()
+	}
+}
+
+type wrappedWriter struct{ http.ResponseWriter }
+
+func (w wrappedWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func TestEventsRejectUnsupportedWriter(t *testing.T) {
+	srv := NewServer(testService(t, "", stubMKV{}))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(wrappedWriter{struct{ http.ResponseWriter }{rec}}, httptest.NewRequest("GET", "http://localhost/api/events", nil))
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("unsupported stream: %d", rec.Code)
 	}
 }
 
@@ -386,7 +399,7 @@ func TestEventStream(t *testing.T) {
 	done := make(chan struct{})
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer close(done)
-		srv.ServeHTTP(w, r)
+		srv.ServeHTTP(wrappedWriter{wrappedWriter{w}}, r)
 	}))
 	defer ts.Close()
 	defer svc.BeginShutdown()
@@ -451,5 +464,23 @@ func TestBonusPreviewChecksEditedDestination(t *testing.T) {
 			preview.Path != name+"/Deleted Scenes/Opening.mkv" || preview.Exists != (name == "New Name") {
 			t.Fatalf("preview for %q: %d %s", name, rec.Code, rec.Body)
 		}
+	}
+}
+
+func TestBonusPreviewRejectsUnsafeDestinations(t *testing.T) {
+	svc := testService(t, "", stubMKV{})
+	srv := NewServer(svc)
+	root := svc.State().OutputDir
+	if err := os.MkdirAll(filepath.Join(root, "Movie", "Deleted Scenes", "Opening.mkv"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("Movie/Deleted Scenes", filepath.Join(root, "Alias")); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"Movie", "Alias"} {
+		body, _ := json.Marshal(model.ExtractItem{Kind: "DeletedScene", Media: name, EpisodeTitle: "Opening"})
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, postRequest("/api/preview-path", string(body)))
+		checkJSON(t, rec, http.StatusInternalServerError, map[string]string{"error": "cannot check bonus destination"})
 	}
 }

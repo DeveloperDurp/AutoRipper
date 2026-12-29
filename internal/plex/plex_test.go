@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -58,7 +59,50 @@ func TestSafeJoinPreventsTraversal(t *testing.T) {
 	}
 }
 
+func TestSafeJoinLocalNames(t *testing.T) {
+	root := t.TempDir()
+	for _, rel := range []string{filepath.Join(root, "absolute.mkv"), ".", "a/..", "a/../../escape.mkv"} {
+		if dest, err := SafeJoin(root, rel); err == nil {
+			t.Errorf("accepted %q as %q", rel, dest)
+		}
+	}
+	if dest, err := SafeJoin(root, "..bonus.mkv"); err != nil || dest != filepath.Join(root, "..bonus.mkv") {
+		t.Fatalf("dot-prefixed name: %q, %v", dest, err)
+	}
+}
+
+func TestPublishValidatesBeforeWriting(t *testing.T) {
+	src := filepath.Join(t.TempDir(), "src.mkv")
+	if err := os.WriteFile(src, []byte("new"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, rel := range []string{"/Movie/Movie.mkv", "Movie/Movie.mkv/", "Movie/.", "Movie/sub/..", "../escape"} {
+		root := filepath.Join(t.TempDir(), "out")
+		if err := PublishContext(t.Context(), root, src, rel); err == nil {
+			t.Errorf("accepted %q", rel)
+		}
+		if _, err := os.Stat(root); !os.IsNotExist(err) {
+			t.Errorf("%q touched the output directory: %v", rel, err)
+		}
+	}
+	link := func(int, string, int, string) error {
+		t.Fatal("attempted to link an existing destination")
+		return nil
+	}
+	if err := publishWithHooks(t.Context(), filepath.Dir(src), src, "absent/../src.mkv", link, renameAtNoReplace); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("unclean existing path: %v", err)
+	}
+}
+
+func requireLinuxPublish(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS != "linux" {
+		t.Skip("atomic publication requires Linux")
+	}
+}
+
 func TestPublishDoesNotOverwrite(t *testing.T) {
+	requireLinuxPublish(t)
 	dir := t.TempDir()
 	src := filepath.Join(dir, "src.mkv")
 	rel := filepath.Join("Show", "Season 01", "ep.mkv")
@@ -74,6 +118,7 @@ func TestPublishDoesNotOverwrite(t *testing.T) {
 }
 
 func TestPublishFallbackWhenHardLinkUnsupported(t *testing.T) {
+	requireLinuxPublish(t)
 	// 1. Hard link unsupported -> atomic RENAME_NOREPLACE publishes.
 	for _, simErr := range []error{syscall.EOPNOTSUPP, syscall.EPERM} {
 		root := t.TempDir()
@@ -212,6 +257,7 @@ func TestPublishRejectsSymlinkParentEscape(t *testing.T) {
 }
 
 func TestPublishAnchoredAgainstConcurrentParentSymlinkSwap(t *testing.T) {
+	requireLinuxPublish(t)
 	for _, mode := range []string{"renameat2", "exdev_staging"} {
 		root := t.TempDir()
 		outside := t.TempDir()
@@ -326,6 +372,7 @@ func TestVerifyFFProbeJSON(t *testing.T) {
 }
 
 func TestPublishWarnsOnStagingUnlinkFailure(t *testing.T) {
+	requireLinuxPublish(t)
 	var output bytes.Buffer
 	defer log.SetOutput(log.Writer())
 	log.SetOutput(&output)

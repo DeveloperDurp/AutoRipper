@@ -139,6 +139,11 @@ func New(cfg Config, dm drive.Manager, mk makemkv.Runner, cat catalog.Client, ve
 	return s
 }
 
+// OutputDir returns the configured destination for published media.
+func (s *Service) OutputDir() string {
+	return s.cfg.OutputDir
+}
+
 // Version returns the configured application version string.
 func (s *Service) Version() string {
 	return s.cfg.Version

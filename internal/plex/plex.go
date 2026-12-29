@@ -124,22 +124,21 @@ func RelativePath(kind, media, season, episode, episodeTitle string) (string, er
 	}
 }
 
-// SafeJoin joins root + rel and guarantees the destination stays strictly inside root.
-func SafeJoin(root, rel string) (string, error) {
-	absRoot, err := filepath.Abs(root)
-	if err != nil {
-		return "", err
-	}
-	dest := filepath.Join(absRoot, rel)
-	absDest, err := filepath.Abs(dest)
-	if err != nil {
-		return "", err
-	}
-	relCheck, err := filepath.Rel(absRoot, absDest)
-	if err != nil || relCheck == "." || strings.HasPrefix(relCheck, "..") {
+func cleanDestination(rel string) (string, error) {
+	clean := filepath.Clean(rel)
+	if !filepath.IsLocal(rel) || clean == "." {
 		return "", fmt.Errorf("destination outside output folder: %s", rel)
 	}
-	return absDest, nil
+	return clean, nil
+}
+
+// SafeJoin joins root + rel and guarantees the destination stays strictly inside root.
+func SafeJoin(root, rel string) (string, error) {
+	rel, err := cleanDestination(rel)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Abs(filepath.Join(root, rel))
 }
 
 // PublishContext publishes source to rootDir/rel without ever overwriting an existing file
@@ -162,6 +161,14 @@ func publishWithHooks(
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	_, baseName := filepath.Split(rel)
+	if baseName == "" || baseName == "." || baseName == ".." {
+		return fmt.Errorf("invalid destination filename %q", rel)
+	}
+	rel, err := cleanDestination(rel)
+	if err != nil {
+		return err
+	}
 	absRoot, err := filepath.Abs(rootDir)
 	if err != nil {
 		return err
@@ -173,9 +180,6 @@ func publishWithHooks(
 	if err != nil {
 		return err
 	}
-	if _, err := SafeJoin(realRoot, rel); err != nil {
-		return err
-	}
 	root, err := os.OpenRoot(realRoot)
 	if err != nil {
 		return err
@@ -185,7 +189,7 @@ func publishWithHooks(
 	if err := checkParents(root, rel, true); err != nil {
 		return err
 	}
-	parentRel := filepath.Clean(filepath.Dir(rel))
+	parentRel := filepath.Dir(rel)
 	// Open the verified destination parent directory strictly through os.Root (openat2/RESOLVE_BENEATH)
 	// and anchor every subsequent staging, hard-link, rename, and exclusive-create operation to its FD.
 	parentDir, err := root.Open(parentRel)
@@ -201,11 +205,6 @@ func publishWithHooks(
 		return fmt.Errorf("destination parent %q is not a directory", parentRel)
 	}
 	parentFD := int(parentDir.Fd())
-
-	baseName := filepath.Base(rel)
-	if baseName == "" || baseName == "." || baseName == ".." || strings.ContainsRune(baseName, filepath.Separator) {
-		return fmt.Errorf("invalid destination filename %q", rel)
-	}
 
 	// Fast fail if destination already exists before doing any work or cross-FS copying.
 	if _, statErr := root.Lstat(rel); statErr == nil {

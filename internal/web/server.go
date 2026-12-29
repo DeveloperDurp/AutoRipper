@@ -178,8 +178,22 @@ func (s *Server) handleState(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, s.svc.State())
 }
 
+// Match http.ResponseController.Flush without committing the response headers.
+func canFlush(w http.ResponseWriter) bool {
+	for {
+		switch v := w.(type) {
+		case interface{ FlushError() error }, http.Flusher:
+			return true
+		case interface{ Unwrap() http.ResponseWriter }:
+			w = v.Unwrap()
+		default:
+			return false
+		}
+	}
+}
+
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
-	if _, ok := w.(http.Flusher); !ok {
+	if !canFlush(w) {
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
 		return
 	}
@@ -261,16 +275,12 @@ func (s *Server) handlePreviewPath(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if model.IsBonus(item.Kind) {
-		root, err := os.OpenRoot(s.svc.State().OutputDir)
-		if err == nil {
-			defer root.Close()
-			_, err = root.Lstat(rel)
-		}
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
+		exists, err := plex.DestinationExists(s.svc.OutputDir(), rel)
+		if err != nil {
 			writeError(w, http.StatusInternalServerError, "cannot check bonus destination")
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"path": rel, "exists": err == nil})
+		writeJSON(w, http.StatusOK, map[string]any{"path": rel, "exists": exists})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"path": rel})
