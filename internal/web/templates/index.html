@@ -302,7 +302,7 @@
   .field-eptitle { flex: 2 1 160px; }
   .title-item.is-movie .ep-only { display: none; }
 
-  .badge {
+  .badge:not([hidden]) {
     display: inline-block;
     font-size: 0.72rem;
     font-weight: 600;
@@ -583,7 +583,10 @@
       <input id="lookupTitle" type="text" enterkeyhint="search" placeholder="Show or movie name (e.g. House of the Dragon)" aria-label="Show or movie name">
       <input id="lookupSeason" type="number" inputmode="numeric" enterkeyhint="search" min="0" max="9999" placeholder="Season" aria-label="Season number">
       <button id="btnLookup" type="submit">Re-match Catalog</button>
-      <span id="catalogInfo" class="lookup-info"></span>
+      <span class="lookup-info" role="status">
+        <span id="catalogInfo"></span>
+        <span id="lookupProgress" hidden>Matching…</span>
+      </span>
     </form>
 
     <div id="progressBox" class="progress-wrap" style="display:none">
@@ -637,7 +640,8 @@
 
 <script>
 let appState = null;
-let edits = {}; // keyed by title.number -> {selected, kind, media, season, episode, episodeTitle}
+let edits = {};
+let lookupPending = false;
 let lastScanSig = "";
 let seqUserPicked = false;
 let lastTableRenderKey = "";
@@ -677,12 +681,14 @@ function sanitizeComponent(v) {
 }
 
 function pad2(v) {
-  v = String(v || "").trim().replace(/^0+/, "") || "0";
-  return v.length === 1 ? "0" + v : v;
+  return normEp(v, 2);
 }
 
-function normEp(v) {
-  return String(v || "").trim().split("-").map(p => p.trim().replace(/^0+/, "") || "0").join("-");
+function normEp(v, width = 0) {
+  return String(v || "").split("-").map(part => {
+    const number = part.trim().replace(/^0+/, "") || "0";
+    return number.padStart(width, "0");
+  }).join("-");
 }
 
 function extractItem([num, row]) {
@@ -853,7 +859,7 @@ function syncEditsFromScan(scan) {
       serverSeason: s.season || (scan.season ? String(scan.season) : ""),
       serverEpisode: s.episode || "",
       serverPlexPath: s.plexPath || "",
-      fromDiscHistory: !!s.fromDiscHistory || !!(s.statusLabel && s.statusLabel.includes("[previous mapping on this disc]")),
+      fromDiscHistory: !!s.fromDiscHistory,
     };
   }
   document.getElementById("lookupTitle").value = scan.queryTitle || "";
@@ -903,6 +909,14 @@ function updateState(st) {
   }
 }
 
+function isCancellable(phase) {
+  return phase === "scanning" || phase === "extracting";
+}
+
+function isBusy(phase) {
+  return isCancellable(phase) || phase === "ejecting";
+}
+
 function renderState(st) {
   if (appState && appState.phase !== st.phase) validationId++;
   appState = st;
@@ -921,8 +935,8 @@ function renderState(st) {
   document.getElementById("statusMsg").textContent = st.message || "";
   document.getElementById("outputDir").textContent = st.outputDir || "";
 
-  const busy = st.phase === "scanning" || st.phase === "extracting" || st.phase === "ejecting";
-  const cancellable = st.phase === "scanning" || st.phase === "extracting";
+  const busy = isBusy(st.phase);
+  const cancellable = isCancellable(st.phase);
   document.getElementById("btnScan").disabled = busy;
   document.getElementById("btnEject").disabled = busy;
   document.getElementById("btnCancel").style.display = cancellable ? "inline-block" : "none";
@@ -941,7 +955,7 @@ function renderState(st) {
     bits.push(`<span>Drive: <strong class="mono">${esc(sc.device)}</strong></span>`);
     metaEl.innerHTML = bits.join("");
     lookupBar.style.display = "grid";
-    document.getElementById("btnLookup").disabled = busy;
+    document.getElementById("btnLookup").disabled = busy || lookupPending;
     const epCount = (sc.seasonEpisodes && sc.seasonEpisodes.length) ? sc.seasonEpisodes.length : 0;
     let catTxt = "No catalog match";
     if (sc.catalogError) {
@@ -959,7 +973,8 @@ function renderState(st) {
         catTxt = `TheDiscDB${fromCache}: no matching titles`;
       }
     }
-    document.getElementById("catalogInfo").textContent = catTxt;
+    const info = document.getElementById("catalogInfo");
+    if (info.textContent !== catTxt) info.textContent = catTxt;
 
     showWarnings(sc.warnings);
   } else {
@@ -1019,9 +1034,9 @@ function includeBonuses() {
 }
 
 function updateExtractButton() {
-  const phase = appState ? appState.phase : "";
-  const busy = phase === "scanning" || phase === "extracting" || phase === "ejecting";
-  const cancellable = phase === "scanning" || phase === "extracting";
+  const phase = appState?.phase;
+  const busy = isBusy(phase);
+  const cancellable = isCancellable(phase);
   const rows = Object.values(edits);
   const selected = rows.filter(e => e.selected);
   const disabled = busy || !selected.length || selected.some(e => e.bonus && !availableBonus(e));
@@ -1089,9 +1104,12 @@ function syncBonusMedia(original, restoring = false) {
 }
 
 function onEdit(num, field, value) {
-  if (!edits[num]) return;
-  edits[num][field] = value;
   const row = edits[num];
+  if (!row) return;
+  row[field] = value;
+  if (!row.bonus && ["kind", "media", "season", "episode"].includes(field)) {
+    row.exists = matchesServerItem(row);
+  }
   if (field === "media" && !row.bonus) syncBonusMedia(row.catalogParent);
   if (field !== "selected") refreshPreview(num);
   const itemEl = document.getElementById(`item-${num}`);
@@ -1100,11 +1118,11 @@ function onEdit(num, field, value) {
     itemEl.classList.toggle("selected", !!row.selected);
     itemEl.classList.toggle("dim", !row.selected && isHidden);
     itemEl.classList.toggle("is-movie", row.kind !== "Episode");
+    itemEl.querySelector(".badge.exists").hidden = !row.exists;
   }
   if (field === "selected" && !row.bonus && appState && appState.scan) {
-    const busy = !!(appState.phase === "scanning" || appState.phase === "extracting" || appState.phase === "ejecting");
     if (!seqUserPicked) {
-      renderSequenceBar(appState.scan, busy);
+      renderSequenceBar(appState.scan, isBusy(appState.phase));
     } else {
       const lbl = document.querySelector("#seqBar .seq-bar-label");
       if (lbl) {
@@ -1352,14 +1370,17 @@ function parseEpisodeSpanJS(epStr) {
   return { start, end };
 }
 
-function isSameServerEpisode(row, season, epStr) {
-  return !!(
-    row.serverExists && row.serverKind === "Episode" &&
-    row.serverEpisode &&
-    normEp(row.serverEpisode) === normEp(epStr) &&
-    pad2(row.serverSeason) === pad2(season) &&
-    sanitizeComponent(row.serverMedia).toLowerCase() === sanitizeComponent(row.media).toLowerCase()
-  );
+function matchesServerItem(row) {
+  const media = sanitizeComponent(row.media).toLowerCase();
+  const sameMedia = name => sanitizeComponent(name).toLowerCase() === media;
+  const original = row.serverExists && row.kind === row.serverKind && sameMedia(row.serverMedia);
+  if (row.kind === "MainMovie") return original;
+  if (row.kind !== "Episode" || !row.season.trim()) return false;
+  const sameEpisode = (season, episode) => !!episode &&
+    normEp(episode) === normEp(row.episode) && pad2(season) === pad2(row.season);
+  const match = row.catalogMatch;
+  return (original && sameEpisode(row.serverSeason, row.serverEpisode)) ||
+    (!!match && sameMedia(match.media) && sameEpisode(match.season, match.episode));
 }
 
 async function applyEpisodeSequence() {
@@ -1406,13 +1427,13 @@ async function applyEpisodeSequence() {
     row.season = item.ep.season;
     row.episode = item.ep.episode;
     row.episodeTitle = preserveHistoryTitle ? row.episodeTitle : item.ep.title;
+    row.catalogMatch = item.ep.exists ? { media: row.media, season: row.season, episode: row.episode } : null;
     if (item.missing) {
       if (!row.episodeTitle || row.episodeTitle.trim() === "") {
         blankMissingCodes.push(`S${startSeasonKey}E${pad2(item.ep.episode)}`);
       }
-      const sameAsExisting = isSameServerEpisode(row, item.ep.season, item.ep.episode);
-      row.exists = sameAsExisting;
-      row.selected = !sameAsExisting;
+      row.exists = matchesServerItem(row);
+      row.selected = !row.exists;
     } else {
       row.exists = !!item.ep.exists;
       row.selected = !item.ep.exists;
@@ -1459,8 +1480,10 @@ function applyNumericSequence() {
     if (!row) continue;
     const episode = String(startNum + i);
     const season = row.season || (sc.season ? String(sc.season) : "");
-    const exists = isSameServerEpisode(row, season, episode);
-    changes[num] = { ...row, kind: "Episode", season, episode, exists, selected: !exists };
+    const change = { ...row, kind: "Episode", season, episode };
+    change.exists = matchesServerItem(change);
+    change.selected = !change.exists;
+    changes[num] = change;
   }
   applyChanges(changes);
 }
@@ -1468,7 +1491,7 @@ function applyNumericSequence() {
 function renderTable(force, bonusesOnly = false) {
   const wrap = document.getElementById("tableWrap");
   const sc = appState && appState.scan;
-  const busy = !!(appState && (appState.phase === "scanning" || appState.phase === "extracting" || appState.phase === "ejecting"));
+  const busy = isBusy(appState?.phase);
   const showHidden = document.getElementById("showHidden").checked;
   const existsSig = sc && sc.suggestions ? sc.suggestions.map(s => `${s.exists ? 1 : 0}:${s.plexPath || ""}`).join("|") : "";
   const renderKey = sc
@@ -1506,7 +1529,7 @@ function renderTable(force, bonusesOnly = false) {
 
   for (const s of rows) {
     const num = s.title.number;
-    const e = edits[num] || { selected: false, kind: "Episode", media: "", season: "", episode: "", episodeTitle: "" };
+    const e = edits[num];
     if (bonusesOnly && !e.bonus) continue;
     const prev = e.preview || { error: "Invalid bonus destination" };
     const idLabel = (s.title.aliases && s.title.aliases.length > 1) ? s.title.aliases.join("/") : String(num);
@@ -1536,7 +1559,7 @@ function renderTable(force, bonusesOnly = false) {
           <span class="badge ${esc(s.confidence)}">${esc(s.confidence)}</span>
           ${(s.playAllIndex > 0 && s.playAllCount > 0) ? `<span class="badge playall-ep">Play All ${s.playAllIndex}/${s.playAllCount}</span>` : ''}
           ${s.episodeHint ? '<span class="badge ep-hint">likely episode</span>' : ''}
-          ${e.exists ? '<span class="badge exists">already exists</span>' : ''}
+          <span class="badge exists" ${e.exists ? '' : 'hidden'}>already exists</span>
         </div>
       </div>
       ${e.bonus ? `
@@ -1619,13 +1642,26 @@ async function triggerScan() {
   if (!ok) showAlert(data.error || "Scan could not start", "err", true);
 }
 
+function setLookupPending(pending) {
+  lookupPending = pending;
+  document.getElementById("btnLookup").disabled = pending || isBusy(appState?.phase);
+  document.getElementById("catalogInfo").hidden = pending;
+  document.getElementById("lookupProgress").hidden = !pending;
+}
+
 async function triggerLookup() {
+  if (lookupPending || isBusy(appState?.phase)) return;
   showAlert("");
   const title = document.getElementById("lookupTitle").value.trim();
   const season = parseInt(document.getElementById("lookupSeason").value, 10) || 0;
-  const { ok, data } = await apiPost("/api/lookup", { title, season });
-  if (!ok) showAlert(data.error || "Lookup failed", "err", true);
-  else updateState(data);
+  setLookupPending(true);
+  try {
+    const { ok, data } = await apiPost("/api/lookup", { title, season });
+    if (!ok) showAlert(data.error || "Lookup failed", "err", true);
+    else updateState(data);
+  } finally {
+    setLookupPending(false);
+  }
 }
 
 async function triggerExtract() {
