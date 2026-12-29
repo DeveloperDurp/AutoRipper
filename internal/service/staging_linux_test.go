@@ -16,26 +16,28 @@ import (
 func TestLockStagingDirAndProcDetection(t *testing.T) {
 	tmp := t.TempDir()
 	sym, fifo := filepath.Join(tmp, ".disc-rip-50001"), filepath.Join(tmp, ".disc-rip-50002")
-	requireStagingSetup(t, os.Symlink(t.TempDir(), sym))
-	requireStagingSetup(t, syscall.Mkfifo(fifo, 0o600))
-	if u, _, busy, err := lockStagingDir(sym, true); !busy || err == nil {
-		if u != nil {
-			u()
-		}
-		t.Fatalf("symlink: busy=%v err=%v", busy, err)
+	requireNoError(t, os.Symlink(t.TempDir(), sym))
+	requireNoError(t, syscall.Mkfifo(fifo, 0o600))
+	type result struct {
+		busy bool
+		err  error
 	}
-	done := make(chan bool, 1)
-	go func() {
-		u, _, busy, err := lockStagingDir(fifo, true)
+	probe := func(path string) result {
+		u, _, busy, err := lockStagingDir(path, true)
 		if u != nil {
 			u()
 		}
-		done <- busy && err != nil
-	}()
+		return result{busy, err}
+	}
+	if got := probe(sym); !got.busy || (!errors.Is(got.err, syscall.ELOOP) && !errors.Is(got.err, syscall.ENOTDIR)) {
+		t.Fatalf("symlink: busy=%v err=%v", got.busy, got.err)
+	}
+	done := make(chan result, 1)
+	go func() { done <- probe(fifo) }()
 	select {
-	case ok := <-done:
-		if !ok {
-			t.Fatal("expected FIFO rejected")
+	case got := <-done:
+		if !got.busy || !errors.Is(got.err, syscall.ENOTDIR) {
+			t.Fatalf("FIFO: busy=%v err=%v", got.busy, got.err)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("lockStagingDir blocked on FIFO")
@@ -51,9 +53,10 @@ func TestLockStagingDirAndProcDetection(t *testing.T) {
 	if err != nil {
 		t.Skip("sleep not found")
 	}
-	data, _ := os.ReadFile(sleepBin)
+	data, err := os.ReadFile(sleepBin)
+	requireNoError(t, err)
 	fakeMKV := filepath.Join(t.TempDir(), "makemkvcon")
-	requireStagingSetup(t, os.WriteFile(fakeMKV, data, 0o755))
+	requireNoError(t, os.WriteFile(fakeMKV, data, 0o755))
 	workDir, name := t.TempDir(), ".disc-rip-60001"
 	absDir := filepath.Join(workDir, name)
 	mustMkdir(t, absDir)
@@ -68,9 +71,7 @@ func TestLockStagingDirAndProcDetection(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
-	origWD, _ := os.Getwd()
-	_ = os.Chdir(workDir)
-	t.Cleanup(func() { _ = os.Chdir(origWD) })
+	t.Chdir(workDir)
 	for _, p := range []string{absDir, name, "./" + name} {
 		if !isStagingDirInUseByProc(p) {
 			t.Fatalf("expected isStagingDirInUseByProc(%q) == true", p)
@@ -106,13 +107,13 @@ func TestIsOwnedUIDAndIdentityAndLockRemoval(t *testing.T) {
 	orig := filepath.Join(outDir, ".disc-rip-62001")
 	mustMkdir(t, orig)
 	var origSt syscall.Stat_t
-	requireStagingSetup(t, syscall.Lstat(orig, &origSt))
+	requireNoError(t, syscall.Lstat(orig, &origSt))
 	origID := stagingIdentity{dev: uint64(origSt.Dev), ino: uint64(origSt.Ino), valid: true}
 
-	requireStagingSetup(t, os.Rename(orig, filepath.Join(outDir, "aside")))
+	requireNoError(t, os.Rename(orig, filepath.Join(outDir, "aside")))
 	mustMkdir(t, orig)
 	sentinel := filepath.Join(orig, "keep.mkv")
-	requireStagingSetup(t, os.WriteFile(sentinel, []byte("keep"), 0o644))
+	requireNoError(t, os.WriteFile(sentinel, []byte("keep"), 0o644))
 	if err := removeStagingDirOnce(orig, origID); !errors.Is(err, errStagingIdentityMismatch) {
 		t.Fatalf("expected errStagingIdentityMismatch, got %v", err)
 	}
@@ -138,7 +139,7 @@ func TestIsOwnedUIDAndIdentityAndLockRemoval(t *testing.T) {
 	enosysDir := filepath.Join(outDir, ".disc-rip-62002")
 	mustMkdir(t, enosysDir)
 	enoSentinel := filepath.Join(enosysDir, "keep.mkv")
-	requireStagingSetup(t, os.WriteFile(enoSentinel, []byte("keep"), 0o644))
+	requireNoError(t, os.WriteFile(enoSentinel, []byte("keep"), 0o644))
 	origOpen := openDirNoXdevAtFn
 	openDirNoXdevAtFn = func(int, string) (int, error) { return -1, syscall.ENOSYS }
 	err = removeStagingDirOnce(enosysDir, stagingIdentity{})

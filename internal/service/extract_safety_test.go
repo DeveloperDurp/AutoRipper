@@ -6,24 +6,11 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"gitlab.durp.info/durfy/apps/autoripper/internal/drive"
 	"gitlab.durp.info/durfy/apps/autoripper/internal/makemkv"
 	"gitlab.durp.info/durfy/apps/autoripper/internal/model"
 )
-
-type lateSwapDrive struct {
-	fakeDriveManager
-	swapAt string
-}
-
-func (d *lateSwapDrive) RefreshAfterEvent(ctx context.Context, dev, seq, uuid string) (*model.DriveProps, error) {
-	if _, err := os.Stat(d.swapAt); err == nil && dev == d.props.Device && seq == d.props.DiskSeq && uuid == d.props.FSUUID {
-		return nil, drive.ErrDiscChanged
-	}
-	return nil, ctx.Err()
-}
 
 func TestExtractDestinationAndEject(t *testing.T) {
 	for _, tc := range []string{"directory", "leaf link", "parent link", "blocked parent", "dangling root", "clean root", "existing", "rip then skip", "eject after skip", "swap after skip", "swap after publish"} {
@@ -43,7 +30,7 @@ func TestExtractDestinationAndEject(t *testing.T) {
 				staging = ""
 				output += "/alias/.."
 			}
-			dm := &lateSwapDrive{}
+			dm := &fakeDriveManager{}
 			dm.props = model.DriveProps{Device: "/dev/sr0", DiskSeq: "1", FSUUID: "u1", HasMedia: true, IsBluRay: true}
 			mk := &fakeMKV{info: makemkv.InfoResult{Label: "Disc", Titles: []model.Title{{Number: 1, Seconds: 1800}}}}
 			items := []model.ExtractItem{{TitleNumber: 1, Kind: "MainMovie", Media: "Movie"}}
@@ -59,12 +46,6 @@ func TestExtractDestinationAndEject(t *testing.T) {
 			if err := s.Scan(context.Background(), ""); err != nil {
 				t.Fatal(err)
 			}
-			must := func(err error) {
-				t.Helper()
-				if err != nil {
-					t.Fatal(err)
-				}
-			}
 			parent := filepath.Dir(dest)
 			switch tc {
 			case "clean root":
@@ -72,35 +53,38 @@ func TestExtractDestinationAndEject(t *testing.T) {
 					t.Fatalf("default staging path %q differs from publication root %q", s.cfg.StagingDir, root)
 				}
 				outside := t.TempDir()
-				must(os.Mkdir(filepath.Join(outside, "child"), 0755))
-				must(os.Symlink(filepath.Join(outside, "child"), filepath.Join(root, "alias")))
-				must(os.Mkdir(filepath.Join(outside, "Movie"), 0755))
-				must(os.WriteFile(filepath.Join(outside, rel), []byte("outside"), 0644))
+				requireNoError(t, os.Mkdir(filepath.Join(outside, "child"), 0755))
+				requireNoError(t, os.Symlink(filepath.Join(outside, "child"), filepath.Join(root, "alias")))
+				requireNoError(t, os.Mkdir(filepath.Join(outside, "Movie"), 0755))
+				requireNoError(t, os.WriteFile(filepath.Join(outside, rel), []byte("outside"), 0644))
 			case "directory":
-				must(os.MkdirAll(dest, 0755))
+				requireNoError(t, os.MkdirAll(dest, 0755))
 			case "leaf link":
-				must(os.Mkdir(parent, 0755))
-				must(os.Symlink("missing", dest))
+				requireNoError(t, os.Mkdir(parent, 0755))
+				requireNoError(t, os.Symlink("missing", dest))
 			case "parent link":
 				target := t.TempDir()
-				must(os.WriteFile(filepath.Join(target, "Movie.mkv"), []byte("outside"), 0644))
-				must(os.Symlink(target, parent))
+				requireNoError(t, os.WriteFile(filepath.Join(target, "Movie.mkv"), []byte("outside"), 0644))
+				requireNoError(t, os.Symlink(target, parent))
 			case "blocked parent":
-				must(os.WriteFile(parent, nil, 0644))
+				requireNoError(t, os.WriteFile(parent, nil, 0644))
 			case "existing", "rip then skip", "swap after skip", "eject after skip":
-				must(os.Mkdir(parent, 0755))
-				must(os.WriteFile(dest, []byte("original"), 0644))
+				requireNoError(t, os.Mkdir(parent, 0755))
+				requireNoError(t, os.WriteFile(dest, []byte("original"), 0644))
 			}
 			if strings.HasPrefix(tc, "swap") {
-				dm.swapAt = dest
+				dm.refreshFn = func(ctx context.Context, dev, seq, uuid string) (*model.DriveProps, error) {
+					if _, err := os.Stat(dest); err == nil && dev == dm.props.Device && seq == dm.props.DiskSeq && uuid == dm.props.FSUUID {
+						return nil, drive.ErrDiscChanged
+					}
+					return nil, ctx.Err()
+				}
 			}
-			must(s.Extract(context.Background(), model.ExtractRequest{
+			requireNoError(t, s.Extract(context.Background(), model.ExtractRequest{
 				ScanID: s.State().Scan.ScanID,
 				Items:  items,
 			}))
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			must(s.WaitWorkers(ctx))
+			waitWorkers(t, s, serviceTimeout)
 			st := s.State()
 			p := st.Progress
 			if dm.ejected != (tc == "eject after skip") {
@@ -112,8 +96,8 @@ func TestExtractDestinationAndEject(t *testing.T) {
 					t.Fatalf("wrong output root: %+v", p)
 				}
 			case "dangling root":
-				if st.Phase != "error" || p.CurrentTitle != "" {
-					t.Fatalf("did not reject root before ripping: %+v", p)
+				if st.Phase != "error" || p.CurrentTitle != "" || len(p.Failed) != 0 || !strings.Contains(st.Message, "Cannot prepare output directory") {
+					t.Fatalf("did not reject root before ripping: %s, %+v", st.Message, p)
 				}
 				return
 			case "rip then skip":
@@ -146,7 +130,7 @@ func TestExtractDestinationAndEject(t *testing.T) {
 				return
 			}
 			data, err := os.ReadFile(dest)
-			must(err)
+			requireNoError(t, err)
 			want := "original"
 			if tc == "swap after publish" || tc == "clean root" {
 				want = "mock-mkv-data"

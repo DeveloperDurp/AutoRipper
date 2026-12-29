@@ -8,19 +8,13 @@ import (
 	"runtime"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"gitlab.durp.info/durfy/apps/autoripper/internal/makemkv"
 	"gitlab.durp.info/durfy/apps/autoripper/internal/model"
 )
-
-func requireStagingSetup(t *testing.T, err error) {
-	t.Helper()
-	if err != nil {
-		t.Fatal(err)
-	}
-}
 
 func mustMkdir(t *testing.T, paths ...string) {
 	t.Helper()
@@ -44,33 +38,21 @@ func assertNoStagingDirs(t *testing.T, dir string) {
 	}
 }
 
-type scriptedStagingMKV struct {
-	fn func(ctx context.Context, staging string) (string, error)
-}
-
-func (m scriptedStagingMKV) Info(context.Context, string) (makemkv.InfoResult, error) {
-	return makemkv.InfoResult{Label: "MOVIE", Medium: "Blu-ray disc", Titles: []model.Title{{Number: 0, Seconds: 3600}}}, nil
-}
-
-func (m scriptedStagingMKV) ExtractMKV(ctx context.Context, _ string, _ int, staging string, _ makemkv.ProgressFunc) (string, error) {
-	return m.fn(ctx, staging)
-}
-
 func TestCleanupStaleStagingSafetySymlinksAndOverlap(t *testing.T) {
 	outDir, stagingDir, outsideDir := t.TempDir(), t.TempDir(), t.TempDir()
 	outsideSentinel := filepath.Join(outsideDir, "keep.mkv")
-	requireStagingSetup(t, os.WriteFile(outsideSentinel, []byte("precious"), 0o644))
+	requireNoError(t, os.WriteFile(outsideSentinel, []byte("precious"), 0o644))
 
 	orphanEmpty, orphanMKV := filepath.Join(stagingDir, ".disc-rip-10001"), filepath.Join(stagingDir, ".disc-rip-10002")
 	orphanOut, orphanRO := filepath.Join(outDir, ".disc-rip-10003"), filepath.Join(stagingDir, ".disc-rip-10004")
 	roSub := filepath.Join(orphanRO, "sub")
 	mustMkdir(t, orphanEmpty, orphanMKV, orphanOut, roSub)
-	requireStagingSetup(t, os.WriteFile(filepath.Join(orphanMKV, "title_t00.mkv"), []byte("partial"), 0o644))
-	requireStagingSetup(t, os.Symlink(outsideDir, filepath.Join(orphanMKV, "child-link")))
-	requireStagingSetup(t, os.WriteFile(filepath.Join(roSub, "locked.mkv"), []byte("partial"), 0o400))
+	requireNoError(t, os.WriteFile(filepath.Join(orphanMKV, "title_t00.mkv"), []byte("partial"), 0o644))
+	requireNoError(t, os.Symlink(outsideDir, filepath.Join(orphanMKV, "child-link")))
+	requireNoError(t, os.WriteFile(filepath.Join(roSub, "locked.mkv"), []byte("partial"), 0o400))
 	if runtime.GOOS == "linux" {
-		requireStagingSetup(t, os.Chmod(roSub, 0o500))
-		requireStagingSetup(t, os.Chmod(orphanRO, 0o500))
+		requireNoError(t, os.Chmod(roSub, 0o500))
+		requireNoError(t, os.Chmod(orphanRO, 0o500))
 		t.Cleanup(func() { _ = os.Chmod(orphanRO, 0o700); _ = os.Chmod(roSub, 0o700) })
 	}
 
@@ -78,8 +60,8 @@ func TestCleanupStaleStagingSafetySymlinksAndOverlap(t *testing.T) {
 	regFile, symDir := filepath.Join(stagingDir, ".disc-rip-20001"), filepath.Join(stagingDir, ".disc-rip-20002")
 	activeDir, procBusyDir, lockedDir := filepath.Join(stagingDir, ".disc-rip-20003"), filepath.Join(stagingDir, ".disc-rip-20004"), filepath.Join(stagingDir, ".disc-rip-20005")
 	mustMkdir(t, movieDir, nonNumDir, activeDir, procBusyDir, lockedDir)
-	requireStagingSetup(t, os.WriteFile(regFile, []byte("keep"), 0o644))
-	requireStagingSetup(t, os.Symlink(outsideDir, symDir))
+	requireNoError(t, os.WriteFile(regFile, []byte("keep"), 0o644))
+	requireNoError(t, os.Symlink(outsideDir, symDir))
 
 	unlockLocked, _, busy, err := lockStagingDir(lockedDir, true)
 	if busy || err != nil {
@@ -117,11 +99,20 @@ func TestCleanupStaleStagingSafetySymlinksAndOverlap(t *testing.T) {
 	}
 
 	// Non-staging dir, top-level symlink, and swapped leaf symlink must be refused without touching target.
-	if removeStagingDirOnce(movieDir, stagingIdentity{}) == nil || removeStagingDirOnce(symDir, stagingIdentity{}) == nil {
-		t.Fatal("expected non-staging dir and top-level symlink refused")
+	if err := removeStagingDirOnce(movieDir, stagingIdentity{}); !errors.Is(err, errInvalidStagingDir) {
+		t.Fatalf("movie directory: %v", err)
 	}
-	requireStagingSetup(t, os.Remove(activeDir))
-	requireStagingSetup(t, os.Symlink(outsideDir, activeDir))
+	err = removeStagingDirOnce(symDir, stagingIdentity{})
+	if runtime.GOOS == "linux" {
+		// O_DIRECTORY can reject the link as ENOTDIR before O_NOFOLLOW reports ELOOP.
+		if !errors.Is(err, syscall.ELOOP) && !errors.Is(err, syscall.ENOTDIR) {
+			t.Fatalf("symlink: %v", err)
+		}
+	} else if !errors.Is(err, errNonDirStagingPath) {
+		t.Fatalf("symlink: %v", err)
+	}
+	requireNoError(t, os.Remove(activeDir))
+	requireNoError(t, os.Symlink(outsideDir, activeDir))
 	svc.cleanupStaging(activeDir, nil, stagingIdentity{})
 	if _, err := os.Stat(outsideSentinel); err != nil || svc.isActiveStaging(activeDir) {
 		t.Fatalf("swapped leaf symlink failed: sentinelErr=%v active=%v", err, svc.isActiveStaging(activeDir))
@@ -132,9 +123,9 @@ func TestCleanupStaleStagingSafetySymlinksAndOverlap(t *testing.T) {
 	libDir, aliasTarget := filepath.Join(ripsDir, ".disc-rip-123", "library"), filepath.Join(realRoot, ".disc-rip-789")
 	mustMkdir(t, libDir, filepath.Join(ripsDir, ".disc-rip-999"), aliasTarget)
 	libSentinel, aliasSentinel := filepath.Join(libDir, "Movie.mkv"), filepath.Join(aliasTarget, "Movie.mkv")
-	requireStagingSetup(t, os.WriteFile(libSentinel, []byte("published"), 0o644))
-	requireStagingSetup(t, os.WriteFile(aliasSentinel, []byte("keep"), 0o644))
-	requireStagingSetup(t, os.Symlink(aliasTarget, aliasRoot))
+	requireNoError(t, os.WriteFile(libSentinel, []byte("published"), 0o644))
+	requireNoError(t, os.WriteFile(aliasSentinel, []byte("keep"), 0o644))
+	requireNoError(t, os.Symlink(aliasTarget, aliasRoot))
 	svcLib := New(Config{StagingDir: ripsDir, OutputDir: libDir}, &fakeDriveManager{}, &fakeMKV{}, &fakeCatalog{}, fakeVerifier{})
 	svcAlias := New(Config{StagingDir: realRoot, OutputDir: aliasRoot}, &fakeDriveManager{}, &fakeMKV{}, &fakeCatalog{}, fakeVerifier{})
 	defer svcLib.Shutdown()
@@ -158,9 +149,9 @@ func TestConfiguredRootInodeAlias(t *testing.T) {
 	parent, candidate := t.TempDir(), t.TempDir()
 	svc := &Service{cfg: Config{OutputDir: filepath.Join(parent, "library")}}
 	other, err := os.Stat(candidate)
-	requireStagingSetup(t, err)
+	requireNoError(t, err)
 	alias, err := os.Stat(parent)
-	requireStagingSetup(t, err)
+	requireNoError(t, err)
 	if svc.overlapsConfiguredRoot(candidate, other) || !svc.overlapsConfiguredRoot(candidate, alias) {
 		t.Fatal("expected only the configured ancestor inode to match")
 	}
@@ -168,7 +159,7 @@ func TestConfiguredRootInodeAlias(t *testing.T) {
 	library := filepath.Join(parent, "library")
 	mustMkdir(t, library)
 	svc.cfg.OutputDir = filepath.Join(t.TempDir(), "link")
-	requireStagingSetup(t, os.Symlink(library, svc.cfg.OutputDir))
+	requireNoError(t, os.Symlink(library, svc.cfg.OutputDir))
 	if svc.overlapsConfiguredRoot(candidate, other) || !svc.overlapsConfiguredRoot(candidate, alias) {
 		t.Fatal("missed the ancestor of a symlink target")
 	}
@@ -179,37 +170,25 @@ func TestCleanupReleasesOriginalStagingKey(t *testing.T) {
 	mustMkdir(t, parent)
 	svc := &Service{removeStagingFn: func(string) error { return nil }}
 	path := svc.setActiveStaging(filepath.Join(parent, ".disc-rip-123"), true)
-	requireStagingSetup(t, os.Rename(parent, parent+"-old"))
-	requireStagingSetup(t, os.Symlink(t.TempDir(), parent))
+	requireNoError(t, os.Rename(parent, parent+"-old"))
+	requireNoError(t, os.Symlink(t.TempDir(), parent))
 	svc.cleanupStaging(path, nil, stagingIdentity{})
 	if len(svc.activeStaging) != 0 {
 		t.Fatalf("retained active staging key: %v", svc.activeStaging)
 	}
 }
 
+const stagingTimeout = 3 * time.Second
+
 func awaitStaging[T any](t *testing.T, ch <-chan T) T {
 	t.Helper()
-	select {
-	case v := <-ch:
-		return v
-	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for staging worker")
-		var zero T
-		return zero
-	}
+	return awaitWithin(t, ch, stagingTimeout)
 }
 
 func startStagingRip(t *testing.T, svc *Service) {
 	t.Helper()
-	requireStagingSetup(t, svc.Scan(t.Context(), ""))
-	requireStagingSetup(t, svc.Extract(t.Context(), model.ExtractRequest{ScanID: svc.State().Scan.ScanID, Items: []model.ExtractItem{{TitleNumber: 0, Kind: "MainMovie", Media: "Movie"}}}))
-}
-
-func waitStagingWorkers(t *testing.T, svc *Service) {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-	defer cancel()
-	requireStagingSetup(t, svc.WaitWorkers(ctx))
+	requireNoError(t, svc.Scan(t.Context(), ""))
+	requireNoError(t, svc.Extract(t.Context(), model.ExtractRequest{ScanID: svc.State().Scan.ScanID, Items: []model.ExtractItem{{TitleNumber: 0, Kind: "MainMovie", Media: "Movie"}}}))
 }
 
 func checkSharedStaging(t *testing.T, wantRemoved int) {
@@ -219,7 +198,8 @@ func checkSharedStaging(t *testing.T, wantRemoved int) {
 		mustMkdir(t, filepath.Join(shared, ".disc-rip-11111"))
 	}
 	started, release := make(chan string, 1), make(chan struct{})
-	mk := scriptedStagingMKV{fn: func(ctx context.Context, staging string) (string, error) {
+	mk := movieMKV("MOVIE", 3600)
+	mk.extractFn = func(ctx context.Context, _ int, staging string, _ makemkv.ProgressFunc) (string, error) {
 		if err := os.WriteFile(filepath.Join(staging, "title_t00.mkv"), []byte("active"), 0o644); err != nil {
 			return "", err
 		}
@@ -230,7 +210,7 @@ func checkSharedStaging(t *testing.T, wantRemoved int) {
 		case <-ctx.Done():
 			return "", ctx.Err()
 		}
-	}}
+	}
 	dm := &fakeDriveManager{props: model.DriveProps{Device: "/dev/sr0", DiskSeq: "1", FSUUID: "u-shared", FSLabel: "MOVIE", IsBluRay: true, HasMedia: true}}
 	svcA := New(Config{OutputDir: shared, StagingDir: shared}, dm, mk, &fakeCatalog{}, fakeVerifier{})
 	defer svcA.Shutdown()
@@ -246,10 +226,7 @@ func checkSharedStaging(t *testing.T, wantRemoved int) {
 		t.Fatalf("svcA active staging deleted: %v", err)
 	}
 	close(release)
-	waitStagingWorkers(t, svcA)
-	if svcA.State().Phase != "done" {
-		t.Fatalf("svcA failed: %s", svcA.State().Message)
-	}
+	waitForPhaseWithin(t, svcA, "done", stagingTimeout)
 	assertNoStagingDirs(t, shared)
 }
 
@@ -262,22 +239,19 @@ func TestTwoServicesSharingRootAndExtractLifecycle(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			outDir, started := t.TempDir(), make(chan struct{})
 			var allow atomic.Bool
-			var mk makemkv.Runner
-			switch mode {
-			case "success", "watcher-retry":
-				mk = &fakeMKV{info: makemkv.InfoResult{Label: "MOVIE", Medium: "Blu-ray disc", Titles: []model.Title{{Number: 0, Seconds: 3600}}}}
-			case "failure":
-				mk = scriptedStagingMKV{fn: func(_ context.Context, staging string) (string, error) {
-					_ = os.WriteFile(filepath.Join(staging, "partial.mkv"), []byte("x"), 0o644)
-					return "", errors.New("read error")
-				}}
-			default:
-				mk = scriptedStagingMKV{fn: func(ctx context.Context, staging string) (string, error) {
-					_ = os.WriteFile(filepath.Join(staging, "partial.mkv"), []byte("x"), 0o644)
+			mk := movieMKV("MOVIE", 3600)
+			if mode != "success" && mode != "watcher-retry" {
+				mk.extractFn = func(ctx context.Context, _ int, staging string, _ makemkv.ProgressFunc) (string, error) {
+					if err := os.WriteFile(filepath.Join(staging, "partial.mkv"), []byte("x"), 0o644); err != nil {
+						t.Errorf("write partial file: %v", err)
+					}
+					if mode == "failure" {
+						return "", errors.New("read error")
+					}
 					close(started)
 					<-ctx.Done()
 					return "", ctx.Err()
-				}}
+				}
 			}
 			dm := &fakeDriveManager{props: model.DriveProps{Device: "/dev/sr0", DiskSeq: "1", FSUUID: "u-" + mode, FSLabel: "MOVIE", IsBluRay: true, HasMedia: true}}
 			svc := New(Config{OutputDir: outDir, PollInterval: 15 * time.Millisecond}, dm, mk, &fakeCatalog{}, fakeVerifier{})
@@ -295,30 +269,31 @@ func TestTwoServicesSharingRootAndExtractLifecycle(t *testing.T) {
 			case "cancel":
 				awaitStaging(t, started)
 				svc.Cancel()
-				waitStagingWorkers(t, svc)
+				waitForPhaseWithin(t, svc, "error", stagingTimeout)
 			case "shutdown":
 				awaitStaging(t, started)
+				svc.Shutdown()
 			case "watcher-retry":
-				waitStagingWorkers(t, svc)
+				waitForPhaseWithin(t, svc, "done", stagingTimeout)
 				if !svc.retryStaleStaging.Load() {
 					t.Fatal("expected retryStaleStaging flag set after transient failure")
 				}
 				allow.Store(true)
-				ctx, cancel := context.WithCancel(context.Background())
-				done := make(chan struct{})
-				go func() { defer close(done); svc.StartWatcher(ctx) }()
+				stopWatch := startWatcher(t, svc, stagingTimeout)
 				for dl := time.Now().Add(2 * time.Second); time.Now().Before(dl) && svc.retryStaleStaging.Load(); time.Sleep(15 * time.Millisecond) {
 				}
-				cancel()
-				awaitStaging(t, done)
-				if svc.retryStaleStaging.Load() {
-					t.Fatal("expected StartWatcher to clear retryStaleStaging")
+				stopWatch()
+			case "failure":
+				st := waitForPhaseWithin(t, svc, "error", stagingTimeout)
+				if len(st.Progress.Failed) != 1 || !strings.Contains(st.Progress.Failed[0], "read error") {
+					t.Fatalf("unexpected failure: %+v", st.Progress)
 				}
-				assertNoStagingDirs(t, outDir)
-			default:
-				waitStagingWorkers(t, svc)
+			case "success":
+				waitForPhaseWithin(t, svc, "done", stagingTimeout)
 			}
-			svc.Shutdown()
+			if svc.retryStaleStaging.Load() {
+				t.Fatal("staging cleanup still pending")
+			}
 			assertNoStagingDirs(t, outDir)
 		})
 	}
@@ -331,10 +306,10 @@ func (unreadableMKV) Info() (os.FileInfo, error) { return nil, os.ErrPermission 
 func TestSingleMKVRejectsUnknownCandidate(t *testing.T) {
 	dir := t.TempDir()
 	for _, name := range []string{"good.mkv", "unknown.MKV"} {
-		requireStagingSetup(t, os.WriteFile(filepath.Join(dir, name), nil, 0o600))
+		requireNoError(t, os.WriteFile(filepath.Join(dir, name), nil, 0o600))
 	}
 	entries, err := os.ReadDir(dir)
-	requireStagingSetup(t, err)
+	requireNoError(t, err)
 	entries[1] = unreadableMKV{entries[1]}
 	if path, err := singleMKVCandidate(dir, entries); path != "" || !errors.Is(err, os.ErrPermission) {
 		t.Fatalf("selected %q with unreadable second candidate: %v", path, err)

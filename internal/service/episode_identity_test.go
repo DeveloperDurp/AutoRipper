@@ -1,9 +1,7 @@
 package service
 
 import (
-	"context"
 	"testing"
-	"time"
 
 	"gitlab.durp.info/durfy/apps/autoripper/internal/catalog"
 	"gitlab.durp.info/durfy/apps/autoripper/internal/makemkv"
@@ -108,12 +106,5 @@ func extractConfirmedEpisode(t *testing.T, svc *Service, scanID string, item mod
 	if err := svc.Extract(t.Context(), model.ExtractRequest{ScanID: scanID, Items: []model.ExtractItem{item}}); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	if err := svc.WaitWorkers(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if st := svc.State(); st.Phase != "done" {
-		t.Fatal(st.Message)
-	}
+	waitForPhase(t, svc, "done")
 }

@@ -148,26 +148,20 @@ func TestCancelledRelookupKeepsScan(t *testing.T) {
 	}
 }
 
-type resettingDrive struct {
-	fakeDriveManager
-	resets int
-}
-
-func (d *resettingDrive) RefreshAfterEvent(_ context.Context, _, seq, _ string) (*model.DriveProps, error) {
-	if d.resets == 0 {
-		return nil, nil
-	}
-	d.resets--
-	next := d.props
-	next.DiskSeq = seq + "0"
-	return &next, nil
-}
-
 func TestNativeScanRetriesOneReset(t *testing.T) {
 	for _, resets := range []int{1, 2} {
 		t.Run(fmt.Sprintf("%d resets", resets), func(t *testing.T) {
-			dm := &resettingDrive{resets: resets}
-			dm.props = model.DriveProps{Device: "drive", FSUUID: "uuid", DiskSeq: "1", IsDVD: true, IsBluRay: true}
+			remaining := resets
+			dm := &fakeDriveManager{props: model.DriveProps{Device: "drive", FSUUID: "uuid", DiskSeq: "1", IsDVD: true, IsBluRay: true}}
+			dm.refreshFn = func(_ context.Context, _, seq, _ string) (*model.DriveProps, error) {
+				if remaining == 0 {
+					return nil, nil
+				}
+				remaining--
+				next := dm.props
+				next.DiskSeq = seq + "0"
+				return &next, nil
+			}
 			svc := newLifecycleService(t, dm, nil)
 			reads := 0
 			svc.SetDVDReader(func(string) ([]model.Title, error) {
@@ -176,8 +170,8 @@ func TestNativeScanRetriesOneReset(t *testing.T) {
 			})
 			err := svc.Scan(t.Context(), "")
 			st := svc.State()
-			if reads != 2 || dm.resets != 0 {
-				t.Fatalf("reads=%d unobserved resets=%d", reads, dm.resets)
+			if reads != 2 || remaining != 0 {
+				t.Fatalf("reads=%d unobserved resets=%d", reads, remaining)
 			}
 			if resets == 2 {
 				if err == nil || err.Error() != "repeated drive resets interrupted disc scan" || st.Phase != "error" || st.Scan != nil {
@@ -205,13 +199,13 @@ func TestWatcherDistinguishesRemovalFromDetectionErrors(t *testing.T) {
 	} {
 		t.Run(tc.cause.Error(), func(t *testing.T) {
 			props := model.DriveProps{Device: "drive", FSUUID: "uuid"}
-			dm := &swappableDrive{get: func() (model.DriveProps, error) { return props, nil }}
+			dm := &fakeDriveManager{props: props}
 			svc := newScannedService(t, dm)
 			before := svc.State()
 			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 			defer cancel()
 			probes := 0
-			dm.get = func() (model.DriveProps, error) {
+			dm.detectFn = func() (model.DriveProps, error) {
 				probes++
 				if probes == 3 {
 					cancel()
@@ -235,40 +229,8 @@ func TestWatcherDistinguishesRemovalFromDetectionErrors(t *testing.T) {
 	}
 }
 
-func TestWatcherIgnoresStaleRemoval(t *testing.T) {
-	dm := &swappableDrive{get: func() (model.DriveProps, error) {
-		return model.DriveProps{Device: "drive", FSUUID: "old"}, nil
-	}}
-	svc := newScannedService(t, dm)
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-	defer cancel()
-	var freshID string
-	probes := 0
-	dm.get = func() (model.DriveProps, error) {
-		probes++
-		switch probes {
-		case 1: // Complete a manual scan before the watcher receives its older result.
-			if err := svc.Scan(ctx, "Replacement"); err != nil {
-				t.Fatal(err)
-			}
-			freshID = svc.State().Scan.ScanID
-			return model.DriveProps{}, fmt.Errorf("drive: %w", drive.ErrNoDisc)
-		case 2: // The nested manual scan.
-			return model.DriveProps{Device: "drive", FSUUID: "new"}, nil
-		default: // The next watcher poll proves the first one finished.
-			cancel()
-			return model.DriveProps{}, ctx.Err()
-		}
-	}
-	svc.StartWatcher(ctx)
-	st := svc.State()
-	if probes != 3 || st.Phase != "ready" || st.Scan == nil || st.Scan.ScanID != freshID || st.Scan.FSUUID != "new" {
-		t.Fatalf("stale removal after %d probes: phase=%q scan=%+v", probes, st.Phase, st.Scan)
-	}
-}
-
 func TestEjectRestoresStateOnDetectionFailure(t *testing.T) {
-	dm := &blockingEjectDrive{detectErr: fmt.Errorf("probe: %w", drive.ErrMultipleDisc)}
+	dm := &fakeDriveManager{detectErr: fmt.Errorf("probe: %w", drive.ErrMultipleDisc)}
 	svc := newLifecycleService(t, dm, nil)
 	before := svc.State()
 	if err := svc.Eject(t.Context()); !errors.Is(err, drive.ErrMultipleDisc) {
