@@ -1,6 +1,7 @@
 package dvd
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"slices"
@@ -164,6 +165,8 @@ func TestParseTitlesRejectsInvalidTables(t *testing.T) {
 		{"truncated second PTT", "invalid PTT list offsets", func(_, vts []byte) { put(vts[sectorSize+4:], 17) }},
 		{"missing PGC number", "PGC out of range", func(_, vts []byte) { vts[sectorSize+17] = 0 }},
 		{"missing program number", "invalid PGC/PG reference", func(_, vts []byte) { vts[sectorSize+19] = 0 }},
+		{"duplicate program", "invalid chapter program order", func(_, vts []byte) { vts[sectorSize+19] = 1 }},
+		{"reversed programs", "invalid chapter program order", func(_, vts []byte) { vts[sectorSize+15], vts[sectorSize+19] = 2, 1 }},
 		{"map inside playback", "PGC program map overlaps cell playback table", func(_, vts []byte) { binary.BigEndian.PutUint16(vts[pgc+0xE8:], 0xFC) }},
 		{"cell zero", "invalid chapter cell range", func(_, vts []byte) { vts[pgc+0x100] = 0 }},
 		{"cell past end", "invalid chapter cell range", func(_, vts []byte) { vts[pgc+0x101] = 3 }},
@@ -385,5 +388,35 @@ func TestParseTitlesMultiProgramAndMultiAngle(t *testing.T) {
 	// Expected total: 5m + 10m = 15m = 900s (not 20m = 1200s and not 5m = 300s).
 	if len(titles) != 1 || titles[0].Seconds != 900 {
 		t.Fatalf("got %+v, want 1 title of 900s", titles)
+	}
+}
+
+func TestReadTitlesAfterBootRecord(t *testing.T) {
+	image := make([]byte, 25*sectorSize)
+	sector := func(n int) []byte { return image[n*sectorSize:] }
+	record := func(buf []byte, name string, lba, size int) int {
+		buf[0] = byte(33 + len(name))
+		binary.LittleEndian.PutUint32(buf[2:], uint32(lba))
+		binary.LittleEndian.PutUint32(buf[10:], uint32(size))
+		buf[32] = byte(len(name))
+		copy(buf[33:], name)
+		return int(buf[0])
+	}
+	copy(sector(16), "\x00CD001")
+	copy(sector(17), "\x01CD001")
+	record(sector(17)[156:], "\x00", 18, sectorSize)
+	record(sector(18), "VIDEO_TS", 19, sectorSize)
+	vmg, vts := syntheticIFO()
+	n := record(sector(19), "VIDEO_TS.IFO;1", 20, len(vmg))
+	record(sector(19)[n:], "VTS_01_0.IFO;1", 22, len(vts))
+	copy(sector(20), vmg)
+	copy(sector(22), vts)
+	got, err := readTitlesFromReader(bytes.NewReader(image))
+	if err != nil || len(got) != 1 || got[0].Seconds != 1290 {
+		t.Fatalf("bootable DVD: %+v, %v", got, err)
+	}
+	sector(16)[0] = 0xff
+	if _, err := readTitlesFromReader(bytes.NewReader(image)); err == nil {
+		t.Fatal("accepted PVD after terminator")
 	}
 }

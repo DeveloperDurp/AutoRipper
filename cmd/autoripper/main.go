@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -214,6 +215,10 @@ func main() {
 		Notifier:     notifier,
 	}, dm, mk, cat, ver)
 
+	ln, err := net.Listen("tcp", cfg.addr)
+	if err != nil {
+		log.Fatalf("server error: %v", err)
+	}
 	removed, errs := svc.CleanupStaleStaging()
 	if removed > 0 {
 		log.Printf("Cleaned up %d leftover staging director(y/ies)", removed)
@@ -225,7 +230,6 @@ func main() {
 	go svc.StartWatcher(ctx)
 
 	srv := &http.Server{
-		Addr:              cfg.addr,
 		Handler:           web.NewServer(svc, cfg.allowedHosts),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
@@ -240,8 +244,8 @@ func main() {
 	}()
 
 	log.Printf("AutoRipper %s listening on http://%s (output=%s, auto-scan=%v, auto-eject=%v)",
-		appVersion, cfg.addr, cfg.outputDir, cfg.autoScan, cfg.autoEject)
-	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		appVersion, ln.Addr(), cfg.outputDir, cfg.autoScan, cfg.autoEject)
+	if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
 		stop()
 		<-shutdownDone
 		log.Fatalf("server error: %v", err)

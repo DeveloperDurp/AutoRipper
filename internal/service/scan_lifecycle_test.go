@@ -244,3 +244,72 @@ func TestEjectRestoresStateOnDetectionFailure(t *testing.T) {
 		t.Fatalf("eject rollback: %+v", st)
 	}
 }
+
+func TestManualWatcherBroadcastsRemoval(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	probes := 0
+	dm := &fakeDriveManager{detectFn: func() (model.DriveProps, error) {
+		probes++
+		switch probes {
+		case 1:
+			return model.DriveProps{Device: "drive", FSUUID: "disc"}, nil
+		case 2:
+			return model.DriveProps{}, drive.ErrNoDisc
+		default:
+			cancel()
+			return model.DriveProps{}, ctx.Err()
+		}
+	}}
+	svc := newLifecycleService(t, dm, nil)
+	ch, unsubscribe := svc.Subscribe()
+	defer unsubscribe()
+	svc.StartWatcher(ctx)
+	<-ch
+	inserted := await(t, ch)
+	if !strings.Contains(inserted.Message, "New disc") || len(ch) == 0 {
+		t.Fatalf("missing insert or removal: %q, %q", inserted.Message, svc.State().Message)
+	}
+	if removed := <-ch; removed.Phase != "idle" || !strings.Contains(removed.Message, "Disc removed") || removed.Revision <= inserted.Revision {
+		t.Fatalf("removal: %+v", removed)
+	}
+}
+
+func TestResetFallbackClearsAliases(t *testing.T) {
+	dm := &fakeDriveManager{props: model.DriveProps{Device: "drive", DiskSeq: "1", IsDVD: true}}
+	dm.refreshFn = func(_ context.Context, _, seq, _ string) (*model.DriveProps, error) {
+		if seq != dm.props.DiskSeq {
+			return nil, nil
+		}
+		next := dm.props
+		next.DiskSeq = "2"
+		return &next, nil
+	}
+	svc := newLifecycleService(t, dm, &fakeMKV{info: makemkv.InfoResult{Titles: []model.Title{{Number: 0, Seconds: 1200}}}})
+	reads := 0
+	svc.setDVDReader(func(string) ([]model.Title, error) {
+		reads++
+		if reads == 2 {
+			return nil, errors.New("bad IFO")
+		}
+		return []model.Title{{Number: 1, CellSig: "sig", Parts: []uint64{1, 2}}}, nil
+	})
+	if err := svc.Scan(t.Context(), ""); err != nil {
+		t.Fatal(err)
+	}
+	if scan := svc.State().Scan; scan == nil || scan.NativeDVD || reads != 2 || svc.dvdAliases != nil {
+		t.Fatalf("unexpected retry: %+v, aliases %v", scan, svc.dvdAliases)
+	}
+}
+
+func TestUnsubscribeTwice(t *testing.T) {
+	svc := New(Config{OutputDir: t.TempDir()}, nil, nil, nil, nil)
+	ch, unsubscribe := svc.Subscribe()
+	<-ch
+	unsubscribe()
+	unsubscribe()
+	if _, ok := <-ch; ok {
+		t.Fatal("subscription still open")
+	}
+	svc.shutdown()
+}

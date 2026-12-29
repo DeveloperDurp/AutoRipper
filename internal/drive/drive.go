@@ -1,6 +1,7 @@
 package drive
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -57,6 +58,7 @@ type probeCacheEntry struct {
 	fromUdev           bool
 	monitored          bool
 	unreadableAttempts int
+	rejectedUUIDs      []string
 	volumeFailures     int
 	volumeRetryAfter   time.Time
 	probeFailures      int
@@ -426,6 +428,9 @@ func (m *LinuxManager) probeDevice(ctx context.Context, dev string) (model.Drive
 	}
 
 	udev := m.udevMedia(ctx, dev)
+	if err := ctx.Err(); err != nil {
+		return model.DriveProps{}, statusNoInfo, err
+	}
 	props := udev
 	fromUdev := udev.HasMedia
 	// udevadm combines current kernel properties with asynchronous database
@@ -434,7 +439,8 @@ func (m *LinuxManager) probeDevice(ctx context.Context, dev string) (model.Drive
 	// can accept a late udev hint, but a failed probe must retry independently.
 	if monitoredSeq {
 		fromUdev = fromUdev && seqMatchesCache && cached.probeErr == nil &&
-			props.FSUUID != "" && (props.DiskSeq == "" || props.DiskSeq == curSeq)
+			UsableUUID(props.FSUUID) && !slices.Contains(cached.rejectedUUIDs, props.FSUUID) &&
+			(props.DiskSeq == "" || props.DiskSeq == curSeq)
 	} else if fromUdev && curSeq != "" {
 		if props.DiskSeq != "" && props.DiskSeq != curSeq {
 			return model.DriveProps{}, statusNotReady, ErrDriveNotReady
@@ -448,7 +454,7 @@ func (m *LinuxManager) probeDevice(ctx context.Context, dev string) (model.Drive
 
 	if !fromUdev {
 		if seqMatchesCache && cached.unreadableAttempts >= maxUnreadableProbeAttempts {
-			return cached.props, statusDiscOK, nil
+			return model.DriveProps{}, statusDiscOK, nil
 		}
 		if seqMatchesCache && cached.probeErr != nil && m.nowTime().Before(cached.retryAfter) {
 			return model.DriveProps{}, statusDiscOK, cached.probeErr
@@ -466,11 +472,16 @@ func (m *LinuxManager) probeDevice(ctx context.Context, dev string) (model.Drive
 			}
 		}
 		if err != nil || status != statusDiscOK {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return model.DriveProps{}, status, ctxErr
+			}
 			// Preserve blkid errors without reopening a stable disc every poll.
-			if monitoredSeq && status == statusDiscOK && ctx.Err() == nil {
+			if monitoredSeq && status == statusDiscOK {
 				failure := probeCacheEntry{diskSeq: curSeq, monitored: true, probeErr: err, probeFailures: 1}
 				if seqMatchesCache {
 					failure.probeFailures += cached.probeFailures
+					failure.unreadableAttempts = cached.unreadableAttempts
+					failure.rejectedUUIDs = cached.rejectedUUIDs
 				}
 				if failure.probeFailures >= maxUnreadableProbeAttempts {
 					failure.retryAfter = m.nowTime().Add(failedProbeRetryDelay)
@@ -485,15 +496,21 @@ func (m *LinuxManager) probeDevice(ctx context.Context, dev string) (model.Drive
 		applyDVDHint(&props, udev)
 	}
 	entry := probeCacheEntry{props: props, diskSeq: curSeq, fromUdev: fromUdev, monitored: monitoredSeq}
+	if seqMatchesCache {
+		// A late udev update does not invalidate earlier negative probes for this sequence.
+		entry.unreadableAttempts = cached.unreadableAttempts
+		entry.rejectedUUIDs = cached.rejectedUUIDs
+	}
 	if props.HasMedia {
 		if ctx.Err() == nil {
 			m.readVolume(&entry)
 		}
-	} else {
-		entry.unreadableAttempts = 1
-		if seqMatchesCache {
-			entry.unreadableAttempts += cached.unreadableAttempts
-		}
+	} else if monitoredSeq && ctx.Err() == nil {
+		// udev can publish a previous disc's identity while blkid is running.
+		// Only an identity first seen after the empty probe is a late update.
+		after := m.udevMedia(ctx, dev)
+		entry.unreadableAttempts++
+		entry.rejectedUUIDs = slices.Concat(entry.rejectedUUIDs, []string{udev.FSUUID, after.FSUUID})
 	}
 	return m.finishProbe(ctx, entry, gen, fromUdev || monitoredSeq || (curSeq != "" && (props.HasMedia || hasCache)), monitoredSeq)
 }
@@ -607,6 +624,9 @@ func applyDVDHint(props *model.DriveProps, udev model.DriveProps) {
 
 // A direct probe must never inherit an identity from the asynchronous udev database.
 func (m *LinuxManager) directProbe(ctx context.Context, dev string) (model.DriveProps, int, error) {
+	if err := ctx.Err(); err != nil {
+		return model.DriveProps{}, statusNoInfo, err
+	}
 	statusFn := m.driveStatus
 	if statusFn == nil {
 		statusFn = driveStatus
@@ -633,6 +653,10 @@ func blkidProps(ctx context.Context, dev string) (map[string]string, error) {
 	cmd := exec.CommandContext(ctx, "blkid", "-p", "-o", "export", dev)
 	out, err := cmd.Output()
 	if err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && exit.ExitCode() == 2 && len(bytes.TrimSpace(exit.Stderr)) == 0 {
+			return nil, nil
+		}
 		return nil, err
 	}
 	parsed := parseKeyValue(string(out))
@@ -720,9 +744,10 @@ func (m *LinuxManager) RefreshAfterEvent(ctx context.Context, dev, oldSeq, oldUU
 		if monitored {
 			reusableSeq = cur
 		}
-		event := oldSeq != reusableSeq
 		props.DiskSeq = cur
-		if event && props.HasMedia && props.FSUUID == oldUUID && ctx.Err() == nil {
+		// A matching sequence can still become unusable if polling drops
+		// before the final check. Enrich any potential refresh before it.
+		if (oldSeq != "" || monitored) && props.HasMedia && props.FSUUID == oldUUID && ctx.Err() == nil {
 			if !props.IsBluRay {
 				applyDVDHint(&props, m.udevMedia(ctx, dev))
 				if err := ctx.Err(); err != nil {
@@ -745,9 +770,8 @@ func (m *LinuxManager) RefreshAfterEvent(ctx context.Context, dev, oldSeq, oldUU
 		}
 		if monitored && !m.kernelEventPollingEnabled(dev) {
 			reusableSeq = ""
-			event = oldSeq != ""
 		}
-		if !event {
+		if oldSeq == reusableSeq {
 			return nil, nil
 		}
 		props.DiskSeq = reusableSeq

@@ -5,6 +5,9 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net"
+	"os"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -213,6 +216,25 @@ func TestParseFlagsDirectoryDefaults(t *testing.T) {
 	}
 	if cfg, err := parseFlags([]string{"-output=media", "-cache="}, envMap(nil), &stderr); err != nil || cfg.outputDir != "media" || cfg.cacheDir != "" {
 		t.Fatalf("flag overrides = %q, %q, %v", cfg.outputDir, cfg.cacheDir, err)
+	}
+}
+
+func TestBindFailureDoesNotAnnounceStartup(t *testing.T) {
+	if addr := os.Getenv("AUTORIPPER_TEST_BUSY_ADDR"); addr != "" {
+		os.Args = []string{"autoripper", "-addr", addr, "-drive", "/dev/null"}
+		main()
+		return
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestBindFailureDoesNotAnnounceStartup$")
+	cmd.Env = []string{"HOME=" + t.TempDir(), "AUTORIPPER_TEST_BUSY_ADDR=" + ln.Addr().String()}
+	out, err := cmd.CombinedOutput()
+	if err == nil || !bytes.Contains(out, []byte("address already in use")) || bytes.Contains(out, []byte("listening on")) {
+		t.Fatalf("expected only a bind failure, got %v: %s", err, out)
 	}
 }
 

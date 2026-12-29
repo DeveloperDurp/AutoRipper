@@ -1,8 +1,11 @@
 package makemkv
 
 import (
+	"context"
+	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"gitlab.durp.info/durfy/apps/autoripper/internal/model"
 )
@@ -19,6 +22,8 @@ TINFO:4,11,0,"16807077888"
 TINFO:4,16,0,"00901.mpls"
 TINFO:4,26,0,"1156"
 TINFO:7,8,0,"1"
+TINFO:8,9,0,"0:60:00"
+TINFO:9,9,0,"0:00:60"
 TINFO:15,9,0,"1:23:45"
 `
 	res, err := parseRobot(raw)
@@ -120,5 +125,52 @@ func TestMapDVDSource(t *testing.T) {
 	}
 	if _, err := MapDVDSource(model.Title{Number: 1, Seconds: 1309}, []int{1, 5}, dupAngleScan); err == nil || !strings.Contains(err.Error(), "2 matching") || !strings.Contains(err.Error(), "duplicate angles") {
 		t.Fatalf("expected duplicate angle error, got %v", err)
+	}
+}
+
+func TestRobotTrailingBackslash(t *testing.T) {
+	raw := `CINFO:2,0,"Title\\"
+MSG:3015,0,1,"dir\\","fmt","1"
+TINFO:0,9,0,"0:20:00"`
+	got, err := parseRobot(raw)
+	if err != nil || got.Label != `Title\` || len(got.Warnings) != 1 || got.Warnings[0] != `dir\` {
+		t.Fatalf("label %q warnings %q: %v", got.Label, got.Warnings, err)
+	}
+	for _, line := range []string{`MSG:5005,128,1,"dir\\","fmt","1"`, `MSG:5005,128,1,"dir\","fmt","1"`} {
+		if err := ValidateExtractionOutput(line); err != nil {
+			t.Errorf("%s: %v", line, err)
+		}
+	}
+	if err := ValidateExtractionOutput(`MSG:5005,128,1,"dir\\","fmt","0"`); err == nil {
+		t.Fatal("accepted zero saved titles")
+	}
+	if msg, ok := parsePRGT(`PRGT:1,0,"Save \"a,b\" to C:\Movies"`); !ok || msg != `Save "a,b" to C:\Movies` {
+		t.Fatalf("escaped quote: %q", msg)
+	}
+}
+
+func TestInvalidDurationComponents(t *testing.T) {
+	for _, stamp := range []string{
+		"-1:00:00", "0:-1:00", "0:01:-1", "0:60:00", "0:00:60",
+		"0:00:NaN", "0:00:Inf", "0:00:-Inf", "0:00:1e40", "9223372036854775807:00:00",
+	} {
+		if got, err := ParseSeconds(stamp); err == nil {
+			t.Errorf("%q accepted as %d", stamp, got)
+		}
+	}
+	if got, err := ParseSeconds("1:02:03.999"); err != nil || got != 3723 {
+		t.Fatal(got, err)
+	}
+	if got, err := ParseSeconds("0:59:59.999"); err != nil || got != 3599 {
+		t.Fatal(got, err)
+	}
+}
+
+func TestInfoCallerDeadline(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), -time.Second)
+	defer cancel()
+	_, err := (&ExecRunner{command: []string{"sh"}}).Info(ctx, "drive")
+	if !errors.Is(err, context.DeadlineExceeded) || strings.Contains(err.Error(), "power cycle") {
+		t.Fatalf("caller deadline: %v", err)
 	}
 }

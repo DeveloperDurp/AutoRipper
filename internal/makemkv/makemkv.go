@@ -67,9 +67,9 @@ func (r *ExecRunner) baseCmd() []string {
 	return []string{"flatpak", "run", "--command=makemkvcon", "com.makemkv.MakeMKV"}
 }
 
-func (r *ExecRunner) Info(ctx context.Context, dev string) (InfoResult, error) {
+func (r *ExecRunner) Info(parent context.Context, dev string) (InfoResult, error) {
 	const infoTimeout = 5 * time.Minute
-	ctx, cancel := context.WithTimeout(ctx, infoTimeout)
+	ctx, cancel := context.WithTimeout(parent, infoTimeout)
 	defer cancel()
 	cmd, err := r.buildCmd(ctx, "-r", "--noscan", "--minlength=0", "info", "dev:"+dev)
 	if err != nil {
@@ -77,8 +77,11 @@ func (r *ExecRunner) Info(ctx context.Context, dev string) (InfoResult, error) {
 	}
 	out, err := cmd.CombinedOutput()
 	if err != nil {
+		if parent.Err() != nil {
+			return InfoResult{}, parent.Err()
+		}
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return InfoResult{}, fmt.Errorf("MakeMKV info timed out after %s (drive may need a power cycle)", infoTimeout)
+			return InfoResult{}, fmt.Errorf("MakeMKV info timed out after %s (drive may need a power cycle): %w", infoTimeout, ctx.Err())
 		}
 		return InfoResult{}, fmt.Errorf("MakeMKV info failed: %w: %s", err, tailMessages(string(out), 400))
 	}
@@ -378,15 +381,41 @@ func ParseSeconds(stamp string) (int, error) {
 	h, err1 := strconv.Atoi(parts[0])
 	m, err2 := strconv.Atoi(parts[1])
 	s, err3 := strconv.ParseFloat(parts[2], 64)
-	if err1 != nil || err2 != nil || err3 != nil {
+	if err1 != nil || err2 != nil || err3 != nil || h < 0 || m < 0 || m >= 60 || s < 0 || s >= 60 || math.IsNaN(s) {
 		return 0, fmt.Errorf("invalid duration %q", stamp)
 	}
-	return h*3600 + m*60 + int(s), nil
+	tail := m*60 + int(s)
+	if h > (math.MaxInt-tail)/3600 {
+		return 0, fmt.Errorf("duration overflows seconds %q", stamp)
+	}
+	return h*3600 + tail, nil
 }
 
 func parseCSVLine(s string) ([]string, error) {
-	// MakeMKV uses backslash-escaped quotes occasionally; convert \" to "" for RFC 4180 csv.Reader.
-	s = strings.ReplaceAll(s, `\"`, `""`)
+	// Decode MakeMKV escapes before CSV parsing. A lone backslash at
+	// the end of a quoted field belongs to the value, not the delimiter.
+	if strings.Contains(s, `\`) {
+		var b strings.Builder
+		quoted := false
+		for i := 0; i < len(s); i++ {
+			if s[i] == '"' {
+				quoted = !quoted
+			}
+			if quoted && s[i] == '\\' && i+1 < len(s) {
+				switch s[i+1] {
+				case '\\':
+					i++
+				case '"':
+					if i+2 < len(s) && !strings.HasPrefix(s[i+2:], `,"`) {
+						b.WriteByte('"')
+						i++
+					}
+				}
+			}
+			b.WriteByte(s[i])
+		}
+		s = b.String()
+	}
 	r := csv.NewReader(strings.NewReader(s))
 	r.LazyQuotes = true
 	return r.Read()

@@ -201,11 +201,12 @@ func TestDetectProbeErrors(t *testing.T) {
 	dm.driveStatus = func(string) (int, error) { probes++; return statusDiscOK, nil }
 	for _, tc := range []struct {
 		seq, script, stderr string
+		exitCode            int
 		rescan              bool
 	}{
 		{seq: "1"},
-		{seq: "2", script: "echo error >&2\nexit 2", stderr: "error\n"},
-		{seq: "2", script: "exit 2", rescan: true},
+		{seq: "2", script: "echo error >&2\nexit 2", stderr: "error\n", exitCode: 2},
+		{seq: "2", script: "exit 4", exitCode: 4, rescan: true},
 	} {
 		dm.diskSeqFn = func(string) (string, error) { return tc.seq, nil }
 		if tc.script != "" {
@@ -231,7 +232,7 @@ func TestDetectProbeErrors(t *testing.T) {
 				}
 			} else {
 				var exit *exec.ExitError
-				if !errors.As(err, &exit) || exit.ExitCode() != 2 || string(exit.Stderr) != tc.stderr {
+				if !errors.As(err, &exit) || exit.ExitCode() != tc.exitCode || string(exit.Stderr) != tc.stderr {
 					t.Errorf("blkid %q attempt %d: %v", tc.script, i, err)
 				}
 			}
@@ -669,8 +670,8 @@ func TestDetectIdleCacheStopsSpinPolling(t *testing.T) {
 		if statusCalls != maxUnreadableProbeAttempts || blkidCalls != maxUnreadableProbeAttempts {
 			t.Fatalf("poll 4 must not issue a fourth ioctl or blkid call, got status=%d blkid=%d", statusCalls, blkidCalls)
 		}
-		if udevCalls != maxUnreadableProbeAttempts+1 {
-			t.Fatalf("expected udev check on poll 4, got %d", udevCalls)
+		if udevCalls != 2*maxUnreadableProbeAttempts+1 {
+			t.Fatalf("expected udev checks around each empty probe and once on poll 4, got %d", udevCalls)
 		}
 	})
 
@@ -1119,5 +1120,119 @@ func TestDetectVolumeRetryAfterCooldown(t *testing.T) {
 	now = now.Add(failedProbeRetryDelay)
 	if got, err := dm.Detect(context.Background(), ""); err != nil || got.VolumeSet != "RECOVERED_VOLSET" || volCalls != maxUnreadableProbeAttempts+1 {
 		t.Fatalf("after cooldown: got %+v, %v, volCalls=%d", got, err, volCalls)
+	}
+}
+
+func TestSilentBlkidMissRejectsStaleIdentity(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	if err := os.WriteFile(filepath.Join(dir, "blkid"), []byte("#!/bin/sh\nexit 2\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	uuid := "stale"
+	probes := 0
+	dm := &LinuxManager{
+		diskSeqFn:          func(string) (string, error) { return "2", nil },
+		eventPollEnabledFn: func(string) bool { return true },
+		driveStatus:        func(string) (int, error) { probes++; return statusDiscOK, nil },
+		udevPropsFn: func(context.Context, string) map[string]string {
+			return map[string]string{"ID_CDROM_MEDIA": "1", "ID_FS_UUID": uuid, "DISKSEQ": "2"}
+		},
+	}
+	dm.blkidFn = func(ctx context.Context, dev string) (map[string]string, error) {
+		info, err := blkidProps(ctx, dev)
+		uuid = "during"
+		return info, err
+	}
+	for i, hint := range []string{"stale", "during", "", "stale", "during"} {
+		uuid = hint
+		if got, err := dm.Detect(t.Context(), "drive"); !errors.Is(err, ErrDiscUnreadable) || got.HasMedia {
+			t.Fatalf("poll %d: %+v, %v", i, got, err)
+		}
+	}
+	uuid = "late"
+	if got, err := dm.Detect(t.Context(), "drive"); err != nil || got.FSUUID != uuid || probes != maxUnreadableProbeAttempts {
+		t.Fatalf("late update: %+v, %v, probes %d", got, err, probes)
+	}
+	for _, uuid = range []string{"stale", "during"} {
+		if got, err := dm.Detect(t.Context(), "drive"); !errors.Is(err, ErrDiscUnreadable) || got.HasMedia || probes != maxUnreadableProbeAttempts {
+			t.Fatalf("replayed %q: %+v, %v, probes %d", uuid, got, err, probes)
+		}
+	}
+}
+
+func TestMonitoredPlaceholderRequiresDirectProbe(t *testing.T) {
+	probes, reads := 0, 0
+	dm := &LinuxManager{
+		diskSeqFn:          func(string) (string, error) { return "2", nil },
+		eventPollEnabledFn: func(string) bool { return true },
+		driveStatus:        func(string) (int, error) { probes++; return statusDiscOK, nil },
+		udevPropsFn: func(context.Context, string) map[string]string {
+			return map[string]string{"ID_CDROM_MEDIA": "1", "ID_FS_UUID": "0000-0000", "ID_CDROM_MEDIA_DVD": "1"}
+		},
+		blkidFn:     func(context.Context, string) (map[string]string, error) { return nil, nil },
+		volumeSetFn: func(string) (string, error) { reads++; return "", nil },
+	}
+	for range 8 {
+		if got, err := dm.Detect(t.Context(), "drive"); !errors.Is(err, ErrDiscUnreadable) || got.HasMedia {
+			t.Errorf("accepted placeholder: %+v, %v", got, err)
+		}
+	}
+	t.Logf("8 polls: %d direct probes, %d volume reads", probes, reads)
+	if probes != maxUnreadableProbeAttempts || reads != probes {
+		t.Fatalf("probes=%d reads=%d", probes, reads)
+	}
+}
+
+func TestRefreshPollingLossKeepsDVDMetadata(t *testing.T) {
+	polls := 0
+	dm := &LinuxManager{
+		diskSeqFn:          func(string) (string, error) { return "2", nil },
+		eventPollEnabledFn: func(string) bool { polls++; return polls == 2 },
+		driveStatus:        func(string) (int, error) { return statusDiscOK, nil },
+		udevPropsFn: func(context.Context, string) map[string]string {
+			return map[string]string{"ID_CDROM_MEDIA": "1", "ID_FS_UUID": "abc", "ID_CDROM_MEDIA_DVD": "1"}
+		},
+		blkidFn: func(context.Context, string) (map[string]string, error) {
+			return map[string]string{"ID_CDROM_MEDIA": "1", "ID_FS_UUID": "abc"}, nil
+		},
+		volumeSetFn: func(string) (string, error) { return "S2_D3", nil },
+	}
+	got, err := dm.RefreshAfterEvent(t.Context(), "drive", "2", "abc")
+	if err != nil || got == nil || !got.IsDVD || got.VolumeSet != "S2_D3" || got.DiskSeq != "" {
+		t.Fatalf("lost DVD metadata: %+v, %v", got, err)
+	}
+}
+
+func TestCancelledProbePreservesCache(t *testing.T) {
+	for _, at := range []string{"udev", "blkid"} {
+		t.Run(at, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			dm := &LinuxManager{
+				diskSeqFn:          func(string) (string, error) { return "2", nil },
+				eventPollEnabledFn: func(string) bool { return true },
+				driveStatus: func(string) (int, error) {
+					if ctx.Err() != nil {
+						t.Error("drive woken after cancellation")
+					}
+					return statusDiscOK, nil
+				},
+				udevPropsFn: func(context.Context, string) map[string]string {
+					if at == "udev" {
+						cancel()
+					}
+					return nil
+				},
+				blkidFn: func(context.Context, string) (map[string]string, error) { cancel(); return nil, ctx.Err() },
+			}
+			dm.setCachedProbeIfGen("drive", 0, probeCacheEntry{diskSeq: "2", monitored: true, unreadableAttempts: 1})
+			if _, err := dm.Detect(ctx, "drive"); !errors.Is(err, context.Canceled) {
+				t.Fatal(err)
+			}
+			if e, ok, gen := dm.getCachedProbe("drive"); !ok || gen != 0 || e.unreadableAttempts != 1 {
+				t.Fatalf("cancelled probe disturbed cache: %+v gen=%d", e, gen)
+			}
+		})
 	}
 }

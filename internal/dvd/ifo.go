@@ -167,8 +167,14 @@ func readExtent(r io.ReaderAt, ext fileExtent) ([]byte, error) {
 
 func findISO9660VideoTS(r io.ReaderAt) (map[string]fileExtent, error) {
 	pvd := make([]byte, sectorSize)
-	if _, err := r.ReadAt(pvd, 16*sectorSize); err != nil {
-		return nil, fmt.Errorf("read ISO 9660 PVD: %w", err)
+	// A boot record can precede the primary descriptor. Bound reads on malformed discs.
+	for sector := int64(16); sector < 16+64; sector++ {
+		if _, err := r.ReadAt(pvd, sector*sectorSize); err != nil {
+			return nil, fmt.Errorf("read ISO 9660 PVD: %w", err)
+		}
+		if string(pvd[1:6]) != "CD001" || pvd[0] == 0xff || pvd[0] == 1 {
+			break
+		}
 	}
 	if string(pvd[:6]) != "\x01CD001" {
 		return nil, errors.New("not an ISO 9660 DVD filesystem")
@@ -398,9 +404,14 @@ func (set *titleSet) parseTitleChapters(vtsNum, vtsTTN int) ([]uint64, uint64, s
 		// A chapter (PTT) spans from its starting program until the next PTT's program
 		// in the same PGC (or the end of the PGC for the final chapter in that PGC).
 		if len(chapters) > 0 && int(binary.BigEndian.Uint16(chapters)) == pgcn {
-			if next := int(binary.BigEndian.Uint16(chapters[2:])); next > pgn && next <= len(pgMap) {
-				endCell = int(pgMap[next-1]) - 1
+			next := int(binary.BigEndian.Uint16(chapters[2:]))
+			if next < 1 || next > len(pgMap) {
+				return nil, 0, "", errors.New("invalid PGC/PG reference")
 			}
+			if next <= pgn {
+				return nil, 0, "", errors.New("invalid chapter program order")
+			}
+			endCell = int(pgMap[next-1]) - 1
 		}
 		if startCell < 1 || startCell > endCell || endCell > len(cells) {
 			return nil, 0, "", errors.New("invalid chapter cell range")

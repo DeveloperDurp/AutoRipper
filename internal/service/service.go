@@ -273,12 +273,12 @@ func (s *Service) Subscribe() (<-chan model.AppState, func()) {
 	ch <- initial
 	s.subscribers[ch] = struct{}{}
 	s.mu.Unlock()
-	return ch, func() {
+	return ch, sync.OnceFunc(func() {
 		s.mu.Lock()
 		delete(s.subscribers, ch)
 		close(ch)
 		s.mu.Unlock()
-	}
+	})
 }
 
 func (s *Service) broadcastLocked() {
@@ -372,10 +372,13 @@ func (s *Service) StartWatcher(ctx context.Context) {
 				s.mu.Lock()
 				if unchangedLocked() {
 					s.lastSeenKey = ""
+					const removed = "Disc removed. Waiting for next disc..."
 					if s.state.Phase == "ready" || s.state.Phase == "done" || s.state.Phase == "error" || s.state.Scan != nil {
-						s.resetScanLocked("idle", "Disc removed. Waiting for next disc...")
-						s.broadcastLocked()
+						s.resetScanLocked("idle", removed)
+					} else {
+						s.state.Message = removed
 					}
+					s.broadcastLocked()
 				}
 				s.mu.Unlock()
 			}
@@ -562,11 +565,9 @@ func (s *Service) readDiscMetadata(ctx context.Context, props model.DriveProps) 
 		return nil, nil, err
 	}
 
-	var scan *model.DiscScan
-	var aliases map[string][]int
-
 	for attempt := 0; attempt < 2; attempt++ {
 		var (
+			aliases                 map[string][]int
 			label, alt, medium, gid string
 			titles, phys            []model.Title
 			order                   []model.Title
@@ -648,7 +649,7 @@ func (s *Service) readDiscMetadata(ctx context.Context, props model.DriveProps) 
 		for i, t := range order {
 			orderNums[i] = t.Number
 		}
-		scan = &model.DiscScan{
+		scan := &model.DiscScan{
 			Device:         props.Device,
 			Medium:         medium,
 			Label:          label,
