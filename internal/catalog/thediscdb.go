@@ -92,7 +92,7 @@ func (c *TheDiscDBClient) Lookup(ctx context.Context, value string, byID bool) (
 		return nil, "error", context.Canceled
 	}
 	if c.CacheDir != "" {
-		if cached := readCache[MediaNode](c.cachePath(value, byID)); cached != nil {
+		if cached := readCache[MediaNode](c.cachePath(value, byID)); len(cached) > 0 {
 			return cached, "cache", nil
 		}
 	}
@@ -210,10 +210,14 @@ func writeCache[T any](path, pattern string, nodes []T) error {
 func readCache[T any](path string) []T {
 	b, err := os.ReadFile(path)
 	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			log.Printf("Warning: catalog cache read failed: %v", err)
+		}
 		return nil
 	}
 	var nodes []T
 	if err := json.Unmarshal(b, &nodes); err != nil {
+		log.Printf("Warning: invalid catalog cache %q: %v", path, err)
 		return nil
 	}
 	return nodes

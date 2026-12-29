@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -197,62 +198,44 @@ func ScanExistingSeason(outputDir, media string, season int) map[int]bool {
 
 const maxEpisodeNumber = 9999
 
-// ParseEpisodeSpan parses an episode number or bounded range ("1", "01", "1-2") into [start, end].
-func ParseEpisodeSpan(ep string) (start, end int, ok bool) {
-	return parseEpisodeSpan(ep)
+type parsedEpisode struct {
+	model.CatalogEpisode
+	season, start, end int
 }
 
-func parseEpisodeSpan(ep string) (start, end int, ok bool) {
-	return plex.ParseEpisodeSpan(ep)
-}
-
-func parseEpisodeIdentity(entry EntryNode) (snInt int, snNorm, epStr string, epStart, epEnd int, ok bool) {
-	if entry.Item == nil || entry.Item.Type != "Episode" || strings.TrimSpace(entry.Item.Title) == "" {
-		return 0, "", "", 0, 0, false
+func parseEpisodeIdentity(entry EntryNode) (ep parsedEpisode, ok bool) {
+	if entry.Item == nil || entry.Item.Type != "Episode" {
+		return ep, false
 	}
-	snNorm = normalizeSeasonStr(entry.Item.Season)
+	ep.Title = strings.TrimSpace(entry.Item.Title)
+	ep.Season = normalizeSeasonStr(entry.Item.Season)
 	var err error
-	snInt, err = strconv.Atoi(snNorm)
-	if err != nil || snInt < 0 || snInt > maxEpisodeNumber {
-		return 0, "", "", 0, 0, false
+	ep.season, err = strconv.Atoi(ep.Season)
+	if ep.Title == "" || err != nil || ep.season < 0 || ep.season > maxEpisodeNumber {
+		return ep, false
 	}
-	epStr = strings.TrimSpace(entry.Item.Episode)
-	epStart, epEnd, ok = parseEpisodeSpan(epStr)
-	if !ok {
-		return 0, "", "", 0, 0, false
-	}
-	return snInt, snNorm, epStr, epStart, epEnd, true
+	ep.Episode = strings.TrimSpace(entry.Item.Episode)
+	ep.start, ep.end, ok = plex.ParseEpisodeSpan(ep.Episode)
+	return ep, ok
 }
 
-func parseUsableEpisode(entry EntryNode) (snInt int, snNorm, epStr string, epStart, epEnd, dur int, ok bool) {
-	snInt, snNorm, epStr, epStart, epEnd, ok = parseEpisodeIdentity(entry)
+// Short disc placeholders carry metadata only and cannot establish a season.
+func parseEpisodeEntry(entry EntryNode) (ep parsedEpisode, shortStub, ok bool) {
+	ep, ok = parseEpisodeIdentity(entry)
 	if !ok {
-		return 0, "", "", 0, 0, 0, false
+		return ep, false, false
 	}
 	if strings.TrimSpace(entry.Duration) != "" {
-		parsed, err := makemkv.ParseSeconds(entry.Duration)
-		if err != nil || parsed < 300 {
-			return 0, "", "", 0, 0, 0, false
+		seconds, err := makemkv.ParseSeconds(entry.Duration)
+		if err != nil || seconds <= 0 {
+			return ep, false, false
 		}
-		dur = parsed
+		if seconds < 300 {
+			return ep, true, true
+		}
+		ep.Seconds = seconds
 	}
-	return snInt, snNorm, epStr, epStart, epEnd, dur, true
-}
-
-// parseShortDurationEpisode parses an Episode entry with valid metadata whose catalog duration
-// is a non-zero short placeholder (< 5 minutes, e.g. a 7-second mis-tagged playlist on TheDiscDB).
-// Such entries are never treated as valid runtimes and never count toward HasSeasonEpisodes on
-// their own, but can recover missing episode metadata in a season that already has real episodes.
-func parseShortDurationEpisode(entry EntryNode) (snInt int, snNorm, epStr string, epStart, epEnd int, ok bool) {
-	snInt, snNorm, epStr, epStart, epEnd, ok = parseEpisodeIdentity(entry)
-	if !ok {
-		return 0, "", "", 0, 0, false
-	}
-	parsed, err := makemkv.ParseSeconds(entry.Duration)
-	if err != nil || parsed <= 0 || parsed >= 300 {
-		return 0, "", "", 0, 0, false
-	}
-	return snInt, snNorm, epStr, epStart, epEnd, true
+	return ep, false, true
 }
 
 // HasEpisodeGap reports whether eps has an internal episode numbering gap within any season
@@ -261,7 +244,7 @@ func HasEpisodeGap(eps []model.CatalogEpisode) bool {
 	var prevSeason string
 	prevEnd := 0
 	for _, ep := range eps {
-		start, end, ok := parseEpisodeSpan(ep.Episode)
+		start, end, ok := plex.ParseEpisodeSpan(ep.Episode)
 		if !ok {
 			continue
 		}
@@ -287,11 +270,8 @@ func HasSeasonEpisodes(nodes []MediaNode, season int) bool {
 		for _, rel := range media.Releases {
 			for _, disc := range rel.Discs {
 				for _, entry := range disc.Titles {
-					_, snNorm, _, _, _, _, ok := parseUsableEpisode(entry)
-					if !ok {
-						continue
-					}
-					if want != "" && snNorm != want {
+					ep, short, ok := parseEpisodeEntry(entry)
+					if !ok || short || (want != "" && ep.Season != want) {
 						continue
 					}
 					return true
@@ -317,20 +297,19 @@ func CanonicalMediaTitle(nodes []MediaNode) string {
 // duration or omitted disc), missing non-overlapping episodes are supplemented from sibling
 // releases of the same show (e.g. another edition, TVMaze, or extended cuts with duration cleared)
 // and short-duration metadata entries within the same release.
-func ExtractSeasonEpisodes(nodes []MediaNode, season int, outputDir string) (string, []model.CatalogEpisode) {
+func ExtractSeasonEpisodes(nodes []MediaNode, season int, outputDir string) []model.CatalogEpisode {
 	mediaTitle := CanonicalMediaTitle(nodes)
 	if mediaTitle == "" {
-		return "", nil
+		return nil
 	}
 
 	type releaseCandidate struct {
-		mediaTitle  string
-		mediaYear   int
-		relTitle    string
-		isAltCut    bool
-		hasRuntimes bool
-		eps         []model.CatalogEpisode
-		shortEps    []model.CatalogEpisode
+		mediaTitle    string
+		mediaYear     int
+		isTVMaze      bool
+		isAltCut      bool
+		hasRuntimes   bool
+		eps, shortEps []parsedEpisode
 	}
 
 	wantSeason := ""
@@ -350,113 +329,69 @@ func ExtractSeasonEpisodes(nodes []MediaNode, season int, outputDir string) (str
 		if cur.hasRuntimes != cand.hasRuntimes {
 			return cand.hasRuntimes
 		}
-		curTVMaze := cur.relTitle == "TVMaze Episode Guide"
-		candTVMaze := cand.relTitle == "TVMaze Episode Guide"
-		if curTVMaze != candTVMaze {
-			return !candTVMaze
+		if cur.isTVMaze != cand.isTVMaze {
+			return !cand.isTVMaze
 		}
 		return len(cand.eps) > len(cur.eps)
 	}
 
+	compare := func(a, b parsedEpisode) int {
+		if a.season != b.season {
+			return a.season - b.season
+		}
+		return a.start - b.start
+	}
 	for _, media := range nodes {
 		mt := strings.TrimSpace(media.Title)
 		if mt == "" {
 			mt = mediaTitle
 		}
 		for _, rel := range media.Releases {
-			byKey := make(map[string]model.CatalogEpisode)
-			shortByKey := make(map[string]model.CatalogEpisode)
-			type epSort struct {
-				sn    int
-				epNum int
-				key   string
+			type key struct{ season, start int }
+			type episodeSet struct {
+				index map[key]int
+				eps   []parsedEpisode
 			}
-			var keys []epSort
-			var shortKeys []epSort
+			regular := episodeSet{index: make(map[key]int)}
+			short := episodeSet{index: make(map[key]int)}
 			usableSeasons := make(map[int]bool)
-			hasRuntimes := false
-
 			for _, disc := range rel.Discs {
 				for _, entry := range disc.Titles {
-					snInt, snNorm, epStr, epInt, _, dur, ok := parseUsableEpisode(entry)
-					if !ok {
-						sSnInt, sSnNorm, sEpStr, sEpInt, _, sOK := parseShortDurationEpisode(entry)
-						if !sOK || (wantSeason != "" && sSnNorm != wantSeason) {
-							continue
-						}
-						sk := fmt.Sprintf("%d:%d", sSnInt, sEpInt)
-						scand := model.CatalogEpisode{
-							Season:  sSnNorm,
-							Episode: sEpStr,
-							Title:   strings.TrimSpace(entry.Item.Title),
-						}
-						if prev, exists := shortByKey[sk]; exists {
-							if isExtendedTitle(prev.Title) && !isExtendedTitle(scand.Title) {
-								shortByKey[sk] = scand
-							}
-							continue
-						}
-						shortByKey[sk] = scand
-						shortKeys = append(shortKeys, epSort{sn: sSnInt, epNum: sEpInt, key: sk})
+					ep, stub, ok := parseEpisodeEntry(entry)
+					if !ok || (wantSeason != "" && ep.Season != wantSeason) {
 						continue
 					}
-					if wantSeason != "" && snNorm != wantSeason {
-						continue
+					dst := &regular
+					if stub {
+						dst = &short
+					} else if ep.Seconds > 0 {
+						usableSeasons[ep.season] = true
 					}
-					if dur > 0 {
-						hasRuntimes = true
-						usableSeasons[snInt] = true
-					}
-					k := fmt.Sprintf("%d:%d", snInt, epInt)
-					cand := model.CatalogEpisode{
-						Season:  snNorm,
-						Episode: epStr,
-						Title:   strings.TrimSpace(entry.Item.Title),
-						Seconds: dur,
-					}
-					if prev, exists := byKey[k]; exists {
-						if preferEpisode(cand.Seconds, cand.Title, prev.Seconds, prev.Title) {
-							byKey[k] = cand
+					k := key{ep.season, ep.start}
+					if i, exists := dst.index[k]; exists {
+						if preferEpisode(ep.Seconds, ep.Title, dst.eps[i].Seconds, dst.eps[i].Title) {
+							dst.eps[i] = ep
 						}
-						continue
+					} else {
+						dst.index[k] = len(dst.eps)
+						dst.eps = append(dst.eps, ep)
 					}
-					byKey[k] = cand
-					keys = append(keys, epSort{sn: snInt, epNum: epInt, key: k})
 				}
 			}
-			if len(keys) == 0 {
+			if len(regular.eps) == 0 {
 				continue
 			}
-			sort.Slice(keys, func(i, j int) bool {
-				if keys[i].sn != keys[j].sn {
-					return keys[i].sn < keys[j].sn
-				}
-				return keys[i].epNum < keys[j].epNum
-			})
-			eps := make([]model.CatalogEpisode, 0, len(keys))
-			for _, k := range keys {
-				eps = append(eps, byKey[k.key])
-			}
-			sort.Slice(shortKeys, func(i, j int) bool {
-				if shortKeys[i].sn != shortKeys[j].sn {
-					return shortKeys[i].sn < shortKeys[j].sn
-				}
-				return shortKeys[i].epNum < shortKeys[j].epNum
-			})
-			var shortEps []model.CatalogEpisode
-			for _, k := range shortKeys {
-				if usableSeasons[k.sn] {
-					shortEps = append(shortEps, shortByKey[k.key])
-				}
-			}
+			short.eps = slices.DeleteFunc(short.eps, func(ep parsedEpisode) bool { return !usableSeasons[ep.season] })
+			slices.SortFunc(regular.eps, compare)
+			slices.SortFunc(short.eps, compare)
 			rc := &releaseCandidate{
 				mediaTitle:  mt,
 				mediaYear:   media.Year,
-				relTitle:    rel.Title,
+				isTVMaze:    rel.Title == tvmazeReleaseTitle,
 				isAltCut:    isExtendedTitle(rel.Title),
-				hasRuntimes: hasRuntimes,
-				eps:         eps,
-				shortEps:    shortEps,
+				hasRuntimes: len(usableSeasons) > 0,
+				eps:         regular.eps,
+				shortEps:    short.eps,
 			}
 			candidates = append(candidates, rc)
 			if isBetter(rc, best) {
@@ -465,22 +400,16 @@ func ExtractSeasonEpisodes(nodes []MediaNode, season int, outputDir string) (str
 		}
 	}
 	if best == nil {
-		return mediaTitle, nil
+		return nil
 	}
 
 	// Build merged episode list starting from best, then supplement missing non-overlapping
 	// episodes from same-show sibling releases and same-release short-duration metadata entries.
-	merged := make([]model.CatalogEpisode, 0, len(best.eps))
+	// Filtering the sorted best release in place never writes past the current entry.
+	merged := best.eps[:0]
 	covered := make(map[int]map[int]bool)
-	tryAdd := func(ep model.CatalogEpisode, keepSeconds bool) {
-		snInt, err := strconv.Atoi(normalizeSeasonStr(ep.Season))
-		if err != nil || snInt < 0 {
-			return
-		}
-		epStart, epEnd, ok := parseEpisodeSpan(ep.Episode)
-		if !ok {
-			return
-		}
+	tryAdd := func(ep parsedEpisode, keepSeconds bool) {
+		snInt, epStart, epEnd := ep.season, ep.start, ep.end
 		if covered[snInt] == nil {
 			covered[snInt] = make(map[int]bool)
 		}
@@ -501,85 +430,56 @@ func ExtractSeasonEpisodes(nodes []MediaNode, season int, outputDir string) (str
 		tryAdd(ep, true)
 	}
 
-	// 1. Other non-alt-cut releases with runtimes (preserve standard runtimes; clear extended-cut episode runtimes).
+	// Keep sibling order within each pass. Disc stubs must precede metadata
+	// guides so combined spans survive when a guide lists separate episodes.
+	var stubs, guides, alternate [][]parsedEpisode
 	for _, rc := range candidates {
-		if rc == best || rc.isAltCut || !rc.hasRuntimes || !sameShowIdentity(best.mediaTitle, best.mediaYear, best.relTitle == "TVMaze Episode Guide", rc.mediaTitle, rc.mediaYear, rc.relTitle == "TVMaze Episode Guide") {
+		if rc == best || !sameShowIdentity(best.mediaTitle, best.mediaYear, best.isTVMaze, rc.mediaTitle, rc.mediaYear, rc.isTVMaze) {
 			continue
 		}
-		for _, ep := range rc.eps {
-			tryAdd(ep, !isExtendedTitle(ep.Title))
-		}
-	}
-	// 2. Same-release short-duration metadata entries (duration cleared) run before metadata-only
-	// guides like TVMaze so disc-level combined spans (e.g. E01-02) are preserved instead of split.
-	for _, ep := range best.shortEps {
-		tryAdd(ep, false)
-	}
-	// 2b. Compatible non-alt-cut sibling short-duration metadata entries (duration cleared) before TVMaze.
-	for _, rc := range candidates {
-		if rc == best || rc.isAltCut || len(rc.shortEps) == 0 || !sameShowIdentity(best.mediaTitle, best.mediaYear, best.relTitle == "TVMaze Episode Guide", rc.mediaTitle, rc.mediaYear, rc.relTitle == "TVMaze Episode Guide") {
+		if rc.isAltCut {
+			alternate = append(alternate, rc.eps)
 			continue
 		}
-		for _, ep := range rc.shortEps {
-			tryAdd(ep, false)
-		}
-	}
-	// 3. Other non-alt-cut metadata-only releases (e.g. TVMaze Episode Guide).
-	for _, rc := range candidates {
-		if rc == best || rc.isAltCut || rc.hasRuntimes || !sameShowIdentity(best.mediaTitle, best.mediaYear, best.relTitle == "TVMaze Episode Guide", rc.mediaTitle, rc.mediaYear, rc.relTitle == "TVMaze Episode Guide") {
-			continue
-		}
-		for _, ep := range rc.eps {
-			tryAdd(ep, false)
-		}
-	}
-	// 4. Alt-cut releases of the same show (e.g. Superfan Extended Episodes) with duration cleared.
-	for _, rc := range candidates {
-		if rc == best || !rc.isAltCut || !sameShowIdentity(best.mediaTitle, best.mediaYear, best.relTitle == "TVMaze Episode Guide", rc.mediaTitle, rc.mediaYear, rc.relTitle == "TVMaze Episode Guide") {
-			continue
-		}
-		for _, ep := range rc.eps {
-			tryAdd(ep, false)
-		}
-	}
-
-	sort.Slice(merged, func(i, j int) bool {
-		si, _ := strconv.Atoi(normalizeSeasonStr(merged[i].Season))
-		sj, _ := strconv.Atoi(normalizeSeasonStr(merged[j].Season))
-		if si != sj {
-			return si < sj
-		}
-		ei, _, _ := parseEpisodeSpan(merged[i].Episode)
-		ej, _, _ := parseEpisodeSpan(merged[j].Episode)
-		return ei < ej
-	})
-
-	// Mark episodes already present in outputDir (requiring full coverage of multi-episode spans).
-	if outputDir != "" {
-		existingBySeason := make(map[int]map[int]bool)
-		for i := range merged {
-			snInt, err := strconv.Atoi(merged[i].Season)
-			if err != nil || snInt < 0 {
-				continue
+		if rc.hasRuntimes {
+			for _, ep := range rc.eps {
+				tryAdd(ep, !isExtendedTitle(ep.Title))
 			}
-			ex, loaded := existingBySeason[snInt]
-			if !loaded {
-				ex = ScanExistingSeason(outputDir, best.mediaTitle, snInt)
-				existingBySeason[snInt] = ex
+			stubs = append(stubs, rc.shortEps)
+		} else {
+			guides = append(guides, rc.eps)
+		}
+	}
+	addFrom := func(groups ...[]parsedEpisode) {
+		for _, eps := range groups {
+			for _, ep := range eps {
+				tryAdd(ep, false)
 			}
-			if epStart, epEnd, ok := parseEpisodeSpan(merged[i].Episode); ok && len(ex) > 0 {
-				allCovered := true
-				for ep := epStart; ep <= epEnd; ep++ {
-					if !ex[ep] {
-						allCovered = false
-						break
-					}
+		}
+	}
+	addFrom(best.shortEps)
+	addFrom(stubs...)
+	addFrom(guides...)
+	addFrom(alternate...)
+	slices.SortFunc(merged, compare)
+	result := make([]model.CatalogEpisode, len(merged))
+	var existing map[int]bool
+	for i, ep := range merged {
+		if outputDir != "" {
+			if i == 0 || ep.season != merged[i-1].season {
+				existing = ScanExistingSeason(outputDir, best.mediaTitle, ep.season)
+			}
+			ep.Exists = true
+			for n := ep.start; n <= ep.end; n++ {
+				if !existing[n] {
+					ep.Exists = false
+					break
 				}
-				merged[i].Exists = allCovered
 			}
 		}
+		result[i] = ep.CatalogEpisode
 	}
-	return best.mediaTitle, merged
+	return result
 }
 
 func isExtendedTitle(s string) bool {
@@ -600,8 +500,11 @@ func (c Choices) add(titleNum, rank int, m model.Match) {
 	c[titleNum][rank][m] = struct{}{}
 }
 
-func (c Choices) hasEpisodeMatch(titleNum int) bool {
-	for _, matches := range c[titleNum] {
+func (c Choices) hasEpisodeMatchAtLeast(titleNum, minRank int) bool {
+	for rank, matches := range c[titleNum] {
+		if rank < minRank {
+			continue
+		}
 		for m := range matches {
 			if m.Kind == "Episode" {
 				return true
@@ -659,6 +562,11 @@ type epSpan struct {
 	end   int
 }
 
+func normalizeTitleCompare(s string) string {
+	return strings.Join(strings.FieldsFunc(strings.ToLower(s), func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9')
+	}), " ")
+}
 func sameShowIdentity(titleA string, yearA int, isTVMazeA bool, titleB string, yearB int, isTVMazeB bool) bool {
 	if yearA != 0 && yearB != 0 && yearA != yearB {
 		return false
@@ -732,7 +640,7 @@ func MatchCatalogWithOptions(nodes []MediaNode, titles []model.Title, order []mo
 					}
 					dur := 0
 					hasDur := false
-					if entry.Duration != "" {
+					if entry.Item.Type != "Episode" && entry.Duration != "" {
 						parsed, err := makemkv.ParseSeconds(entry.Duration)
 						if err != nil {
 							continue
@@ -749,12 +657,18 @@ func MatchCatalogWithOptions(nodes []MediaNode, titles []model.Title, order []mo
 						Episode: ep,
 					}
 					if m.Kind == "Episode" {
-						snInt, snNorm, _, epInt, epEnd, _, ok := parseUsableEpisode(entry)
-						if !ok {
-							if sSnInt, sSnNorm, _, sEpInt, sEpEnd, sOK := parseShortDurationEpisode(entry); sOK && sSnInt > 0 {
-								shortSeasons[sSnNorm] = append(shortSeasons[sSnNorm], epEntry{
-									epNum:         sEpInt,
-									epEnd:         sEpEnd,
+						parsed, stub, ok := parseEpisodeEntry(entry)
+						// Match only an absent duration as metadata. Whitespace alone is malformed here.
+						if !ok || (entry.Duration != "" && strings.TrimSpace(entry.Duration) == "") {
+							continue
+						}
+						dur, hasDur = parsed.Seconds, parsed.Seconds > 0
+						snNorm := parsed.Season
+						if stub {
+							if parsed.season > 0 {
+								shortSeasons[snNorm] = append(shortSeasons[snNorm], epEntry{
+									epNum:         parsed.start,
+									epEnd:         parsed.end,
 									discIdx:       discIdx,
 									fromShortStub: true,
 									match:         m,
@@ -773,10 +687,10 @@ func MatchCatalogWithOptions(nodes []MediaNode, titles []model.Title, order []mo
 						// Keep Season 00 specials eligible for exact catalog matching (below), native DVD
 						// whole-disc source matching, and the UI picker, but exclude them from fuzzy runtime
 						// pools so unknown-season discs are never auto-ripped as Season 00.
-						if snInt > 0 {
+						if parsed.season > 0 {
 							seasons[snNorm] = append(seasons[snNorm], epEntry{
-								epNum:    epInt,
-								epEnd:    epEnd,
+								epNum:    parsed.start,
+								epEnd:    parsed.end,
 								duration: dur,
 								discIdx:  discIdx,
 								match:    m,
@@ -920,7 +834,7 @@ func MatchCatalogWithOptions(nodes []MediaNode, titles []model.Title, order []mo
 				extraMatches:     bestExtraMatches,
 				isAltCut:         isExtendedTitle(release.Title),
 				isMetadataOnly:   len(seasons) > 0 && !hasAnyPositiveDur,
-				isTVMaze:         release.Title == "TVMaze Episode Guide",
+				isTVMaze:         release.Title == tvmazeReleaseTitle,
 				hasShortStub:     hasAnyShortStub,
 			})
 		}
@@ -948,7 +862,7 @@ func MatchCatalogWithOptions(nodes []MediaNode, titles []model.Title, order []mo
 		for _, rs := range releaseSummaries {
 			if rs.matchedDisc >= 0 && rs.extraScore == bestGlobalExtraScore {
 				for tNum, m := range rs.extraMatches {
-					if !choices.hasEpisodeMatch(tNum) {
+					if !choices.hasEpisodeMatchAtLeast(tNum, 1) {
 						choices.add(tNum, model.RankFlatCorroborated, m)
 					}
 				}
@@ -983,7 +897,7 @@ func MatchCatalogWithOptions(nodes []MediaNode, titles []model.Title, order []mo
 	if !dvdTied && len(order) >= 2 {
 		anyMatched := false
 		for _, t := range order {
-			if choices.hasEpisodeMatch(t.Number) {
+			if choices.hasEpisodeMatchAtLeast(t.Number, 1) {
 				anyMatched = true
 				break
 			}
@@ -1069,26 +983,9 @@ func MatchCatalogWithOptions(nodes []MediaNode, titles []model.Title, order []mo
 			// Stage 2: fall back to raw TVMaze metadata-only guides unless Stage 1 already produced
 			// a corroborated (or stronger) Play All episode match; weak RankFlatAmbiguous matches
 			// must not block a corroborated unripped tail from TVMaze.
-			stage1Corroborated := false
-			for _, t := range order {
-				for r, ms := range choices[t.Number] {
-					if r < model.RankFlatCorroborated {
-						continue
-					}
-					for m := range ms {
-						if m.Kind == "Episode" {
-							stage1Corroborated = true
-							break
-						}
-					}
-					if stage1Corroborated {
-						break
-					}
-				}
-				if stage1Corroborated {
-					break
-				}
-			}
+			stage1Corroborated := slices.ContainsFunc(order, func(t model.Title) bool {
+				return choices.hasEpisodeMatchAtLeast(t.Number, model.RankFlatCorroborated)
+			})
 			if !stage1Corroborated {
 				for _, rs := range releaseSummaries {
 					if !rs.isTVMaze {
@@ -1157,7 +1054,7 @@ func (opts MatchOptions) discLabel(used map[int]bool) int {
 func firstDiscEpisode(eps []durEntry) int {
 	first := 0
 	for _, e := range eps {
-		if start, _, ok := parseEpisodeSpan(e.match.Episode); ok && (first == 0 || start < first) {
+		if start, _, ok := plex.ParseEpisodeSpan(e.match.Episode); ok && (first == 0 || start < first) {
 			first = start
 		}
 	}
@@ -1235,7 +1132,7 @@ func matchDVDSources(titles []model.Title, disc DiscNode, discSeasonEpTotal int,
 			if len(matched) != 1 || used[matched[0].Number] {
 				return nil
 			}
-			start, end, _ := parseEpisodeSpan(ep.match.Episode)
+			start, end, _ := plex.ParseEpisodeSpan(ep.match.Episode)
 			if !matchesConfirmedEpisode(matched[0].Number, normalizeSeasonStr(ep.match.Season), start, end, opts.ConfirmedTitleEpisodes) {
 				return nil
 			}
@@ -1309,14 +1206,7 @@ func applyDVDDiscMatches(choices Choices, matches []dvdDiscMatch) bool {
 	// runtime-only tiers (< RankCatalog) across the entire scan so matchDiscRuntimes/matchRuns
 	// cannot auto-select titles (including non-overlapping slots) from different discs.
 	for titleNum := range choices {
-		for r := range choices[titleNum] {
-			if r < model.RankCatalog {
-				delete(choices[titleNum], r)
-			}
-		}
-		if len(choices[titleNum]) == 0 {
-			delete(choices, titleNum)
-		}
+		choices.deleteRanksBelow(titleNum, model.RankCatalog)
 	}
 	for _, tied := range topMatches {
 		for _, h := range tied.epHits {
@@ -1374,6 +1264,28 @@ func matchStandaloneExtras(titles []model.Title, orderSet map[int]bool, playAllN
 	return matched
 }
 
+func maxEpisodeNumberIn(existing map[int]bool) int {
+	highest := 0
+	for ep := range existing {
+		highest = max(highest, ep)
+	}
+	return highest
+}
+
+func partitionUnripped[T any](pool []T, existing map[int]bool, episodes func(T) []epEntry) (unripped, nextAfter []T) {
+	maxExisting := maxEpisodeNumberIn(existing)
+	for _, item := range pool {
+		eps := episodes(item)
+		if overlapsExisting(eps, existing) {
+			continue
+		}
+		unripped = append(unripped, item)
+		if maxExisting > 0 && eps[0].epNum == maxExisting+1 {
+			nextAfter = append(nextAfter, item)
+		}
+	}
+	return unripped, nextAfter
+}
 func overlapsExisting(eps []epEntry, existing map[int]bool) bool {
 	for _, e := range eps {
 		for ep := e.epNum; ep <= e.epEnd; ep++ {
@@ -1489,7 +1401,7 @@ func matchFlatPlayAll(
 	matchedExtraDisc int,
 	extraScore int,
 	globalExtrasAnchored map[string]map[int]bool,
-	retainedStrong map[int]map[model.Match]struct{},
+	retainedStrong []strongEpisode,
 	knownMultiSpans map[string][]epSpan,
 	displacedStubSeasons map[string]bool,
 	requirePrimaryEntry bool,
@@ -1650,22 +1562,7 @@ func matchFlatPlayAll(
 		// Never auto-select based on library gaps alone (which could mislabel a reinserted disc);
 		// require inserted-disc extras corroboration (hasExtrasAnchor) before promoting to RankFlatLikely.
 		if len(opts.ExistingEpisodes) > 0 {
-			maxExisting := 0
-			for ep := range opts.ExistingEpisodes {
-				if ep > maxExisting {
-					maxExisting = ep
-				}
-			}
-			var unripped []flatWindow
-			var nextAfter []flatWindow
-			for _, w := range pool {
-				if !overlapsExisting(w.eps, opts.ExistingEpisodes) {
-					unripped = append(unripped, w)
-					if maxExisting > 0 && w.eps[0].epNum == maxExisting+1 {
-						nextAfter = append(nextAfter, w)
-					}
-				}
-			}
+			unripped, nextAfter := partitionUnripped(pool, opts.ExistingEpisodes, func(w flatWindow) []epEntry { return w.eps })
 			if len(unripped) == 1 {
 				seasonUnrippedCount := 0
 				for _, w := range windows {
@@ -1766,7 +1663,7 @@ func matchSubsequenceRuns(
 	matchedInOrder := 0
 	prevRunMatches := make(map[int]map[model.Match]struct{})
 	for _, t := range order {
-		if choices.hasEpisodeMatch(t.Number) {
+		if choices.hasEpisodeMatchAtLeast(t.Number, 1) {
 			matchedInOrder++
 		}
 		for r, ms := range choices[t.Number] {
@@ -1979,21 +1876,7 @@ func matchSubsequenceRuns(
 		// otherwise withhold promotion and mark all candidates ambiguous.
 		clearWeakerOrderRuns(choices, order)
 		if !hasAmbiguousAtL && len(opts.ExistingEpisodes) > 0 {
-			maxExisting := 0
-			for ep := range opts.ExistingEpisodes {
-				if ep > maxExisting {
-					maxExisting = ep
-				}
-			}
-			var unripped, nextAfter []*subseqGroup
-			for _, g := range groups {
-				if !overlapsExisting(g.rep.eps, opts.ExistingEpisodes) {
-					unripped = append(unripped, g)
-					if maxExisting > 0 && g.rep.eps[0].epNum == maxExisting+1 {
-						nextAfter = append(nextAfter, g)
-					}
-				}
-			}
+			unripped, nextAfter := partitionUnripped(groups, opts.ExistingEpisodes, func(g *subseqGroup) []epEntry { return g.rep.eps })
 			if len(unripped) == 1 {
 				g := unripped[0]
 				otherExtrasAnchored := false
@@ -2045,24 +1928,25 @@ func addSubseqGroup(choices Choices, order []model.Title, g *subseqGroup, rank i
 	}
 }
 
-func collectRetainedStrongEpisodeMatches(choices Choices) map[int]map[model.Match]struct{} {
-	var retained map[int]map[model.Match]struct{}
+type strongEpisode struct {
+	titleNum   int
+	season     string
+	start, end int
+	valid      bool
+}
+
+func collectRetainedStrongEpisodeMatches(choices Choices) []strongEpisode {
+	var retained []strongEpisode
 	for tNum, ranks := range choices {
-		for r, ms := range ranks {
-			if r < model.RankFlatAmbiguous {
+		for rank, matches := range ranks {
+			if rank < model.RankFlatAmbiguous {
 				continue
 			}
-			for mItem := range ms {
-				if mItem.Kind != "Episode" {
-					continue
+			for m := range matches {
+				if m.Kind == "Episode" {
+					start, end, ok := plex.ParseEpisodeSpan(m.Episode)
+					retained = append(retained, strongEpisode{tNum, normalizeSeasonStr(m.Season), start, end, ok})
 				}
-				if retained == nil {
-					retained = make(map[int]map[model.Match]struct{})
-				}
-				if retained[tNum] == nil {
-					retained[tNum] = make(map[model.Match]struct{})
-				}
-				retained[tNum][mItem] = struct{}{}
 			}
 		}
 	}
@@ -2081,7 +1965,14 @@ func normalizeSeasonStr(raw string) string {
 	return norm
 }
 
-func subseqCompatibleWithRetainedMatches(order []model.Title, indices []int, sn string, w []epEntry, retained map[int]map[model.Match]struct{}) bool {
+func (owner strongEpisode) conflicts(sameTitle bool, season string, start, end int) bool {
+	if sameTitle {
+		return !owner.valid || owner.season != season || owner.start != start || owner.end != end
+	}
+	return owner.valid && owner.season == season && start <= owner.end && end >= owner.start
+}
+
+func subseqCompatibleWithRetainedMatches(order []model.Title, indices []int, sn string, w []epEntry, retained []strongEpisode) bool {
 	if len(retained) == 0 {
 		return true
 	}
@@ -2089,25 +1980,17 @@ func subseqCompatibleWithRetainedMatches(order []model.Title, indices []int, sn 
 	for slot, idx := range indices {
 		titleToSlot[order[idx].Number] = slot
 	}
-	for tNum, ms := range retained {
-		slot, matched := titleToSlot[tNum]
-		for pm := range ms {
-			pmSeason := normalizeSeasonStr(pm.Season)
-			pmStart, pmEnd, pmOK := parseEpisodeSpan(pm.Episode)
-			if matched {
-				if pmSeason != sn || !pmOK || pmStart != w[slot].epNum || pmEnd != w[slot].epEnd {
-					return false
-				}
-				continue
+	for _, owner := range retained {
+		if slot, matched := titleToSlot[owner.titleNum]; matched {
+			if owner.conflicts(true, sn, w[slot].epNum, w[slot].epEnd) {
+				return false
 			}
-			// Another title (skipped Play All title or non-Play-All title) owns a retained
-			// stronger match: reject if it claims an overlapping episode span in the same season.
-			if pmSeason == sn && pmOK {
-				for _, e := range w {
-					if e.epNum <= pmEnd && e.epEnd >= pmStart {
-						return false
-					}
-				}
+			continue
+		}
+		// Titles outside the run still own their episode spans.
+		for _, e := range w {
+			if owner.conflicts(false, sn, e.epNum, e.epEnd) {
+				return false
 			}
 		}
 	}
@@ -2168,7 +2051,7 @@ func conflictsWithPrevRuns(order []model.Title, c subseqCandidate, prevRunMatche
 		}
 		want := c.eps[slot]
 		for pm := range prev {
-			start, end, ok := parseEpisodeSpan(pm.Episode)
+			start, end, ok := plex.ParseEpisodeSpan(pm.Episode)
 			if normalizeSeasonStr(pm.Season) != c.season || !ok || start != want.epNum || end != want.epEnd {
 				return true
 			}
@@ -2177,20 +2060,20 @@ func conflictsWithPrevRuns(order []model.Title, c subseqCandidate, prevRunMatche
 	return false
 }
 
+func (c Choices) deleteRanksBelow(titleNum, minRank int) {
+	for r := range c[titleNum] {
+		if r < minRank {
+			delete(c[titleNum], r)
+		}
+	}
+	if len(c[titleNum]) == 0 {
+		delete(c, titleNum)
+	}
+}
+
 func clearWeakerOrderRuns(choices Choices, order []model.Title) {
 	for _, t := range order {
-		ranks := choices[t.Number]
-		if len(ranks) == 0 {
-			continue
-		}
-		for r := range ranks {
-			if r < model.RankFlatAmbiguous {
-				delete(ranks, r)
-			}
-		}
-		if len(ranks) == 0 {
-			delete(choices, t.Number)
-		}
+		choices.deleteRanksBelow(t.Number, model.RankFlatAmbiguous)
 	}
 }
 
@@ -2198,31 +2081,7 @@ func clearWeakerOrderRuns(choices Choices, order []model.Title) {
 // in any season where a weak match contradicts a retained stronger episode match (>= RankFlatAmbiguous)
 // on the same title or claims an overlapping episode span already owned by another title.
 func pruneConflictingWeakRuns(choices Choices) {
-	type strongOwner struct {
-		titleNum int
-		season   string
-		epStart  int
-		epEnd    int
-	}
-	var strong []strongOwner
-	for tNum, ranks := range choices {
-		for r, ms := range ranks {
-			if r < model.RankFlatAmbiguous {
-				continue
-			}
-			for m := range ms {
-				if m.Kind != "Episode" {
-					continue
-				}
-				sn := normalizeSeasonStr(m.Season)
-				epStart, epEnd, ok := parseEpisodeSpan(m.Episode)
-				if sn == "" || !ok {
-					continue
-				}
-				strong = append(strong, strongOwner{titleNum: tNum, season: sn, epStart: epStart, epEnd: epEnd})
-			}
-		}
-	}
+	strong := collectRetainedStrongEpisodeMatches(choices)
 	if len(strong) == 0 {
 		return
 	}
@@ -2238,16 +2097,12 @@ func pruneConflictingWeakRuns(choices Choices) {
 					continue
 				}
 				sn := normalizeSeasonStr(m.Season)
-				epStart, epEnd, ok := parseEpisodeSpan(m.Episode)
+				epStart, epEnd, ok := plex.ParseEpisodeSpan(m.Episode)
 				if sn == "" || !ok {
 					continue
 				}
 				for _, owner := range strong {
-					if owner.titleNum == tNum {
-						if owner.season != sn || owner.epStart != epStart || owner.epEnd != epEnd {
-							conflictSeasons[sn] = true
-						}
-					} else if owner.season == sn && epStart <= owner.epEnd && epEnd >= owner.epStart {
+					if owner.valid && owner.season != "" && owner.conflicts(owner.titleNum == tNum, sn, epStart, epEnd) {
 						conflictSeasons[sn] = true
 					}
 				}
@@ -2376,61 +2231,28 @@ func hasSlotReplacementConflict(order []model.Title, indices []int, eps []epEntr
 		}
 	}
 
-	// Single internal gap at gapPos: check if left-shifting prefix [0..gapPos-1] by 1 episode
-	// (treating the skipped title as an extended cut of eps[j+gapPos-1]) is runtime-compatible.
-	if !pinFirst && !prefixConfirmed && j >= 1 && eps[j].epNum == eps[j-1].epEnd+1 {
-		leftMatches := true
-		for k := 0; k < gapPos; k++ {
-			e := eps[j-1+k]
+	// A skipped title may be an extended cut on either side of the gap.
+	shiftMatches := func(startK, endK, epOffset, newEpIdx int) bool {
+		for k := startK; k < endK; k++ {
+			e := eps[j+k+epOffset]
 			if e.duration <= 0 || absInt(order[indices[k]].Seconds-e.duration) > model.ToleranceSeconds {
-				leftMatches = false
-				break
+				return false
 			}
 		}
-		if leftMatches {
-			ruledOutByExtras := false
-			if len(anchoredEps) > 0 {
-				for ep := eps[j-1].epNum; ep <= eps[j-1].epEnd; ep++ {
-					if !anchoredEps[ep] {
-						ruledOutByExtras = true
-						break
-					}
+		if len(anchoredEps) > 0 {
+			e := eps[newEpIdx]
+			for ep := e.epNum; ep <= e.epEnd; ep++ {
+				if !anchoredEps[ep] {
+					return false
 				}
 			}
-			if !ruledOutByExtras {
-				return true
-			}
 		}
+		return true
 	}
-
-	// Check if right-shifting suffix [gapPos..l-1] by 1 episode (treating the skipped title
-	// as an extended cut of eps[j+gapPos]) is runtime-compatible.
-	if !suffixConfirmed && j+l < len(eps) && eps[j+l].epNum == eps[j+l-1].epEnd+1 {
-		rightMatches := true
-		for k := gapPos; k < l; k++ {
-			e := eps[j+k+1]
-			if e.duration <= 0 || absInt(order[indices[k]].Seconds-e.duration) > model.ToleranceSeconds {
-				rightMatches = false
-				break
-			}
-		}
-		if rightMatches {
-			ruledOutByExtras := false
-			if len(anchoredEps) > 0 {
-				for ep := eps[j+l].epNum; ep <= eps[j+l].epEnd; ep++ {
-					if !anchoredEps[ep] {
-						ruledOutByExtras = true
-						break
-					}
-				}
-			}
-			if !ruledOutByExtras {
-				return true
-			}
-		}
+	if !pinFirst && !prefixConfirmed && j >= 1 && eps[j].epNum == eps[j-1].epEnd+1 && shiftMatches(0, gapPos, -1, j-1) {
+		return true
 	}
-
-	return false
+	return !suffixConfirmed && j+l < len(eps) && eps[j+l].epNum == eps[j+l-1].epEnd+1 && shiftMatches(gapPos, l, 1, j+l)
 }
 
 // matchDiscRuntimes matches a full catalog disc across editions (e.g. 1080p vs 4K)
@@ -2481,7 +2303,7 @@ func matchDiscRuntimes(choices Choices, titles []model.Title, discName string, d
 		}
 		for _, h := range hits {
 			if len(opts.ConfirmedTitleEpisodes) > 0 {
-				start, end, _ := parseEpisodeSpan(e.match.Episode)
+				start, end, _ := plex.ParseEpisodeSpan(e.match.Episode)
 				if !matchesConfirmedEpisode(h.Number, normalizeSeasonStr(e.match.Season), start, end, opts.ConfirmedTitleEpisodes) {
 					return
 				}
@@ -2669,11 +2491,7 @@ func BuildSuggestionsWithOptions(titles, order []model.Title, playAllNum int, ch
 		if opts.DiscNumber == 1 {
 			zeroDBStartEp = 1
 		} else if len(opts.ExistingEpisodes) > 0 {
-			for ep := range opts.ExistingEpisodes {
-				if ep > zeroDBStartEp {
-					zeroDBStartEp = ep
-				}
-			}
+			zeroDBStartEp = maxEpisodeNumberIn(opts.ExistingEpisodes)
 			if zeroDBStartEp > 0 {
 				zeroDBStartEp++
 			}
@@ -2711,7 +2529,7 @@ func BuildSuggestionsWithOptions(titles, order []model.Title, playAllNum int, ch
 		}
 		matchedOrderCount++
 		if len(epMatches) == 1 {
-			if epStart, epEnd, ok := parseEpisodeSpan(epMatches[0].Episode); ok {
+			if epStart, epEnd, ok := plex.ParseEpisodeSpan(epMatches[0].Episode); ok {
 				for ep := epStart; ep <= epEnd; ep++ {
 					matchedOrderEps[ep] = true
 				}

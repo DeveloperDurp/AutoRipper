@@ -18,7 +18,7 @@ import (
 func newLifecycleService(t *testing.T, dm drive.Manager, mk makemkv.Runner) *Service {
 	t.Helper()
 	svc := New(Config{OutputDir: t.TempDir(), PollInterval: time.Millisecond}, dm, mk, nil, nil)
-	t.Cleanup(svc.Shutdown)
+	t.Cleanup(svc.shutdown)
 	return svc
 }
 
@@ -40,7 +40,7 @@ func TestScanFallbackMetadata(t *testing.T) {
 				Titles: []model.Title{{Number: 7}}, Warnings: []string{"warning"},
 			}}
 			svc := newLifecycleService(t, dm, mk)
-			svc.SetDVDReader(func(string) ([]model.Title, error) { return nil, errors.New("bad IFO") })
+			svc.setDVDReader(func(string) ([]model.Title, error) { return nil, errors.New("bad IFO") })
 			if err := svc.Scan(t.Context(), ""); err != nil {
 				t.Fatal(err)
 			}
@@ -88,7 +88,7 @@ func TestCancelledScanCannotPublishReady(t *testing.T) {
 			defer cancel()
 			dm := &fakeDriveManager{props: model.DriveProps{Device: "drive", IsDVD: true}}
 			svc := newLifecycleService(t, dm, nil)
-			svc.SetDVDReader(func(string) ([]model.Title, error) {
+			svc.setDVDReader(func(string) ([]model.Title, error) {
 				if mode == "accepted cancel" {
 					// Hold off context propagation to model Cancel after it marks the
 					// operation but before it invokes the real cancel function.
@@ -164,7 +164,7 @@ func TestNativeScanRetriesOneReset(t *testing.T) {
 			}
 			svc := newLifecycleService(t, dm, nil)
 			reads := 0
-			svc.SetDVDReader(func(string) ([]model.Title, error) {
+			svc.setDVDReader(func(string) ([]model.Title, error) {
 				reads++
 				return []model.Title{{Number: reads, Seconds: 3600}}, nil
 			})

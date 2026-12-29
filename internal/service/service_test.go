@@ -23,6 +23,29 @@ import (
 	"gitlab.durp.info/durfy/apps/autoripper/internal/notify"
 )
 
+func (s *Service) shutdown() {
+	// Some tests deliberately leave a pending cleanup and assert its error separately.
+	_ = s.ShutdownContext(context.Background())
+}
+
+func (s *Service) setDVDReader(fn func(string) ([]model.Title, error)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.readDVD = fn
+}
+
+func TestOutputFallbackReportsMissingHome(t *testing.T) {
+	for _, home := range []string{"", "relative"} {
+		t.Setenv("HOME", home)
+		svc := New(Config{}, nil, nil, nil, nil)
+		t.Cleanup(svc.shutdown)
+		state := svc.State()
+		if state.OutputDir != "Videos" || !strings.Contains(strings.Join(state.Logs, " "), "Warning: no absolute home") {
+			t.Errorf("HOME %q: output %q logs %v", home, state.OutputDir, state.Logs)
+		}
+	}
+}
+
 type fakeDriveManager struct {
 	props                 model.DriveProps
 	ejected               bool
@@ -182,7 +205,7 @@ func TestScanRelookupAndExtractEndToEnd(t *testing.T) {
 		OutputDir: outDir,
 		AutoEject: true,
 	}, dm, mk, cat, fakeVerifier{})
-	defer svc.Shutdown()
+	defer svc.shutdown()
 
 	if err := svc.Scan(context.Background(), ""); err != nil {
 		t.Fatalf("Scan failed: %v", err)
@@ -204,7 +227,7 @@ func TestScanRelookupAndExtractEndToEnd(t *testing.T) {
 		t.Fatalf("expected a fresh Season 3 title lookup, got query=%q byID=%v scan=%+v", cat.primaryQuery, cat.byID, updated)
 	}
 
-	err := svc.Extract(context.Background(), model.ExtractRequest{
+	err := svc.Extract(model.ExtractRequest{
 		ScanID: updated.ScanID,
 		Items: []model.ExtractItem{
 			{TitleNumber: 4, Kind: "Episode", Media: "House of the Dragon", Season: "3", Episode: "3", EpisodeTitle: "Rhaenyra Triumphant"},
@@ -238,8 +261,8 @@ func TestExtractPhysicalDVDAlias(t *testing.T) {
 		{Number: 4, Source: "05", Seconds: 1309},
 	}}}
 	svc := New(Config{OutputDir: t.TempDir()}, dm, mk, &fakeCatalog{}, fakeVerifier{})
-	defer svc.Shutdown()
-	svc.SetDVDReader(func(string) ([]model.Title, error) {
+	defer svc.shutdown()
+	svc.setDVDReader(func(string) ([]model.Title, error) {
 		return []model.Title{
 			{Number: 1, Source: "01", Seconds: 1309, Parts: []uint64{100, 200}, CellSig: "vts01:1-2"},
 			{Number: 5, Source: "05", Seconds: 1309, Parts: []uint64{100, 200}, CellSig: "vts01:1-2"},
@@ -252,7 +275,7 @@ func TestExtractPhysicalDVDAlias(t *testing.T) {
 	if !scan.NativeDVD || len(scan.Titles) != 1 || !slices.Equal(scan.Titles[0].Aliases, []int{1, 5}) {
 		t.Fatalf("expected physical aliases [1 5], got %+v", scan)
 	}
-	if err := svc.Extract(context.Background(), model.ExtractRequest{
+	if err := svc.Extract(model.ExtractRequest{
 		ScanID: scan.ScanID,
 		Items:  []model.ExtractItem{{TitleNumber: 5, Kind: "MainMovie", Media: "Alias"}},
 	}); err != nil {
@@ -281,7 +304,7 @@ func TestStateCloneDeepCopyAndConcurrentExtractReads(t *testing.T) {
 		},
 	}
 	svc := New(Config{OutputDir: outDir, AutoEject: false}, dm, mk, &fakeCatalog{}, fakeVerifier{})
-	defer svc.Shutdown()
+	defer svc.shutdown()
 
 	if err := svc.Scan(context.Background(), ""); err != nil {
 		t.Fatalf("Scan failed: %v", err)
@@ -313,7 +336,7 @@ func TestStateCloneDeepCopyAndConcurrentExtractReads(t *testing.T) {
 		}
 	}()
 
-	err := svc.Extract(context.Background(), model.ExtractRequest{
+	err := svc.Extract(model.ExtractRequest{
 		ScanID: snap.Scan.ScanID,
 		Items: []model.ExtractItem{
 			{TitleNumber: 1, Kind: "MainMovie", Media: "Movie One"},
@@ -416,7 +439,7 @@ func TestEjectBlockedDuringScanAndShutdownCancelsExtract(t *testing.T) {
 		}
 	}
 	svc := New(Config{OutputDir: t.TempDir()}, dm, mk, &fakeCatalog{}, fakeVerifier{})
-	defer svc.Shutdown()
+	defer svc.shutdown()
 
 	if err := svc.StartScan(""); err != nil {
 		t.Fatalf("StartScan failed: %v", err)
@@ -429,14 +452,14 @@ func TestEjectBlockedDuringScanAndShutdownCancelsExtract(t *testing.T) {
 
 	waitForPhase(t, svc, "ready")
 
-	if err := svc.Extract(context.Background(), model.ExtractRequest{
+	if err := svc.Extract(model.ExtractRequest{
 		ScanID: svc.State().Scan.ScanID,
 		Items:  []model.ExtractItem{{TitleNumber: 1, Kind: "MainMovie", Media: "Movie"}},
 	}); err != nil {
 		t.Fatalf("Extract start failed: %v", err)
 	}
 	await(t, extractStarted)
-	svc.Shutdown()
+	svc.shutdown()
 
 	if st := svc.State(); st.Phase != "error" || !strings.Contains(st.Message, "cancelled") {
 		t.Fatalf("expected Shutdown to cancel extraction, got %s (%s)", st.Phase, st.Message)
@@ -470,7 +493,7 @@ func TestRelookupRejectsStaleUpdateAfterEject(t *testing.T) {
 		},
 	}
 	svc := New(Config{OutputDir: t.TempDir()}, dm, mk, &fakeCatalog{}, fakeVerifier{})
-	defer svc.Shutdown()
+	defer svc.shutdown()
 	if err := svc.Scan(context.Background(), ""); err != nil {
 		t.Fatalf("Scan failed: %v", err)
 	}
@@ -508,7 +531,7 @@ func TestEmptyCatalogReportsNoneAndAutoEjectKeepsDonePhase(t *testing.T) {
 		},
 	}
 	svc := New(Config{OutputDir: t.TempDir(), AutoEject: true}, dm, mk, &fakeCatalog{nodes: nil}, fakeVerifier{})
-	defer svc.Shutdown()
+	defer svc.shutdown()
 
 	if err := svc.Scan(context.Background(), ""); err != nil {
 		t.Fatalf("Scan failed: %v", err)
@@ -521,7 +544,7 @@ func TestEmptyCatalogReportsNoneAndAutoEjectKeepsDonePhase(t *testing.T) {
 		t.Fatalf("expected Title #0 preserved in suggestions, got %+v", st.Scan.Suggestions)
 	}
 
-	if err := svc.Extract(context.Background(), model.ExtractRequest{
+	if err := svc.Extract(model.ExtractRequest{
 		ScanID: st.Scan.ScanID,
 		Items:  []model.ExtractItem{{TitleNumber: 0, Kind: "MainMovie", Media: "Unknown Movie"}},
 	}); err != nil {
@@ -538,7 +561,7 @@ func TestStaleScanIDFailedRescanAndEjectExclusion(t *testing.T) {
 	ejectStarted, ejectRelease := blockEject(dm)
 	mk := movieMKV("DISC1", 3600)
 	svc := New(Config{OutputDir: t.TempDir(), AutoEject: false}, dm, mk, &fakeCatalog{}, fakeVerifier{})
-	defer svc.Shutdown()
+	defer svc.shutdown()
 
 	if err := svc.Scan(context.Background(), ""); err != nil {
 		t.Fatalf("initial Scan failed: %v", err)
@@ -546,7 +569,7 @@ func TestStaleScanIDFailedRescanAndEjectExclusion(t *testing.T) {
 	origScanID := svc.State().Scan.ScanID
 
 	// 1. Stale or missing ScanID must be rejected.
-	if err := svc.Extract(context.Background(), model.ExtractRequest{
+	if err := svc.Extract(model.ExtractRequest{
 		ScanID: origScanID + "-stale",
 		Items:  []model.ExtractItem{{TitleNumber: 0, Kind: "MainMovie", Media: "Wrong Disc"}},
 	}); err == nil || !strings.Contains(err.Error(), "scan is out of date") {
@@ -560,7 +583,7 @@ func TestStaleScanIDFailedRescanAndEjectExclusion(t *testing.T) {
 	if err := svc.StartScan(""); err == nil || !strings.Contains(err.Error(), "an operation is already in progress") {
 		t.Fatalf("expected StartScan to be rejected during Eject, got %v", err)
 	}
-	if err := svc.Extract(context.Background(), model.ExtractRequest{
+	if err := svc.Extract(model.ExtractRequest{
 		ScanID: origScanID,
 		Items:  []model.ExtractItem{{TitleNumber: 0, Kind: "MainMovie", Media: "Movie"}},
 	}); err == nil || !strings.Contains(err.Error(), "an operation is already in progress") {
@@ -582,7 +605,7 @@ func TestStaleScanIDFailedRescanAndEjectExclusion(t *testing.T) {
 	if svc.State().Scan != nil {
 		t.Fatal("expected obsolete Scan to be cleared after failed replacement scan")
 	}
-	if err := svc.Extract(context.Background(), model.ExtractRequest{
+	if err := svc.Extract(model.ExtractRequest{
 		ScanID: secondScanID,
 		Items:  []model.ExtractItem{{TitleNumber: 0, Kind: "MainMovie", Media: "Obsolete"}},
 	}); err == nil || !strings.Contains(err.Error(), "no scanned disc ready for extraction") {
@@ -609,7 +632,7 @@ func TestProgressUsesTotalAndUpdatesConfirmedNaming(t *testing.T) {
 		}
 	}
 	svc := New(Config{OutputDir: t.TempDir(), AutoEject: false}, dm, mk, &fakeCatalog{}, fakeVerifier{})
-	defer svc.Shutdown()
+	defer svc.shutdown()
 	if err := svc.Scan(context.Background(), ""); err != nil {
 		t.Fatalf("Scan failed: %v", err)
 	}
@@ -617,7 +640,7 @@ func TestProgressUsesTotalAndUpdatesConfirmedNaming(t *testing.T) {
 	defer unsub()
 
 	st := svc.State()
-	if err := svc.Extract(context.Background(), model.ExtractRequest{
+	if err := svc.Extract(model.ExtractRequest{
 		ScanID: st.Scan.ScanID,
 		Items: []model.ExtractItem{
 			{TitleNumber: 0, Kind: "Episode", Media: "Custom Show", Season: "2", Episode: "5", EpisodeTitle: "Edited Name"},
@@ -665,14 +688,14 @@ func TestScanIDUniqueAcrossRestartAndShutdownWaitsForCleanup(t *testing.T) {
 	}
 	mk := movieMKV("MOVIE", 3600)
 	svc1 := New(Config{OutputDir: t.TempDir()}, dm, mk, &fakeCatalog{}, fakeVerifier{})
-	defer svc1.Shutdown()
+	defer svc1.shutdown()
 	if err := svc1.Scan(context.Background(), ""); err != nil {
 		t.Fatalf("svc1.Scan failed: %v", err)
 	}
 	id1 := svc1.State().Scan.ScanID
 
 	svc2 := New(Config{OutputDir: t.TempDir()}, dm, mk, &fakeCatalog{}, fakeVerifier{})
-	defer svc2.Shutdown()
+	defer svc2.shutdown()
 	if err := svc2.Scan(context.Background(), ""); err != nil {
 		t.Fatalf("svc2.Scan failed: %v", err)
 	}
@@ -680,7 +703,7 @@ func TestScanIDUniqueAcrossRestartAndShutdownWaitsForCleanup(t *testing.T) {
 	if id1 == "" || id2 == "" || id1 == id2 {
 		t.Fatalf("expected unique ScanIDs across restarts, got id1=%q id2=%q", id1, id2)
 	}
-	if err := svc2.Extract(context.Background(), model.ExtractRequest{
+	if err := svc2.Extract(model.ExtractRequest{
 		ScanID: id1,
 		Items:  []model.ExtractItem{{TitleNumber: 0, Kind: "MainMovie", Media: "Stale"}},
 	}); err == nil || !strings.Contains(err.Error(), "scan is out of date") {
@@ -697,18 +720,18 @@ func TestScanIDUniqueAcrossRestartAndShutdownWaitsForCleanup(t *testing.T) {
 		cleanupMu.Unlock()
 	})
 	svc3 := New(Config{OutputDir: t.TempDir()}, dm, bmk, &fakeCatalog{}, fakeVerifier{})
-	defer svc3.Shutdown()
+	defer svc3.shutdown()
 	if err := svc3.Scan(context.Background(), ""); err != nil {
 		t.Fatalf("svc3.Scan failed: %v", err)
 	}
-	if err := svc3.Extract(context.Background(), model.ExtractRequest{
+	if err := svc3.Extract(model.ExtractRequest{
 		ScanID: svc3.State().Scan.ScanID,
 		Items:  []model.ExtractItem{{TitleNumber: 0, Kind: "MainMovie", Media: "Movie"}},
 	}); err != nil {
 		t.Fatalf("svc3.Extract failed: %v", err)
 	}
 	await(t, started)
-	svc3.Shutdown()
+	svc3.shutdown()
 	cleanupMu.Lock()
 	done := cleanupDone
 	cleanupMu.Unlock()
@@ -743,7 +766,7 @@ func TestWatcherInvalidatesObsoleteScanWhenAutoScanDisabled(t *testing.T) {
 	}
 	mk := movieMKV("DISC_A", 3600)
 	svc := New(Config{OutputDir: t.TempDir(), AutoScan: false, PollInterval: 15 * time.Millisecond}, dm, mk, &fakeCatalog{}, fakeVerifier{})
-	defer svc.Shutdown()
+	defer svc.shutdown()
 
 	if err := svc.Scan(context.Background(), ""); err != nil {
 		t.Fatalf("initial Scan failed: %v", err)
@@ -782,7 +805,7 @@ func TestStateRevisionStrictlyMonotonicAcrossRelookup(t *testing.T) {
 		},
 	}
 	svc := New(Config{OutputDir: t.TempDir()}, dm, mk, &fakeCatalog{}, fakeVerifier{})
-	defer svc.Shutdown()
+	defer svc.shutdown()
 
 	if err := svc.Scan(context.Background(), ""); err != nil {
 		t.Fatalf("Scan failed: %v", err)
@@ -860,7 +883,7 @@ func TestWatcherStalePollDoesNotClearFreshManualScan(t *testing.T) {
 			}
 			mk := movieMKV("MOVIE_B", 3600)
 			svc := New(Config{OutputDir: t.TempDir(), AutoScan: tc.autoScan, PollInterval: time.Millisecond}, dm, mk, &fakeCatalog{}, fakeVerifier{})
-			defer svc.Shutdown()
+			defer svc.shutdown()
 
 			if tc.seedFirst {
 				// Seed lastSeenKey so the watcher's no-disc branch would fire if not guarded by scanSeq/activeOpID.
@@ -906,7 +929,7 @@ func TestRelookupRejectedAfterConcurrentExtractionWithoutAutoEject(t *testing.T)
 		},
 	}
 	svc := New(Config{OutputDir: t.TempDir(), AutoEject: false}, dm, mk, &fakeCatalog{}, fakeVerifier{})
-	defer svc.Shutdown()
+	defer svc.shutdown()
 	if err := svc.Scan(context.Background(), ""); err != nil {
 		t.Fatalf("Scan failed: %v", err)
 	}
@@ -921,7 +944,7 @@ func TestRelookupRejectedAfterConcurrentExtractionWithoutAutoEject(t *testing.T)
 	await(t, bc.started)
 
 	// Complete a non-ejecting extraction with user-edited naming while Relookup is in flight.
-	if err := svc.Extract(context.Background(), model.ExtractRequest{
+	if err := svc.Extract(model.ExtractRequest{
 		ScanID: scanID,
 		Items: []model.ExtractItem{{
 			TitleNumber: 0, Kind: "Episode", Media: "Edited Show", Season: "1", Episode: "1", EpisodeTitle: "Saved Title",
@@ -948,12 +971,12 @@ func TestWaitWorkersRespectsDeadline(t *testing.T) {
 	unblock := make(chan struct{})
 	bmk, started := cancelableMKV(func() { <-unblock })
 	svc := New(Config{OutputDir: t.TempDir()}, dm, bmk, &fakeCatalog{}, fakeVerifier{})
-	defer svc.Shutdown()
+	defer svc.shutdown()
 	defer close(unblock)
 	if err := svc.Scan(context.Background(), ""); err != nil {
 		t.Fatalf("Scan failed: %v", err)
 	}
-	if err := svc.Extract(context.Background(), model.ExtractRequest{
+	if err := svc.Extract(model.ExtractRequest{
 		ScanID: svc.State().Scan.ScanID,
 		Items:  []model.ExtractItem{{TitleNumber: 0, Kind: "MainMovie", Media: "Movie"}},
 	}); err != nil {
@@ -982,13 +1005,13 @@ func notificationService(t *testing.T, n notify.Notifier, autoEject bool, uuid, 
 	t.Helper()
 	dm := &fakeDriveManager{props: model.DriveProps{Device: "/dev/sr0", DiskSeq: "1", FSUUID: uuid, FSLabel: label, IsBluRay: true, HasMedia: true}}
 	svc := New(Config{OutputDir: t.TempDir(), AutoEject: autoEject, Notifier: n}, dm, mk, &fakeCatalog{}, fakeVerifier{})
-	t.Cleanup(svc.Shutdown)
+	t.Cleanup(svc.shutdown)
 	return svc, dm
 }
 
 func extractMovie(t *testing.T, svc *Service, media string) {
 	t.Helper()
-	requireNoError(t, svc.Extract(t.Context(), model.ExtractRequest{ScanID: svc.State().Scan.ScanID, Items: []model.ExtractItem{{TitleNumber: 0, Kind: "MainMovie", Media: media}}}))
+	requireNoError(t, svc.Extract(model.ExtractRequest{ScanID: svc.State().Scan.ScanID, Items: []model.ExtractItem{{TitleNumber: 0, Kind: "MainMovie", Media: media}}}))
 }
 
 func TestExtractNotifiesOnSuccess(t *testing.T) {
@@ -1251,13 +1274,19 @@ func (f *fakeEpisodeFallbackCatalog) Lookup(_ context.Context, query string, byI
 	return f.primaryNodes, "live", nil
 }
 
-func (f *fakeEpisodeFallbackCatalog) LookupEpisodes(_ context.Context, query string, season int) ([]catalog.MediaNode, string, error) {
+func (f *fakeEpisodeFallbackCatalog) LookupEpisodes(_ context.Context, query string, season, year int) ([]catalog.MediaNode, string, error) {
 	f.fallbackQuery, f.fallbackSeason = query, season
 	f.fallbackCalls++
 	if len(f.fallbackNodes) == 0 {
 		return nil, "none", nil
 	}
-	return f.fallbackNodes, "tvmaze", nil
+	var compatible []catalog.MediaNode
+	for _, n := range f.fallbackNodes {
+		if year == 0 || n.Year == 0 || n.Year == year {
+			compatible = append(compatible, n)
+		}
+	}
+	return compatible, "tvmaze", nil
 }
 
 func (f *fakeEpisodeFallbackCatalog) requireLookup(t *testing.T, calls int, query string, season int) {
@@ -1294,7 +1323,7 @@ func tvmazeMedia(title string, year int, disc, season string, titles ...string) 
 
 type dvdEpisode struct{ seconds, chapters int }
 
-func playAllDVD(episodes []dvdEpisode, allChapters int, extras ...model.Title) DVDReader {
+func playAllDVD(episodes []dvdEpisode, allChapters int, extras ...model.Title) func(string) ([]model.Title, error) {
 	return func(string) ([]model.Title, error) {
 		titles := make([]model.Title, 0, len(episodes)+1+len(extras))
 		allNum := len(episodes) + 1
@@ -1334,8 +1363,8 @@ func TestServiceTVMazeFallbackAndMovieExclusion(t *testing.T) {
 			},
 		}
 		svc := New(Config{OutputDir: t.TempDir()}, dm, &fakeMKV{}, cat, fakeVerifier{})
-		defer svc.Shutdown()
-		svc.SetDVDReader(playAllDVD([]dvdEpisode{{1300, 5}, {1300, 5}}, 4))
+		defer svc.shutdown()
+		svc.setDVDReader(playAllDVD([]dvdEpisode{{1300, 5}, {1300, 5}}, 4))
 
 		if err := svc.Scan(context.Background(), ""); err != nil {
 			t.Fatalf("Scan failed: %v", err)
@@ -1376,7 +1405,7 @@ func TestServiceTVMazeFallbackAndMovieExclusion(t *testing.T) {
 			},
 		}
 		svc := New(Config{OutputDir: t.TempDir()}, dm, mk, cat, fakeVerifier{})
-		defer svc.Shutdown()
+		defer svc.shutdown()
 		if err := svc.Scan(context.Background(), ""); err != nil {
 			t.Fatalf("Scan failed: %v", err)
 		}
@@ -1418,7 +1447,7 @@ func TestServiceTVMazeFallbackAndMovieExclusion(t *testing.T) {
 			},
 		}
 		svc := New(Config{OutputDir: t.TempDir()}, dm, mk, cat, fakeVerifier{})
-		defer svc.Shutdown()
+		defer svc.shutdown()
 		if err := svc.Scan(context.Background(), ""); err != nil {
 			t.Fatalf("Scan failed: %v", err)
 		}
@@ -1446,8 +1475,8 @@ func TestServiceTVMazeFallbackAndMovieExclusion(t *testing.T) {
 			},
 		}
 		svc := New(Config{OutputDir: t.TempDir()}, dm, &fakeMKV{}, cat, fakeVerifier{})
-		defer svc.Shutdown()
-		svc.SetDVDReader(playAllDVD([]dvdEpisode{{3200, 6}, {3100, 6}}, 12))
+		defer svc.shutdown()
+		svc.setDVDReader(playAllDVD([]dvdEpisode{{3200, 6}, {3100, 6}}, 12))
 		if err := svc.Scan(context.Background(), ""); err != nil {
 			t.Fatalf("Scan failed: %v", err)
 		}
@@ -1475,8 +1504,8 @@ func TestServiceTVMazeFallbackAndMovieExclusion(t *testing.T) {
 			},
 		}
 		svc := New(Config{OutputDir: t.TempDir()}, dm, &fakeMKV{}, cat, fakeVerifier{})
-		defer svc.Shutdown()
-		svc.SetDVDReader(playAllDVD([]dvdEpisode{{1320, 5}, {1320, 5}}, 10))
+		defer svc.shutdown()
+		svc.setDVDReader(playAllDVD([]dvdEpisode{{1320, 5}, {1320, 5}}, 10))
 		if err := svc.Scan(context.Background(), ""); err != nil {
 			t.Fatalf("Scan failed: %v", err)
 		}
@@ -1507,8 +1536,8 @@ func TestServiceTVMazeFallbackAndMovieExclusion(t *testing.T) {
 			},
 		}
 		svc := New(Config{OutputDir: t.TempDir()}, dm, &fakeMKV{}, cat, fakeVerifier{})
-		defer svc.Shutdown()
-		svc.SetDVDReader(playAllDVD([]dvdEpisode{{3384, 6}, {3690, 6}}, 12,
+		defer svc.shutdown()
+		svc.setDVDReader(playAllDVD([]dvdEpisode{{3384, 6}, {3690, 6}}, 12,
 			model.Title{Number: 4, Seconds: 1994, Chapters: 2, Source: "04", Parts: []uint64{5000000}, CellSig: "vts04:1-1"},
 			model.Title{Number: 5, Seconds: 1877, Chapters: 2, Source: "05", Parts: []uint64{6000000}, CellSig: "vts05:1-1"},
 		))
@@ -1646,10 +1675,10 @@ func scanAndFailExtract(t *testing.T, disc dvdFailure, items ...model.ExtractIte
 		VolumeSet: disc.volumeSet, IsDVD: true, HasMedia: true,
 	}}
 	svc := New(Config{OutputDir: disc.outDir}, dm, failOnTitle(disc.info, disc.failIndex), disc.catalog, fakeVerifier{})
-	t.Cleanup(svc.Shutdown)
-	svc.SetDVDReader(func(string) ([]model.Title, error) { return disc.titles, nil })
+	t.Cleanup(svc.shutdown)
+	svc.setDVDReader(func(string) ([]model.Title, error) { return disc.titles, nil })
 	requireNoError(t, svc.Scan(t.Context(), ""))
-	requireNoError(t, svc.Extract(t.Context(), model.ExtractRequest{ScanID: svc.State().Scan.ScanID, Items: items}))
+	requireNoError(t, svc.Extract(model.ExtractRequest{ScanID: svc.State().Scan.ScanID, Items: items}))
 	return svc, waitForReadError(t, svc)
 }
 
@@ -1675,8 +1704,8 @@ func TestRescanAfterPartialFailureDoesNotIncrementEpisodeNumbers(t *testing.T) {
 		mk := failOnTitle(mkvInfo, 4)
 		cat := sixEpGuide()
 		svc := New(Config{OutputDir: outDir, AutoEject: false}, dm, mk, cat, fakeVerifier{})
-		defer svc.Shutdown()
-		svc.SetDVDReader(func(_ string) ([]model.Title, error) { return dvdTitles, nil })
+		defer svc.shutdown()
+		svc.setDVDReader(func(_ string) ([]model.Title, error) { return dvdTitles, nil })
 
 		if err := svc.Scan(context.Background(), ""); err != nil {
 			t.Fatalf("Scan 1 failed: %v", err)
@@ -1684,7 +1713,7 @@ func TestRescanAfterPartialFailureDoesNotIncrementEpisodeNumbers(t *testing.T) {
 		st := svc.State()
 		// User maps titles 1..6 to E1..E6 and extracts; title #4 (E4) fails!
 		items := sixEpisodeItems("Six Ep Show", 1, "Episode")
-		if err := svc.Extract(context.Background(), model.ExtractRequest{ScanID: st.Scan.ScanID, Items: items}); err != nil {
+		if err := svc.Extract(model.ExtractRequest{ScanID: st.Scan.ScanID, Items: items}); err != nil {
 			t.Fatalf("Extract 1 failed: %v", err)
 		}
 		afterExt1 := waitForReadError(t, svc)
@@ -1708,7 +1737,7 @@ func TestRescanAfterPartialFailureDoesNotIncrementEpisodeNumbers(t *testing.T) {
 			}
 		}
 
-		if err := svc.Extract(context.Background(), model.ExtractRequest{ScanID: rescan1.Scan.ScanID, Items: items}); err != nil {
+		if err := svc.Extract(model.ExtractRequest{ScanID: rescan1.Scan.ScanID, Items: items}); err != nil {
 			t.Fatalf("Extract 2 failed: %v", err)
 		}
 		afterExt2 := waitForReadError(t, svc)
@@ -1768,7 +1797,7 @@ func TestRescanAfterPartialFailureDoesNotIncrementEpisodeNumbers(t *testing.T) {
 		}
 
 		d2Items := sixEpisodeItems("Six Ep Show", 7, "Episode")
-		if err := svc.Extract(context.Background(), model.ExtractRequest{ScanID: d2Scan.Scan.ScanID, Items: d2Items}); err != nil {
+		if err := svc.Extract(model.ExtractRequest{ScanID: d2Scan.Scan.ScanID, Items: d2Items}); err != nil {
 			t.Fatalf("Disc 2 extract failed: %v", err)
 		}
 		waitForReadError(t, svc)
@@ -1815,8 +1844,8 @@ func TestRescanAfterPartialFailureDoesNotIncrementEpisodeNumbers(t *testing.T) {
 		}
 		mk := failOnTitle(mkvInfo, 4)
 		svc := New(Config{OutputDir: outDir, AutoEject: false}, dm, mk, &fakeCatalog{}, fakeVerifier{})
-		defer svc.Shutdown()
-		svc.SetDVDReader(func(_ string) ([]model.Title, error) { return dvdTitles, nil })
+		defer svc.shutdown()
+		svc.setDVDReader(func(_ string) ([]model.Title, error) { return dvdTitles, nil })
 
 		if err := svc.Scan(context.Background(), ""); err != nil {
 			t.Fatalf("Scan 1 failed: %v", err)
@@ -1827,7 +1856,7 @@ func TestRescanAfterPartialFailureDoesNotIncrementEpisodeNumbers(t *testing.T) {
 		}
 
 		items := sixEpisodeItems("OBSCURE ZERO DB", 1, "Ep")
-		if err := svc.Extract(context.Background(), model.ExtractRequest{ScanID: st.Scan.ScanID, Items: items}); err != nil {
+		if err := svc.Extract(model.ExtractRequest{ScanID: st.Scan.ScanID, Items: items}); err != nil {
 			t.Fatalf("Extract failed: %v", err)
 		}
 		after := waitForReadError(t, svc)
@@ -1973,9 +2002,9 @@ func TestRescanAfterPartialFailureDoesNotIncrementEpisodeNumbers(t *testing.T) {
 		// Title 4 maps to MakeMKV index 3 (source "04") and fails.
 		mk := failOnTitle(mkvFallbackInfo, 3)
 		svc := New(Config{OutputDir: outDir, AutoEject: false}, dm, mk, &fakeCatalog{}, fakeVerifier{})
-		defer svc.Shutdown()
+		defer svc.shutdown()
 		failIFO := false
-		svc.SetDVDReader(func(_ string) ([]model.Title, error) {
+		svc.setDVDReader(func(_ string) ([]model.Title, error) {
 			if failIFO {
 				return nil, errors.New("IFO read error")
 			}
@@ -1986,7 +2015,7 @@ func TestRescanAfterPartialFailureDoesNotIncrementEpisodeNumbers(t *testing.T) {
 			t.Fatalf("Native DVD scan failed: %v", err)
 		}
 		items := sixEpisodeItems("Six Ep Show", 1, "Episode")
-		if err := svc.Extract(context.Background(), model.ExtractRequest{ScanID: svc.State().Scan.ScanID, Items: items}); err != nil {
+		if err := svc.Extract(model.ExtractRequest{ScanID: svc.State().Scan.ScanID, Items: items}); err != nil {
 			t.Fatalf("Extract failed: %v", err)
 		}
 		after := waitForReadError(t, svc)
@@ -2036,11 +2065,11 @@ func TestRescanAfterPartialFailureDoesNotIncrementEpisodeNumbers(t *testing.T) {
 			fallbackNodes: []catalog.MediaNode{tvmazeMedia("Span Show", 0, "Episode List", "1", "Part 1", "Part 2", "Ep 3")},
 		}
 		svc1 := New(Config{OutputDir: outDir1, AutoEject: false}, dm1, mk1, cat1, fakeVerifier{})
-		defer svc1.Shutdown()
+		defer svc1.shutdown()
 		if err := svc1.Scan(context.Background(), ""); err != nil {
 			t.Fatalf("Scan 1 failed: %v", err)
 		}
-		if err := svc1.Extract(context.Background(), model.ExtractRequest{
+		if err := svc1.Extract(model.ExtractRequest{
 			ScanID: svc1.State().Scan.ScanID,
 			Items:  []model.ExtractItem{{TitleNumber: 0, Kind: "Episode", Media: "Span Show", Season: "1", Episode: "1-2", EpisodeTitle: "Double Feature"}},
 		}); err != nil {
@@ -2078,7 +2107,7 @@ func TestRescanAfterPartialFailureDoesNotIncrementEpisodeNumbers(t *testing.T) {
 					{Number: 1, Seconds: 1300, Chapters: 5, Source: "00002.mpls"},
 				}}}
 				svc := New(Config{OutputDir: t.TempDir()}, &fakeDriveManager{props: tc.props}, mk, tc.cat, fakeVerifier{})
-				defer svc.Shutdown()
+				defer svc.shutdown()
 				requireNoError(t, svc.Scan(t.Context(), ""))
 				for i := range 2 {
 					ep := strconv.Itoa(i + 1)
@@ -2110,7 +2139,7 @@ func TestScanReportsOpenTrayAndNotReadyMessages(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dm := &fakeDriveManager{detectErr: fmt.Errorf("%w%s", tc.cause, tc.detail)}
 			svc := New(Config{OutputDir: t.TempDir()}, dm, &fakeMKV{}, &fakeCatalog{}, fakeVerifier{})
-			defer svc.Shutdown()
+			defer svc.shutdown()
 			if err := svc.Scan(context.Background(), ""); !errors.Is(err, tc.cause) {
 				t.Fatalf("expected %v, got %v", tc.cause, err)
 			}
@@ -2280,8 +2309,8 @@ func TestSubsequenceDoesNotSuppressAllSeasonRecoveryOrCollideWithConfirmedHistor
 			},
 		}
 		svc := New(Config{OutputDir: t.TempDir()}, dm, &fakeMKV{}, cat, fakeVerifier{})
-		defer svc.Shutdown()
-		svc.SetDVDReader(func(_ string) ([]model.Title, error) { return dvdTitles, nil })
+		defer svc.shutdown()
+		svc.setDVDReader(func(_ string) ([]model.Title, error) { return dvdTitles, nil })
 
 		if err := svc.Scan(context.Background(), ""); err != nil {
 			t.Fatalf("Scan failed: %v", err)
@@ -2396,8 +2425,8 @@ func TestSubsequenceDoesNotSuppressAllSeasonRecoveryOrCollideWithConfirmedHistor
 			},
 		}
 		svc := New(Config{OutputDir: t.TempDir()}, dm, &fakeMKV{}, cat, fakeVerifier{})
-		defer svc.Shutdown()
-		svc.SetDVDReader(func(_ string) ([]model.Title, error) { return dvdTitles, nil })
+		defer svc.shutdown()
+		svc.setDVDReader(func(_ string) ([]model.Title, error) { return dvdTitles, nil })
 
 		if err := svc.Scan(context.Background(), ""); err != nil {
 			t.Fatalf("Scan failed: %v", err)
@@ -2501,13 +2530,13 @@ func TestServiceIncompleteSeasonTVMazeSupplementation(t *testing.T) {
 			},
 		}
 		svc := New(Config{OutputDir: t.TempDir()}, dm, &fakeMKV{}, cat, fakeVerifier{})
-		defer svc.Shutdown()
+		defer svc.shutdown()
 		dvdTitles, _ := makeSixEpDVDLayout()
 		dvdTitles = append(dvdTitles,
 			model.Title{Number: 15, Seconds: 356, Chapters: 2, Source: "15", Parts: []uint64{9100000}, CellSig: "vts15:1-1"},
 			model.Title{Number: 16, Seconds: 241, Chapters: 2, Source: "16", Parts: []uint64{9200000}, CellSig: "vts16:1-1"},
 		)
-		svc.SetDVDReader(func(_ string) ([]model.Title, error) { return dvdTitles, nil })
+		svc.setDVDReader(func(_ string) ([]model.Title, error) { return dvdTitles, nil })
 
 		if err := svc.Scan(context.Background(), ""); err != nil {
 			t.Fatalf("Scan failed: %v", err)
@@ -2548,8 +2577,8 @@ func TestServiceIncompleteSeasonTVMazeSupplementation(t *testing.T) {
 			},
 		}
 		svc := New(Config{OutputDir: t.TempDir()}, dm, &fakeMKV{}, cat, fakeVerifier{})
-		defer svc.Shutdown()
-		svc.SetDVDReader(playAllDVD([]dvdEpisode{{1328, 5}, {1329, 5}}, 10))
+		defer svc.shutdown()
+		svc.setDVDReader(playAllDVD([]dvdEpisode{{1328, 5}, {1329, 5}}, 10))
 
 		if err := svc.Scan(context.Background(), ""); err != nil {
 			t.Fatalf("Scan failed: %v", err)
@@ -2595,8 +2624,8 @@ func TestServiceIncompleteSeasonTVMazeSupplementation(t *testing.T) {
 			},
 		}
 		svc := New(Config{OutputDir: outDir}, dm, &fakeMKV{}, cat, fakeVerifier{})
-		defer svc.Shutdown()
-		svc.SetDVDReader(playAllDVD([]dvdEpisode{{1328, 5}, {1328, 5}}, 10))
+		defer svc.shutdown()
+		svc.setDVDReader(playAllDVD([]dvdEpisode{{1328, 5}, {1328, 5}}, 10))
 		if err := svc.Scan(context.Background(), ""); err != nil {
 			t.Fatalf("Scan failed: %v", err)
 		}
@@ -2632,8 +2661,8 @@ func TestServiceIncompleteSeasonTVMazeSupplementation(t *testing.T) {
 			},
 		}
 		svc := New(Config{OutputDir: t.TempDir()}, dm, &fakeMKV{}, cat, fakeVerifier{})
-		defer svc.Shutdown()
-		svc.SetDVDReader(playAllDVD([]dvdEpisode{{1328, 5}, {1329, 5}, {1327, 5}}, 15))
+		defer svc.shutdown()
+		svc.setDVDReader(playAllDVD([]dvdEpisode{{1328, 5}, {1329, 5}, {1327, 5}}, 15))
 		if err := svc.Scan(context.Background(), ""); err != nil {
 			t.Fatalf("Scan failed: %v", err)
 		}
@@ -2672,8 +2701,8 @@ func TestServiceIncompleteSeasonTVMazeSupplementation(t *testing.T) {
 			},
 		}
 		svc := New(Config{OutputDir: t.TempDir()}, dm, &fakeMKV{}, cat, fakeVerifier{})
-		defer svc.Shutdown()
-		svc.SetDVDReader(playAllDVD([]dvdEpisode{{2520, 8}, {1320, 5}}, 13))
+		defer svc.shutdown()
+		svc.setDVDReader(playAllDVD([]dvdEpisode{{2520, 8}, {1320, 5}}, 13))
 		if err := svc.Scan(context.Background(), ""); err != nil {
 			t.Fatalf("Scan failed: %v", err)
 		}
@@ -2689,7 +2718,7 @@ func TestServiceIncompleteSeasonTVMazeSupplementation(t *testing.T) {
 			t.Fatalf("expected title 2 matched as unselected unambiguous S01E03 Third Episode, got %+v", st.Scan.Suggestions[1])
 		}
 
-		svc.SetDVDReader(playAllDVD([]dvdEpisode{{1320, 5}, {1320, 5}}, 10))
+		svc.setDVDReader(playAllDVD([]dvdEpisode{{1320, 5}, {1320, 5}}, 10))
 		if err := svc.Scan(context.Background(), ""); err != nil {
 			t.Fatalf("Scan 2 failed: %v", err)
 		}
@@ -2723,8 +2752,8 @@ func TestServiceIncompleteSeasonTVMazeSupplementation(t *testing.T) {
 			fallbackNodes: []catalog.MediaNode{tvmazeMedia("The Office", 2001, "", "1", "Downsize", "Work Experience")},
 		}
 		svcUK := New(Config{OutputDir: t.TempDir()}, dm, &fakeMKV{}, catUK, fakeVerifier{})
-		defer svcUK.Shutdown()
-		svcUK.SetDVDReader(dvdReader)
+		defer svcUK.shutdown()
+		svcUK.setDVDReader(dvdReader)
 		if err := svcUK.Scan(context.Background(), ""); err != nil {
 			t.Fatalf("Scan UK failed: %v", err)
 		}
@@ -2740,8 +2769,8 @@ func TestServiceIncompleteSeasonTVMazeSupplementation(t *testing.T) {
 			fallbackNodes: []catalog.MediaNode{tvmazeMedia("The Office", 2005, "", "1", "Pilot", "Diversity Day")},
 		}
 		svcUS := New(Config{OutputDir: t.TempDir()}, dm, &fakeMKV{}, catUS, fakeVerifier{})
-		defer svcUS.Shutdown()
-		svcUS.SetDVDReader(dvdReader)
+		defer svcUS.shutdown()
+		svcUS.setDVDReader(dvdReader)
 		if err := svcUS.Scan(context.Background(), ""); err != nil {
 			t.Fatalf("Scan US failed: %v", err)
 		}
@@ -2771,8 +2800,8 @@ func TestServiceIncompleteSeasonTVMazeSupplementation(t *testing.T) {
 			},
 		}
 		svc := New(Config{OutputDir: t.TempDir()}, dm, &fakeMKV{}, cat, fakeVerifier{})
-		defer svc.Shutdown()
-		svc.SetDVDReader(playAllDVD([]dvdEpisode{{2520, 8}, {1320, 5}}, 13))
+		defer svc.shutdown()
+		svc.setDVDReader(playAllDVD([]dvdEpisode{{2520, 8}, {1320, 5}}, 13))
 		if err := svc.Scan(context.Background(), ""); err != nil {
 			t.Fatalf("Scan failed: %v", err)
 		}
@@ -2827,7 +2856,7 @@ func TestExplicitScanInvalidatesDriveProbeCache(t *testing.T) {
 		OutputDir:    t.TempDir(),
 		RequestedDev: "/dev/sr0",
 	}, dm, mk, &fakeCatalog{}, fakeVerifier{})
-	defer svc.Shutdown()
+	defer svc.shutdown()
 
 	if err := svc.Scan(context.Background(), ""); err != nil {
 		t.Fatalf("Scan failed: %v", err)
@@ -2852,7 +2881,7 @@ func TestExtractCatalogBonuses(t *testing.T) {
 	}
 	cat := &fakeCatalog{nodes: []catalog.MediaNode{{Title: "Show", Releases: []catalog.ReleaseNode{{Discs: []catalog.DiscNode{{Titles: entries}}}}}}}
 	svc := New(Config{OutputDir: out}, dm, mk, cat, fakeVerifier{})
-	defer svc.Shutdown()
+	defer svc.shutdown()
 	ctx := t.Context()
 	if err := svc.Scan(ctx, ""); err != nil {
 		t.Fatal(err)
@@ -2867,7 +2896,7 @@ func TestExtractCatalogBonuses(t *testing.T) {
 		{TitleNumber: 1, Kind: "Extra", Media: "Show", EpisodeTitle: "Pilot"},
 		{TitleNumber: 2, Kind: "Extra", Media: "Show", EpisodeTitle: "Wrong"},
 	} {
-		if err := svc.Extract(ctx, model.ExtractRequest{ScanID: scan.ScanID, Items: []model.ExtractItem{bad}}); err == nil || !strings.Contains(err.Error(), "does not match a unique catalog bonus feature") {
+		if err := svc.Extract(model.ExtractRequest{ScanID: scan.ScanID, Items: []model.ExtractItem{bad}}); err == nil || !strings.Contains(err.Error(), "does not match a unique catalog bonus feature") {
 			t.Fatalf("expected bonus mismatch for %+v, got %v", bad, err)
 		}
 	}
@@ -2876,7 +2905,7 @@ func TestExtractCatalogBonuses(t *testing.T) {
 		{{TitleNumber: 1, Kind: "Episode", Media: "Edited Show", Season: "1", Episode: "1", EpisodeTitle: "Pilot"},
 			{TitleNumber: 3, Kind: "DeletedScene", Media: "Show", EpisodeTitle: "Opening"}, extra},
 	} {
-		if err := svc.Extract(ctx, model.ExtractRequest{ScanID: scan.ScanID, Items: items}); err != nil {
+		if err := svc.Extract(model.ExtractRequest{ScanID: scan.ScanID, Items: items}); err != nil {
 			t.Fatal(err)
 		}
 		waitForPhase(t, svc, "done")

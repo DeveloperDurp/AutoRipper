@@ -22,6 +22,7 @@ import (
 )
 
 const (
+	tvmazeReleaseTitle   = "TVMaze Episode Guide"
 	defaultTVMazeBaseURL = "https://api.tvmaze.com"
 	maxTVMazeBodyBytes   = 4 * 1024 * 1024
 	maxTVMazeCandidates  = 3
@@ -30,7 +31,7 @@ const (
 // EpisodeLookup is an optional fallback interface for fetching TV episode lists
 // when the primary disc catalog has no entries for a show or season.
 type EpisodeLookup interface {
-	LookupEpisodes(ctx context.Context, title string, season int) (nodes []MediaNode, source string, err error)
+	LookupEpisodes(ctx context.Context, title string, season, year int) (nodes []MediaNode, source string, err error)
 }
 
 // CompositeClient delegates primary disc lookups to Primary (TheDiscDB) and
@@ -40,13 +41,6 @@ type CompositeClient struct {
 	Fallback EpisodeLookup
 }
 
-func NewCompositeClient(primary Client, fallback EpisodeLookup) *CompositeClient {
-	return &CompositeClient{
-		Primary:  primary,
-		Fallback: fallback,
-	}
-}
-
 func (c *CompositeClient) Lookup(ctx context.Context, value string, byID bool) ([]MediaNode, string, error) {
 	if c.Primary == nil {
 		return nil, "none", nil
@@ -54,36 +48,11 @@ func (c *CompositeClient) Lookup(ctx context.Context, value string, byID bool) (
 	return c.Primary.Lookup(ctx, value, byID)
 }
 
-func (c *CompositeClient) LookupEpisodes(ctx context.Context, title string, season int) ([]MediaNode, string, error) {
-	return LookupEpisodesForYear(ctx, c.Fallback, title, season, 0)
-}
-
-func (c *CompositeClient) LookupEpisodesForYear(ctx context.Context, title string, season, year int) ([]MediaNode, string, error) {
-	return LookupEpisodesForYear(ctx, c.Fallback, title, season, year)
-}
-
-// LookupEpisodesForYear lets a provider use year evidence before selecting and caching a guide.
-// Older providers are filtered after lookup as before.
-func LookupEpisodesForYear(ctx context.Context, provider EpisodeLookup, title string, season, year int) ([]MediaNode, string, error) {
-	if provider == nil {
+func (c *CompositeClient) LookupEpisodes(ctx context.Context, title string, season, year int) ([]MediaNode, string, error) {
+	if c.Fallback == nil {
 		return nil, "none", nil
 	}
-	if p, ok := provider.(interface {
-		LookupEpisodesForYear(context.Context, string, int, int) ([]MediaNode, string, error)
-	}); ok {
-		return p.LookupEpisodesForYear(ctx, title, season, year)
-	}
-	nodes, src, err := provider.LookupEpisodes(ctx, title, season)
-	if err != nil || year == 0 {
-		return nodes, src, err
-	}
-	var compatible []MediaNode
-	for _, n := range nodes {
-		if n.Year == 0 || n.Year == year {
-			compatible = append(compatible, n)
-		}
-	}
-	return compatible, src, nil
+	return c.Fallback.LookupEpisodes(ctx, title, season, year)
 }
 
 // TVMazeClient queries the public TVMaze API (no API key required) with an optional local disk cache.
@@ -121,12 +90,6 @@ type tvmazeEpisode struct {
 	Number int    `json:"number"`
 }
 
-// LookupEpisodes fetches episode titles for title (optionally filtered/selected for season > 0)
-// from TVMaze, falling back to local cache on network/HTTP errors.
-func (c *TVMazeClient) LookupEpisodes(ctx context.Context, title string, season int) ([]MediaNode, string, error) {
-	return c.LookupEpisodesForYear(ctx, title, season, 0)
-}
-
 var errAmbiguousTVMaze = errors.New("ambiguous TVMaze episode guides")
 
 // Legacy entries and guides chosen by year alone cannot resolve a yearless lookup.
@@ -142,7 +105,7 @@ func (g tvmazeCachedGuide) matches(query string, season, year int) bool {
 	return plausibleTVMazeTitle(query, normalizeTVMazeTitle(g.Title)) && HasSeasonEpisodes([]MediaNode{g.MediaNode}, season)
 }
 
-func (c *TVMazeClient) LookupEpisodesForYear(ctx context.Context, title string, season, year int) ([]MediaNode, string, error) {
+func (c *TVMazeClient) LookupEpisodes(ctx context.Context, title string, season, year int) ([]MediaNode, string, error) {
 	title = strings.TrimSpace(title)
 	query := normalizeTVMazeTitle(title)
 	if query == "" {
@@ -314,28 +277,13 @@ func buildTVMazeMediaNode(show tvmazeShow, eps []tvmazeEpisode, wantSeason int) 
 		Title: strings.TrimSpace(show.Name),
 		Year:  show.year(),
 		Releases: []ReleaseNode{{
-			Title: "TVMaze Episode Guide",
+			Title: tvmazeReleaseTitle,
 			Discs: []DiscNode{{
 				Name:   "Episode List",
 				Titles: entries,
 			}},
 		}},
 	}
-}
-
-func normalizeTitleCompare(s string) string {
-	var b strings.Builder
-	lastSpace := true
-	for _, r := range strings.ToLower(strings.TrimSpace(s)) {
-		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
-			b.WriteRune(r)
-			lastSpace = false
-		} else if !lastSpace {
-			b.WriteByte(' ')
-			lastSpace = true
-		}
-	}
-	return strings.TrimSpace(b.String())
 }
 
 func (c *TVMazeClient) getJSON(ctx context.Context, rawURL string, dst any) error {

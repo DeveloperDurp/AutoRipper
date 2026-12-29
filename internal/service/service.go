@@ -56,9 +56,6 @@ type Config struct {
 	Notifier     notify.Notifier
 }
 
-// DVDReader abstracts reading DVD IFO titles from a device for testability.
-type DVDReader func(dev string) ([]model.Title, error)
-
 // Service coordinates disc detection, scanning, catalog matching, extraction, and live SSE state.
 type Service struct {
 	cfg      Config
@@ -66,7 +63,7 @@ type Service struct {
 	mkv      makemkv.Runner
 	catalog  catalog.Client
 	verifier plex.Verifier
-	readDVD  DVDReader
+	readDVD  func(string) ([]model.Title, error)
 
 	mu            sync.RWMutex
 	baseCtx       context.Context
@@ -103,9 +100,14 @@ func New(cfg Config, dm drive.Manager, mk makemkv.Runner, cat catalog.Client, ve
 	if cfg.PollInterval <= 0 {
 		cfg.PollInterval = 3 * time.Second
 	}
+	var missingHome bool
 	if cfg.OutputDir == "" {
-		home, _ := os.UserHomeDir()
-		cfg.OutputDir = filepath.Join(home, "Videos")
+		if home, err := os.UserHomeDir(); err == nil && filepath.IsAbs(home) {
+			cfg.OutputDir = filepath.Join(home, "Videos")
+		} else {
+			cfg.OutputDir = "Videos"
+			missingHome = true
+		}
 	}
 	cfg.OutputDir = filepath.Clean(cfg.OutputDir)
 	if cfg.StagingDir == "" {
@@ -136,6 +138,9 @@ func New(cfg Config, dm drive.Manager, mk makemkv.Runner, cat catalog.Client, ve
 			UpdatedAt:  time.Now().Format(time.RFC3339),
 		},
 	}
+	if missingHome {
+		s.addLog("Warning: no absolute home directory available, using relative output directory Videos.")
+	}
 	return s
 }
 
@@ -149,7 +154,7 @@ func (s *Service) Version() string {
 	return s.cfg.Version
 }
 
-// Done returns a channel that is closed when Shutdown is called.
+// Done returns a channel that is closed when shutdown begins.
 func (s *Service) Done() <-chan struct{} {
 	return s.baseCtx.Done()
 }
@@ -204,18 +209,6 @@ func (s *Service) waitWorkers(ctx context.Context, shutdown bool) error {
 // The deadline bounds the wait, including time spent in filesystem calls.
 func (s *Service) ShutdownContext(ctx context.Context) error {
 	return s.waitWorkers(ctx, true)
-}
-
-// Shutdown waits for worker cleanup without a deadline.
-func (s *Service) Shutdown() {
-	_ = s.ShutdownContext(context.Background())
-}
-
-// SetDVDReader overrides the DVD IFO reader (used in unit tests).
-func (s *Service) SetDVDReader(fn DVDReader) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.readDVD = fn
 }
 
 // State returns a snapshot of the current application state.
@@ -380,12 +373,7 @@ func (s *Service) StartWatcher(ctx context.Context) {
 				if unchangedLocked() {
 					s.lastSeenKey = ""
 					if s.state.Phase == "ready" || s.state.Phase == "done" || s.state.Phase == "error" || s.state.Scan != nil {
-						s.scanSeq++
-						s.dvdAliases = nil
-						s.state.Phase = "idle"
-						s.state.Message = "Disc removed. Waiting for next disc..."
-						s.state.Scan = nil
-						s.state.Progress = model.ProgressState{}
+						s.resetScanLocked("idle", "Disc removed. Waiting for next disc...")
 						s.broadcastLocked()
 					}
 				}
@@ -405,12 +393,7 @@ func (s *Service) StartWatcher(ctx context.Context) {
 				}
 				s.lastSeenKey = key
 				s.state.DrivePath = props.Device
-				s.scanSeq++
-				s.dvdAliases = nil
-				s.state.Scan = nil
-				s.state.Progress = model.ProgressState{}
-				s.state.Phase = "idle"
-				s.state.Message = "New disc detected. Click Rescan Disc to scan."
+				s.resetScanLocked("idle", "New disc detected. Click Rescan Disc to scan.")
 				s.broadcastLocked()
 				s.mu.Unlock()
 			}
@@ -492,18 +475,22 @@ func (s *Service) beginScan(parentCtx context.Context, trackWorker bool) (contex
 	return scanCtx, cancel, opID, nil
 }
 
+func (s *Service) resetScanLocked(phase, msg string) {
+	s.scanSeq++
+	s.dvdAliases = nil
+	s.state.Scan = nil
+	s.state.Progress = model.ProgressState{}
+	s.state.Phase = phase
+	s.state.Message = msg
+}
+
 func (s *Service) reserveScanLocked(parentCtx context.Context, trackWorker bool) (context.Context, context.CancelFunc, uint64) {
 	scanCtx, cancel := context.WithCancel(parentCtx)
 	s.activeOpID++
 	opID := s.activeOpID
 	s.activeCancel = cancel
 	// Invalidate any previous scan so a failed replacement scan never leaves obsolete titles actionable.
-	s.scanSeq++
-	s.dvdAliases = nil
-	s.state.Scan = nil
-	s.state.Phase = "scanning"
-	s.state.Message = "Scanning disc..."
-	s.state.Progress = model.ProgressState{}
+	s.resetScanLocked("scanning", "Scanning disc...")
 	if trackWorker {
 		s.workers.Add(1)
 	}
@@ -547,10 +534,6 @@ func (s *Service) runScan(scanCtx context.Context, cancel context.CancelFunc, op
 	s.applyCatalog(scanCtx, scan, overrideTitle, 0)
 
 	s.mu.Lock()
-	if s.activeOpID != opID {
-		s.mu.Unlock()
-		return errors.New("disc state changed during scan")
-	}
 	s.activeCancel = nil
 	// Cancel and BeginShutdown record their intent before cancelling the context.
 	if err := scanCtx.Err(); err != nil || s.cancelledOpID == opID || s.shuttingDown {
@@ -784,26 +767,28 @@ func (s *Service) applyCatalog(ctx context.Context, scan *model.DiscScan, overri
 
 	hist := s.snapshotDiscHistory(scan)
 
-	canonicalMedia := catalog.CanonicalMediaTitle(nodes)
-	fallbackMedia := canonicalMedia
-	if fallbackMedia == "" {
-		fallbackMedia = scan.QueryTitle
-	}
-	rawExisting := scanExistingForMedia(s.cfg.OutputDir, fallbackMedia, scan.QueryTitle, season)
-	confirmedTitleEps, forShow := confirmedTitleEpisodesForDisc(hist, scan, fallbackMedia, overrideTitle, seasonOverride)
-	existingEps, confirmedStartEp := filterExistingEpisodesForDisc(rawExisting, hist, order, fallbackMedia, scan.QueryTitle, season, forShow)
-
+	var canonicalMedia, fallbackMedia string
+	var forShow map[int]catalog.ConfirmedEpisode
+	var choices catalog.Choices
 	matchOpts := catalog.MatchOptions{
-		Season:                 season,
-		DiscNumber:             discNum,
-		GlobalDiscID:           scan.GlobalDiscID,
-		PlayAllNum:             scan.PlayAllNumber,
-		NativeDVD:              scan.NativeDVD,
-		ExistingEpisodes:       existingEps,
-		ConfirmedStartEp:       confirmedStartEp,
-		ConfirmedTitleEpisodes: confirmedTitleEps,
+		Season:       season,
+		DiscNumber:   discNum,
+		GlobalDiscID: scan.GlobalDiscID,
+		PlayAllNum:   scan.PlayAllNumber,
+		NativeDVD:    scan.NativeDVD,
 	}
-	choices := catalog.MatchCatalogWithOptions(nodes, scan.Titles, order, matchOpts)
+	matchCatalog := func() {
+		canonicalMedia = catalog.CanonicalMediaTitle(nodes)
+		fallbackMedia = canonicalMedia
+		if fallbackMedia == "" {
+			fallbackMedia = scan.QueryTitle
+		}
+		rawExisting := scanExistingForMedia(s.cfg.OutputDir, fallbackMedia, scan.QueryTitle, season)
+		matchOpts.ConfirmedTitleEpisodes, forShow = confirmedTitleEpisodesForDisc(hist, scan, fallbackMedia, overrideTitle, seasonOverride)
+		matchOpts.ExistingEpisodes, matchOpts.ConfirmedStartEp = filterExistingEpisodesForDisc(rawExisting, hist, order, fallbackMedia, scan.QueryTitle, season, forShow)
+		choices = catalog.MatchCatalogWithOptions(nodes, scan.Titles, order, matchOpts)
+	}
+	matchCatalog()
 	pickerSeason := season
 	noPrimary := !hasPrimaryMatch(choices)
 	onlySubseq := !noPrimary && onlySubsequencePrimaryMatches(choices)
@@ -823,8 +808,8 @@ func (s *Service) applyCatalog(ctx context.Context, scan *model.DiscScan, overri
 			pickerSeason = singleMatchedEpisodeSeason(choices)
 			if pickerSeason > 0 && pickerSeason != season {
 				season, scan.Season = pickerSeason, pickerSeason
-				rawExisting = scanExistingForMedia(s.cfg.OutputDir, fallbackMedia, scan.QueryTitle, season)
-				existingEps, _ = filterExistingEpisodesForDisc(rawExisting, hist, order, fallbackMedia, scan.QueryTitle, season, forShow)
+				rawExisting := scanExistingForMedia(s.cfg.OutputDir, fallbackMedia, scan.QueryTitle, season)
+				matchOpts.ExistingEpisodes, _ = filterExistingEpisodesForDisc(rawExisting, hist, order, fallbackMedia, scan.QueryTitle, season, forShow)
 			}
 		}
 	}
@@ -849,18 +834,7 @@ func (s *Service) applyCatalog(ctx context.Context, scan *model.DiscScan, overri
 					scan.CatalogSource = tvSrc
 					s.addLog("Supplemented catalog with %s episode list for Season %d.", tvSrc, pickerSeason)
 				}
-				canonicalMedia = catalog.CanonicalMediaTitle(nodes)
-				fallbackMedia = canonicalMedia
-				if fallbackMedia == "" {
-					fallbackMedia = scan.QueryTitle
-				}
-				rawExisting = scanExistingForMedia(s.cfg.OutputDir, fallbackMedia, scan.QueryTitle, season)
-				confirmedTitleEps, forShow = confirmedTitleEpisodesForDisc(hist, scan, fallbackMedia, overrideTitle, seasonOverride)
-				existingEps, confirmedStartEp = filterExistingEpisodesForDisc(rawExisting, hist, order, fallbackMedia, scan.QueryTitle, season, forShow)
-				matchOpts.ExistingEpisodes = existingEps
-				matchOpts.ConfirmedStartEp = confirmedStartEp
-				matchOpts.ConfirmedTitleEpisodes = confirmedTitleEps
-				choices = catalog.MatchCatalogWithOptions(nodes, scan.Titles, order, matchOpts)
+				matchCatalog()
 			} else if tvErr != nil {
 				s.addLog("Warning: episode fallback lookup failed: %v", tvErr)
 			}
@@ -885,11 +859,11 @@ func (s *Service) applyCatalog(ctx context.Context, scan *model.DiscScan, overri
 		}
 	}
 	scan.CatalogMatches = matchedCount
-	_, scan.SeasonEpisodes = catalog.ExtractSeasonEpisodes(nodes, pickerSeason, s.cfg.OutputDir)
+	scan.SeasonEpisodes = catalog.ExtractSeasonEpisodes(nodes, pickerSeason, s.cfg.OutputDir)
 
 	// If primary matches succeeded but the extracted season picker still has a gap or missing
 	// head/tail episodes, supplement SeasonEpisodes from TVMaze without altering primary matches.
-	if !queriedEpisodeFallback && seasonEpisodesNeedSupplement(scan.SeasonEpisodes, pickerSeason, discNum, existingEps) &&
+	if !queriedEpisodeFallback && seasonEpisodesNeedSupplement(scan.SeasonEpisodes, pickerSeason, discNum, matchOpts.ExistingEpisodes) &&
 		s.catalog != nil && hint != "" && isTVContext(season, order, scan.Titles, scan.PlayAllNumber) {
 		if epLookup, ok := s.catalog.(catalog.EpisodeLookup); ok {
 			tvNodes, tvSrc, tvErr := lookupCompatibleEpisodes(ctx, epLookup, nodes, hint, pickerSeason)
@@ -897,7 +871,7 @@ func (s *Service) applyCatalog(ctx context.Context, scan *model.DiscScan, overri
 				combined := make([]catalog.MediaNode, 0, len(nodes)+len(tvNodes))
 				combined = append(combined, nodes...)
 				combined = append(combined, tvNodes...)
-				_, supplemented := catalog.ExtractSeasonEpisodes(combined, pickerSeason, s.cfg.OutputDir)
+				supplemented := catalog.ExtractSeasonEpisodes(combined, pickerSeason, s.cfg.OutputDir)
 				if len(supplemented) > len(scan.SeasonEpisodes) {
 					scan.SeasonEpisodes = supplemented
 					s.addLog("Supplemented Season %d episode list with %s (%d episodes).", pickerSeason, tvSrc, len(supplemented))
@@ -916,7 +890,7 @@ func (s *Service) applyCatalog(ctx context.Context, scan *model.DiscScan, overri
 			Season:           season,
 			DiscNumber:       discNum,
 			CatalogSource:    scan.CatalogSource,
-			ExistingEpisodes: existingEps,
+			ExistingEpisodes: matchOpts.ExistingEpisodes,
 		},
 	)
 	applyDiscHistoryToSuggestions(scan, hist, s.cfg.OutputDir, overrideTitle, seasonOverride)
@@ -929,19 +903,10 @@ func strongDiscKey(scan *model.DiscScan) string {
 	if gid := strings.ToUpper(strings.TrimSpace(scan.GlobalDiscID)); gid != "" {
 		return "gid:" + gid
 	}
-	if uuid := strings.TrimSpace(scan.FSUUID); uuid != "" && !isDegenerateUUID(uuid) {
+	if uuid := strings.TrimSpace(scan.FSUUID); drive.UsableUUID(uuid) {
 		return fmt.Sprintf("uuid:%s|%s|%s", uuid, scan.Label, scan.AltLabel)
 	}
 	return ""
-}
-
-func isDegenerateUUID(u string) bool {
-	for _, r := range u {
-		if r != '0' && r != '-' && r != '_' && r != ' ' {
-			return false
-		}
-	}
-	return true
 }
 
 func insertionDiscKey(scan *model.DiscScan) string {
@@ -981,15 +946,7 @@ func showSeasonKey(media string, season int) string {
 }
 
 func parseSeasonString(raw string) (int, bool) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return 0, false
-	}
-	norm := strings.TrimLeft(raw, "0")
-	if norm == "" {
-		return 0, true
-	}
-	n, err := strconv.Atoi(norm)
+	n, err := strconv.Atoi(strings.TrimSpace(raw))
 	if err != nil || n < 0 {
 		return 0, false
 	}
@@ -1042,7 +999,7 @@ func confirmedTitleEpisodesForDisc(h *discRipHistory, scan *model.DiscScan, prim
 		if m == "" || (explicitTitle && !sameShow) {
 			continue
 		}
-		if epStart, epEnd, ok := catalog.ParseEpisodeSpan(rec.item.Episode); ok {
+		if epStart, epEnd, ok := plex.ParseEpisodeSpan(rec.item.Episode); ok {
 			if confirmed == nil {
 				confirmed = make(map[int]catalog.ConfirmedEpisode)
 				forShow = make(map[int]catalog.ConfirmedEpisode)
@@ -1211,7 +1168,7 @@ func (s *Service) recordDiscEntriesLocked(scan *model.DiscScan, skipped []confir
 		if !ok || sn <= 0 {
 			return
 		}
-		epStart, epEnd, ok := catalog.ParseEpisodeSpan(it.Episode)
+		epStart, epEnd, ok := plex.ParseEpisodeSpan(it.Episode)
 		if !ok {
 			return
 		}
@@ -1332,8 +1289,8 @@ func sameEpisodeSeason(a, b string) bool {
 }
 
 func sameEpisodeCode(a, b string) bool {
-	sa, ea, oka := catalog.ParseEpisodeSpan(a)
-	sb, eb, okb := catalog.ParseEpisodeSpan(b)
+	sa, ea, oka := plex.ParseEpisodeSpan(a)
+	sb, eb, okb := plex.ParseEpisodeSpan(b)
 	return oka && okb && sa == sb && ea == eb
 }
 
@@ -1359,10 +1316,6 @@ func hasPrimaryMatch(choices catalog.Choices) bool {
 }
 
 func lookupCompatibleEpisodes(ctx context.Context, lookup catalog.EpisodeLookup, primary []catalog.MediaNode, title string, season int) ([]catalog.MediaNode, string, error) {
-	wantSeason := ""
-	if season > 0 {
-		wantSeason = strconv.Itoa(season)
-	}
 	seasonYears := make(map[int]bool)
 	anyTVYears := make(map[int]bool)
 	stubSeasonYears := make(map[int]bool)
@@ -1385,11 +1338,8 @@ func lookupCompatibleEpisodes(ctx context.Context, lookup catalog.EpisodeLookup,
 						continue
 					}
 					stubAnyTVYears[media.Year] = true
-					if wantSeason != "" {
-						sn := strings.TrimLeft(strings.TrimSpace(entry.Item.Season), "0")
-						if sn == wantSeason {
-							stubSeasonYears[media.Year] = true
-						}
+					if sn, ok := parseSeasonString(entry.Item.Season); season > 0 && ok && sn == season {
+						stubSeasonYears[media.Year] = true
 					}
 				}
 			}
@@ -1402,10 +1352,10 @@ func lookupCompatibleEpisodes(ctx context.Context, lookup catalog.EpisodeLookup,
 			return nil, "error", errors.New("ambiguous primary TV premiere years")
 		}
 		for year := range years {
-			return catalog.LookupEpisodesForYear(ctx, lookup, title, season, year)
+			return lookup.LookupEpisodes(ctx, title, season, year)
 		}
 	}
-	return catalog.LookupEpisodesForYear(ctx, lookup, title, season, 0)
+	return lookup.LookupEpisodes(ctx, title, season, 0)
 }
 
 func seasonEpisodesNeedSupplement(eps []model.CatalogEpisode, season, discNum int, existingEps map[int]bool) bool {
@@ -1421,7 +1371,7 @@ func seasonEpisodesNeedSupplement(eps []model.CatalogEpisode, season, discNum in
 	hasEp1 := false
 	maxCatalogEp := 0
 	for _, ep := range eps {
-		start, end, ok := catalog.ParseEpisodeSpan(ep.Episode)
+		start, end, ok := plex.ParseEpisodeSpan(ep.Episode)
 		if !ok {
 			continue
 		}
@@ -1525,8 +1475,8 @@ func singleMatchedEpisodeSeason(choices catalog.Choices) int {
 			if m.Kind != "Episode" || m.Season == "" {
 				continue
 			}
-			sn := catalog.ParseSeason("S" + m.Season)
-			if sn <= 0 {
+			sn, ok := parseSeasonString(m.Season)
+			if !ok || sn <= 0 {
 				continue
 			}
 			if season == 0 {
@@ -1572,7 +1522,7 @@ func countEpisodeEntries(nodes []catalog.MediaNode) int {
 }
 
 // Extract validates the user's reviewed items and runs MakeMKV extraction in the background.
-func (s *Service) Extract(ctx context.Context, req model.ExtractRequest) error {
+func (s *Service) Extract(req model.ExtractRequest) error {
 	if len(req.Items) == 0 {
 		return errors.New("no titles selected for extraction")
 	}
@@ -1721,10 +1671,10 @@ func (s *Service) Extract(ctx context.Context, req model.ExtractRequest) error {
 			var seasonExisting map[int]bool
 			var hasSeasonNum bool
 			if job.item.Kind == "Episode" {
-				if sn, ok := parseSeasonString(job.item.Season); ok && sn >= 0 {
+				if sn, ok := parseSeasonString(job.item.Season); ok {
 					hasSeasonNum = true
 					seasonExisting = catalog.ScanExistingSeason(s.cfg.OutputDir, job.item.Media, sn)
-					if epStart, epEnd, ok := catalog.ParseEpisodeSpan(job.item.Episode); ok {
+					if epStart, epEnd, ok := plex.ParseEpisodeSpan(job.item.Episode); ok {
 						if seasonExisting == nil {
 							seasonExisting = make(map[int]bool)
 						}
@@ -1778,7 +1728,7 @@ func (s *Service) Extract(ctx context.Context, req model.ExtractRequest) error {
 							if !sameEpisodeSeason(s.state.Scan.SeasonEpisodes[ei].Season, job.item.Season) {
 								continue
 							}
-							epStart, epEnd, ok := catalog.ParseEpisodeSpan(s.state.Scan.SeasonEpisodes[ei].Episode)
+							epStart, epEnd, ok := plex.ParseEpisodeSpan(s.state.Scan.SeasonEpisodes[ei].Episode)
 							if !ok {
 								continue
 							}
@@ -1851,7 +1801,7 @@ func (s *Service) Extract(ctx context.Context, req model.ExtractRequest) error {
 					dvdScan = info.Titles
 				}
 				var aliasIDs []int
-				if key := dvd.AliasKey(job.title); key != "" && aliases != nil {
+				if key := dvd.AliasKey(job.title); key != "" {
 					aliasIDs = aliases[key]
 				}
 				mapped, err := makemkv.MapDVDSource(job.title, aliasIDs, dvdScan)
@@ -1981,6 +1931,7 @@ func (s *Service) Extract(ctx context.Context, req model.ExtractRequest) error {
 			s.activeCancel = nil
 		}
 		if ejected || unverified {
+			s.dvdAliases = nil
 			s.lastSeenKey = ""
 			s.scanSeq++
 			s.state.Scan = nil
@@ -2146,13 +2097,8 @@ func (s *Service) Eject(ctx context.Context) error {
 	}
 	s.addLog("Ejected %s", dev)
 	s.mu.Lock()
-	s.scanSeq++
-	s.dvdAliases = nil
 	s.lastSeenKey = ""
-	s.state.Phase = "idle"
-	s.state.Scan = nil
-	s.state.Progress = model.ProgressState{}
-	s.state.Message = "Disc ejected. Insert the next disc..."
+	s.resetScanLocked("idle", "Disc ejected. Insert the next disc...")
 	s.broadcastLocked()
 	s.mu.Unlock()
 	return nil

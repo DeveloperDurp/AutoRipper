@@ -42,13 +42,10 @@ func (s *Service) createClaimedStagingDir() (string, func(), stagingIdentity, er
 	if err != nil {
 		return "", nil, stagingIdentity{}, err
 	}
-	releaseLock, id, busy, lockErr := lockStagingDir(initDir, false)
-	if lockErr != nil || busy {
+	releaseLock, id, lockErr := lockStagingDir(initDir, false)
+	if lockErr != nil {
 		s.removeEmptyInitDir(initDir)
-		if lockErr != nil {
-			return "", nil, stagingIdentity{}, fmt.Errorf("staging directory invalid: %w", lockErr)
-		}
-		return "", nil, stagingIdentity{}, errStagingBusy
+		return "", nil, stagingIdentity{}, fmt.Errorf("staging directory invalid: %w", lockErr)
 	}
 	id.createdByService = id.valid
 
@@ -76,21 +73,9 @@ func (s *Service) createClaimedStagingDir() (string, func(), stagingIdentity, er
 }
 
 func (s *Service) removeEmptyInitDir(initDir string) {
-	var lastErr error
-	for _, delay := range stagingRetryBackoffs {
-		if delay > 0 {
-			time.Sleep(delay)
-		}
-		err := os.Remove(initDir)
-		if err == nil || os.IsNotExist(err) {
-			return
-		}
-		lastErr = err
-		if isNonTransientCleanupErr(err) {
-			break
-		}
+	if err := retryStagingRemove(func() error { return os.Remove(initDir) }); err != nil {
+		s.addLog("Warning: failed to remove temporary init directory %s: %v", initDir, err)
 	}
-	s.addLog("Warning: failed to remove temporary init directory %s: %v", initDir, lastErr)
 }
 
 // CleanupStaleStaging removes leftover top-level .disc-rip-<digits> dirs in StagingDir/OutputDir.
@@ -154,17 +139,8 @@ roots:
 				retry = true
 				continue
 			}
-			unlock, id, busy, lockErr := lockStagingDir(fullPath, true)
-			if lockErr != nil {
-				recordErr(lockErr)
-				continue
-			}
-			if busy {
-				retry = true
-				continue
-			}
-			unlock()
-			if !identityMatchesFileInfo(id, info) {
+			id, ok := stagingIdentityFromFileInfo(info)
+			if !ok {
 				continue
 			}
 			if ctx.Err() != nil {
@@ -348,12 +324,16 @@ func (s *Service) removeStaging(path string, id stagingIdentity, retry bool) err
 	if !retry {
 		return removeStagingDirOnce(path, id)
 	}
+	return retryStagingRemove(func() error { return removeStagingDirOnce(path, id) })
+}
+
+func retryStagingRemove(remove func() error) error {
 	var lastErr error
 	for _, delay := range stagingRetryBackoffs {
 		if delay > 0 {
 			time.Sleep(delay)
 		}
-		err := removeStagingDirOnce(path, id)
+		err := remove()
 		if err == nil || os.IsNotExist(err) {
 			return nil
 		}

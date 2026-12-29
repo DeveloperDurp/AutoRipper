@@ -23,7 +23,7 @@ func TestConfirmedEpisodeBeatsDiscRuntimeWithoutPlayAll(t *testing.T) {
 			}
 			cat := &fakeCatalog{nodes: []catalog.MediaNode{{Title: "Show", Releases: []catalog.ReleaseNode{{Discs: []catalog.DiscNode{{Titles: entries}}}}}}}
 			svc := New(Config{OutputDir: t.TempDir()}, drive, mkv, cat, fakeVerifier{})
-			defer svc.Shutdown()
+			defer svc.shutdown()
 			if err := svc.Scan(t.Context(), ""); err != nil {
 				t.Fatal(err)
 			}
@@ -76,7 +76,7 @@ func TestEditedShowHistoryAllowsExactSeasonRecovery(t *testing.T) {
 	}}
 	cat := &fakeCatalog{nodes: []catalog.MediaNode{{Title: "Show", Releases: []catalog.ReleaseNode{{Discs: []catalog.DiscNode{disc}}}}}}
 	svc := New(Config{OutputDir: t.TempDir()}, drive, mkv, cat, fakeVerifier{})
-	defer svc.Shutdown()
+	defer svc.shutdown()
 	if err := svc.Scan(t.Context(), ""); err != nil {
 		t.Fatal(err)
 	}
@@ -103,7 +103,7 @@ func TestEditedShowHistoryAllowsExactSeasonRecovery(t *testing.T) {
 
 func extractConfirmedEpisode(t *testing.T, svc *Service, scanID string, item model.ExtractItem) {
 	t.Helper()
-	if err := svc.Extract(t.Context(), model.ExtractRequest{ScanID: scanID, Items: []model.ExtractItem{item}}); err != nil {
+	if err := svc.Extract(model.ExtractRequest{ScanID: scanID, Items: []model.ExtractItem{item}}); err != nil {
 		t.Fatal(err)
 	}
 	waitForPhase(t, svc, "done")
@@ -114,7 +114,7 @@ func TestRecoveredSeasonUsesItsOwnLibrary(t *testing.T) {
 	disc := catalog.DiscNode{GlobalDiscID: "id", Titles: []catalog.EntryNode{episode}}
 	cat := &fakeEpisodeFallbackCatalog{primaryNodes: []catalog.MediaNode{{Title: "Six Ep Show", Releases: []catalog.ReleaseNode{{Discs: []catalog.DiscNode{disc}}}}}}
 	svc := New(Config{OutputDir: existingSixEpShow(t, 1)}, nil, nil, cat, nil)
-	defer svc.Shutdown()
+	defer svc.shutdown()
 	scan := &model.DiscScan{Label: "SIX_EP_SHOW_S2_D2", GlobalDiscID: "id", Titles: []model.Title{{Number: 1, Source: "01", Seconds: 1320}}}
 	svc.applyCatalog(t.Context(), scan, "", 0)
 	if scan.Season != 1 || len(scan.SeasonEpisodes) != 1 || scan.SeasonEpisodes[0].Season != "1" || cat.fallbackCalls != 1 || cat.fallbackSeason != 1 {

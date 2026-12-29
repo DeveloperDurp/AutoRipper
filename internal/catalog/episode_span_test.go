@@ -17,7 +17,7 @@ func TestEpisodeSpanRoundTrip(t *testing.T) {
 		{"9999", 9999, 9999},
 		{"9979-9999", 9979, 9999},
 	} {
-		start, end, ok := ParseEpisodeSpan(tc.code)
+		start, end, ok := plex.ParseEpisodeSpan(tc.code)
 		if !ok || start != tc.start || end != tc.end {
 			t.Fatalf("ParseEpisodeSpan(%q) = %d, %d, %v", tc.code, start, end, ok)
 		}
@@ -28,7 +28,7 @@ func TestEpisodeSpanRoundTrip(t *testing.T) {
 		checkExistingSpan(t, rel, start, end)
 	}
 	for _, code := range []string{"", "-1", "abc", "10000", "1-10000", "1-999999999", "1-25", "5-3", "1-22", "1-1", "1 - 2", "+1", "0", "00001", "9999-10000", "3-2", "1-"} {
-		_, _, ok := ParseEpisodeSpan(code)
+		_, _, ok := plex.ParseEpisodeSpan(code)
 		_, err := plex.RelativePath("Episode", "Show", "1", code, "Episode")
 		if ok || err == nil {
 			t.Errorf("invalid code %q: guide accepted = %v, path error = %v", code, ok, err)

@@ -26,7 +26,6 @@ func pathErr(op, path string, err error) error { return &os.PathError{Op: op, Pa
 var (
 	openDirNoXdevAtFn = openDirNoXdevAt
 	flockDirFn        = syscall.Flock
-	fstatLockDirFn    = syscall.Fstat
 )
 
 func openDirNoXdevAt(parentFD int, name string) (int, error) {
@@ -70,37 +69,28 @@ func allowOwnedLockFallback(err error) bool {
 	return errors.Is(err, errStagingLockUnsupported) || errors.Is(err, syscall.ENOLCK)
 }
 
-func lockStagingDir(dirPath string, requireLock bool) (func(), stagingIdentity, bool, error) {
+func lockStagingDir(dirPath string, requireLock bool) (func(), stagingIdentity, error) {
 	fd, err := syscall.Open(dirPath, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	if err != nil {
-		if errors.Is(err, syscall.ENOENT) {
-			return nil, stagingIdentity{}, false, pathErr("open", dirPath, os.ErrNotExist)
-		}
-		if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM) {
-			return nil, stagingIdentity{}, true, pathErr("open", dirPath, err)
-		}
-		return nil, stagingIdentity{}, false, pathErr("open", dirPath, err)
+		return nil, stagingIdentity{}, pathErr("open", dirPath, err)
 	}
 	var st syscall.Stat_t
-	if err := fstatLockDirFn(fd, &st); err != nil {
+	if err := syscall.Fstat(fd, &st); err != nil {
 		_ = syscall.Close(fd)
-		return nil, stagingIdentity{}, true, pathErr("fstat", dirPath, err)
+		return nil, stagingIdentity{}, pathErr("fstat", dirPath, err)
 	}
 	id := stagingIdentity{dev: uint64(st.Dev), ino: uint64(st.Ino), valid: true}
 	if err := tryStagingLock(fd); err != nil {
 		_ = syscall.Close(fd)
 		if !requireLock && allowOwnedLockFallback(err) {
-			return func() {}, id, false, nil
+			return func() {}, id, nil
 		}
-		if errors.Is(err, errStagingBusy) {
-			return nil, stagingIdentity{}, true, nil
-		}
-		return nil, stagingIdentity{}, false, pathErr("flock", dirPath, err)
+		return nil, stagingIdentity{}, pathErr("flock", dirPath, err)
 	}
 	var once sync.Once
 	return func() {
 		once.Do(func() { _ = flockDirFn(fd, syscall.LOCK_UN); _ = syscall.Close(fd) })
-	}, id, false, nil
+	}, id, nil
 }
 
 func isOwnedByService(entryInfo, rootInfo os.FileInfo) bool {
@@ -115,12 +105,12 @@ func isOwnedByService(entryInfo, rootInfo os.FileInfo) bool {
 	return isOwnedUIDFor(est.Uid, uint32(os.Geteuid()), rst)
 }
 
-func identityMatchesFileInfo(id stagingIdentity, info os.FileInfo) bool {
-	if !id.valid || info == nil {
-		return false
-	}
+func stagingIdentityFromFileInfo(info os.FileInfo) (stagingIdentity, bool) {
 	st, ok := info.Sys().(*syscall.Stat_t)
-	return ok && uint64(st.Dev) == id.dev && uint64(st.Ino) == id.ino
+	if !ok {
+		return stagingIdentity{}, false
+	}
+	return stagingIdentity{dev: uint64(st.Dev), ino: uint64(st.Ino), valid: true}, true
 }
 
 func isOwnedUIDFor(entryUID, euid uint32, parentSt *syscall.Stat_t) bool {
@@ -136,7 +126,7 @@ func isPlatformNonTransientCleanupErr(err error) bool {
 func removeStagingDirOnce(path string, expectedID stagingIdentity) error {
 	clean := filepath.Clean(path)
 	base := filepath.Base(clean)
-	if !stagingDirNameRe.MatchString(base) || strings.ContainsRune(base, filepath.Separator) {
+	if !stagingDirNameRe.MatchString(base) {
 		return pathErr("remove", path, errInvalidStagingDir)
 	}
 	parentFD, err := syscall.Open(filepath.Dir(clean), syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)

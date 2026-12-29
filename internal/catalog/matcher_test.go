@@ -299,7 +299,8 @@ func TestTheDiscDBCacheFallback(t *testing.T) {
 					t.Fatalf("want %s lookup, got nodes=%v src=%q err=%v", wantSource, nodes, src, err)
 				}
 				if tc.byID {
-					media, eps := ExtractSeasonEpisodes(nodes, 5, "")
+					media := CanonicalMediaTitle(nodes)
+					eps := ExtractSeasonEpisodes(nodes, 5, "")
 					want := []model.CatalogEpisode{
 						{Season: "5", Episode: "23", Title: "Broke", Seconds: 1298},
 						{Season: "5", Episode: "25", Title: "Cafe Disco", Seconds: 1299},
@@ -701,7 +702,8 @@ func TestExtractSeasonEpisodesDeprioritizesExtendedAndMarksExisting(t *testing.T
 	nodes := officeSeason5Nodes()
 	outDir := t.TempDir()
 	writeEpisodeFiles(t, filepath.Join(outDir, "The Office", "Season 05"), "The Office - S05e23 - Broke.mkv")
-	media, eps := ExtractSeasonEpisodes(nodes, 5, outDir)
+	media := CanonicalMediaTitle(nodes)
+	eps := ExtractSeasonEpisodes(nodes, 5, outDir)
 	if media != "The Office" {
 		t.Fatalf("expected canonical media 'The Office', got %q", media)
 	}
@@ -1128,13 +1130,13 @@ func TestExtractSeasonEpisodesCombinedRangeRequiresFullSpanCoverage(t *testing.T
 	s1Dir := filepath.Join(outDir, "Range Show", "Season 01")
 	// Only E01 exists -> combined E01-E02 must NOT be marked Exists=true!
 	writeEpisodeFiles(t, s1Dir, "Range Show - S01e01 - Part 1.mkv")
-	_, eps := ExtractSeasonEpisodes(nodes, 1, outDir)
+	eps := ExtractSeasonEpisodes(nodes, 1, outDir)
 	if len(eps) != 1 || eps[0].Exists {
 		t.Fatalf("expected E01-E02 Exists=false when only E01 is on disk, got %+v", eps)
 	}
 	// Once E02 also exists -> full span covered, Exists=true.
 	writeEpisodeFiles(t, s1Dir, "Range Show - S01e02 - Part 2.mkv")
-	_, eps2 := ExtractSeasonEpisodes(nodes, 1, outDir)
+	eps2 := ExtractSeasonEpisodes(nodes, 1, outDir)
 	if len(eps2) != 1 || !eps2[0].Exists {
 		t.Fatalf("expected E01-E02 Exists=true once both E01 and E02 are on disk, got %+v", eps2)
 	}
@@ -1153,7 +1155,7 @@ func TestPickerSkipsInvalidDurations(t *testing.T) {
 	if HasSeasonEpisodes(nodes[:1], 1) {
 		t.Fatal("expected HasSeasonEpisodes to reject zero/invalid durations")
 	}
-	_, eps := ExtractSeasonEpisodes(nodes, 1, "")
+	eps := ExtractSeasonEpisodes(nodes, 1, "")
 	if len(eps) != 2 || eps[0].Title != "Good One" || eps[1].Title != "Good Two" {
 		t.Fatalf("expected valid TVMaze entries to win picker over invalid durations, got %+v", eps)
 	}
@@ -1838,7 +1840,8 @@ func TestOfficeSeason8Disc1ShortDurationAndSiblingReleaseRecovery(t *testing.T) 
 		},
 	}
 
-	media, eps := ExtractSeasonEpisodes(nodes, 8, "")
+	media := CanonicalMediaTitle(nodes)
+	eps := ExtractSeasonEpisodes(nodes, 8, "")
 	if media != "The Office" {
 		t.Fatalf("expected media 'The Office', got %q", media)
 	}
@@ -1909,7 +1912,7 @@ func TestExtractSeasonEpisodesPreservesCombinedSpanWhenSupplementing(t *testing.
 		))),
 		tvMazeGuideNode("Combined Show", 2010, "1", "Premiere Pt 1", "Premiere Pt 2", "Third Episode", "Fourth Episode"),
 	}
-	_, eps := ExtractSeasonEpisodes(nodes, 1, "")
+	eps := ExtractSeasonEpisodes(nodes, 1, "")
 	if len(eps) != 3 {
 		t.Fatalf("expected 3 entries [1-2, 3, 4], got %+v", eps)
 	}
@@ -1928,7 +1931,7 @@ func TestExtractSeasonEpisodesShortCombinedSpanPreservedOverTVMazeAndExtendedEpi
 			))),
 			tvMazeGuideNode("Short Combined Show", 2011, "1", "Premiere Pt 1", "Premiere Pt 2", "Third Ep", "Fourth Ep", "Fifth Ep"),
 		}
-		_, eps := ExtractSeasonEpisodes(nodes, 1, "")
+		eps := ExtractSeasonEpisodes(nodes, 1, "")
 		if len(eps) != 4 {
 			t.Fatalf("expected 4 entries [1-2, 3, 4, 5], got %+v", eps)
 		}
@@ -1951,7 +1954,7 @@ func TestExtractSeasonEpisodesShortCombinedSpanPreservedOverTVMazeAndExtendedEpi
 					epNode("7", "21", "Michael's Last Dundies (Producer's Cut)", "0:34:10"),
 				))),
 		}
-		_, eps := ExtractSeasonEpisodes(nodes, 7, "")
+		eps := ExtractSeasonEpisodes(nodes, 7, "")
 		if len(eps) != 3 {
 			t.Fatalf("expected 3 episodes [20, 21, 22], got %+v", eps)
 		}
@@ -2066,7 +2069,7 @@ func TestEmptyDurationEntryDoesNotQualifyShortStubRecovery(t *testing.T) {
 			epNode("1", "2", "Ep 2 Stub", "0:00:07"),
 		))),
 	}
-	_, eps := ExtractSeasonEpisodes(nodes, 1, "")
+	eps := ExtractSeasonEpisodes(nodes, 1, "")
 	if len(eps) != 1 || eps[0].Episode != "1" {
 		t.Fatalf("expected 7s stub NOT recovered when season lacks positive duration, got %+v", eps)
 	}

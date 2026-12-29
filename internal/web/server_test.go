@@ -69,7 +69,11 @@ func (stubCat) Lookup(_ context.Context, _ string, _ bool) ([]catalog.MediaNode,
 func testService(t *testing.T, version string, mk makemkv.Runner) *service.Service {
 	t.Helper()
 	svc := service.New(service.Config{Version: version, OutputDir: t.TempDir()}, stubDrive{}, mk, stubCat{}, nil)
-	t.Cleanup(svc.Shutdown)
+	t.Cleanup(func() {
+		if err := svc.ShutdownContext(context.Background()); err != nil {
+			t.Error(err)
+		}
+	})
 	return svc
 }
 

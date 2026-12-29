@@ -67,7 +67,7 @@ func TestCatalogReportsCacheWriteFailure(t *testing.T) {
 	}
 	nodes, src, err := discDBClient(t, dir, discDBResult).Lookup(t.Context(), "The Office", false)
 	check(nodes, src, err, "live", "TheDiscDB")
-	nodes, src, err = officeClient(t, dir, officeSearch, officeUK, officeUS).LookupEpisodes(t.Context(), "The Office", 5)
+	nodes, src, err = officeClient(t, dir, officeSearch, officeUK, officeUS).LookupEpisodes(t.Context(), "The Office", 5, 0)
 	check(nodes, src, err, "tvmaze", "TVMaze")
 }
 
@@ -91,8 +91,38 @@ func TestExplicitCancellationBypassesWarmCache(t *testing.T) {
 		if _, src, err := disc.Lookup(tc.ctx, "The Office", false); src != tc.disc || !errors.Is(err, tc.err) {
 			t.Errorf("TheDiscDB: want %s, got %s %v", tc.disc, src, err)
 		}
-		if _, src, err := tv.LookupEpisodes(tc.ctx, "The Office", 5); src != tc.tv || !errors.Is(err, tc.err) {
+		if _, src, err := tv.LookupEpisodes(tc.ctx, "The Office", 5, 0); src != tc.tv || !errors.Is(err, tc.err) {
 			t.Errorf("TVMaze: want %s, got %s %v", tc.tv, src, err)
 		}
 	}
+}
+
+func TestCacheMissAndReadErrors(t *testing.T) {
+	c := discDBClient(t, t.TempDir(), "{}")
+	path := c.cachePath("Show", false)
+	var logs bytes.Buffer
+	defer log.SetOutput(log.Writer())
+	log.SetOutput(&logs)
+	check := func(warn bool) {
+		t.Helper()
+		logs.Reset()
+		_, src, err := c.Lookup(t.Context(), "Show", false)
+		if err == nil || src != "error" || (warn && !strings.Contains(logs.String(), path)) || (!warn && logs.Len() != 0) {
+			t.Errorf("src=%s err=%v log=%q", src, err, logs.String())
+		}
+	}
+	check(false)
+	for _, data := range []string{"[]", "{"} {
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		check(data == "{")
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	check(true)
 }

@@ -456,7 +456,7 @@ func (m *LinuxManager) probeDevice(ctx context.Context, dev string) (model.Drive
 		var status int
 		var err error
 		props, status, err = m.directProbe(ctx, dev)
-		if status == statusDiscOK && !props.HasMedia && monitoredSeq && udev.HasMedia && udev.IsDVD && !usableUUID(udev.FSUUID) && ctx.Err() == nil {
+		if status == statusDiscOK && !props.HasMedia && monitoredSeq && udev.HasMedia && udev.IsDVD && !UsableUUID(udev.FSUUID) && ctx.Err() == nil {
 			// A readable PVD can independently establish an anonymous DVD.
 			// Do not carry over any database identity or format flags.
 			dvd := probeCacheEntry{diskSeq: curSeq, monitored: true, props: model.DriveProps{Device: dev, DiskSeq: curSeq, HasMedia: true}}
@@ -558,7 +558,7 @@ func sameCachedMedia(a, b model.DriveProps, monitoredSeq bool) bool {
 		return false
 	}
 	// Unmonitored cache hits require a usable UUID; anonymous discs need an unchanged monitored sequence.
-	return usableUUID(a.FSUUID) || (monitoredSeq && a.DiskSeq != "")
+	return UsableUUID(a.FSUUID) || (monitoredSeq && a.DiskSeq != "")
 }
 
 // propsFromMap converts udev/blkid key-value pairs into DriveProps.
@@ -599,7 +599,7 @@ func (m *LinuxManager) udevMedia(ctx context.Context, dev string) model.DrivePro
 }
 
 func applyDVDHint(props *model.DriveProps, udev model.DriveProps) {
-	if !props.IsBluRay && udev.IsDVD && udev.HasMedia && usableUUID(props.FSUUID) && props.FSUUID == udev.FSUUID &&
+	if !props.IsBluRay && udev.IsDVD && udev.HasMedia && UsableUUID(props.FSUUID) && props.FSUUID == udev.FSUUID &&
 		(udev.DiskSeq == "" || udev.DiskSeq == props.DiskSeq) {
 		props.IsDVD = true
 	}
@@ -673,7 +673,8 @@ func parseISO9660VolumeSet(pvd []byte) string {
 	return model.Clean(string(pvd[190:318]))
 }
 
-func usableUUID(uuid string) bool {
+// UsableUUID rejects empty and placeholder disc identifiers.
+func UsableUUID(uuid string) bool {
 	return strings.Trim(strings.TrimSpace(uuid), "0-_ ") != ""
 }
 
@@ -692,7 +693,7 @@ func (m *LinuxManager) RefreshAfterEvent(ctx context.Context, dev, oldSeq, oldUU
 		return nil, err
 	}
 	m.InvalidateCache(dev)
-	if !usableUUID(oldUUID) {
+	if !UsableUUID(oldUUID) {
 		return nil, fmt.Errorf("%w: no filesystem UUID available to verify disc identity", ErrDiscChanged)
 	}
 	var lastErr error

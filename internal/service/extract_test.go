@@ -13,7 +13,7 @@ func TestRejectedExtractionPreservesAutoEject(t *testing.T) {
 	dm := &fakeDriveManager{props: model.DriveProps{Device: "/dev/sr0", HasMedia: true, IsBluRay: true}}
 	mk := &fakeMKV{info: makemkv.InfoResult{Label: "Movie", Titles: []model.Title{{Number: 1, Seconds: 1800}}}}
 	s := New(Config{OutputDir: t.TempDir(), AutoEject: true}, dm, mk, nil, nil)
-	defer s.Shutdown()
+	defer s.shutdown()
 	if err := s.Scan(context.Background(), ""); err != nil {
 		t.Fatal(err)
 	}
@@ -23,7 +23,7 @@ func TestRejectedExtractionPreservesAutoEject(t *testing.T) {
 		ScanID: before.Scan.ScanID, AutoEject: &off,
 		Items: []model.ExtractItem{{TitleNumber: 1, Kind: "MainMovie", Media: "Movie"}, {TitleNumber: 999}},
 	}
-	if err := s.Extract(context.Background(), req); err == nil || !strings.Contains(err.Error(), "title 999 not found") {
+	if err := s.Extract(req); err == nil || !strings.Contains(err.Error(), "title 999 not found") {
 		t.Fatalf("unknown second title: %v", err)
 	}
 	if after := s.State(); !after.AutoEject || after.Revision != before.Revision {
@@ -31,7 +31,7 @@ func TestRejectedExtractionPreservesAutoEject(t *testing.T) {
 	}
 	req.Items = req.Items[:1]
 	req.AutoEject = nil
-	if err := s.Extract(context.Background(), req); err != nil {
+	if err := s.Extract(req); err != nil {
 		t.Fatal(err)
 	}
 	waitForPhase(t, s, "done")

@@ -49,24 +49,6 @@ func envStr(getenv func(string) string, key, fallback string) string {
 	return fallback
 }
 
-func envBool(getenv func(string) string, key string, fallback bool) bool {
-	if v := strings.TrimSpace(getenv(key)); v != "" {
-		if b, err := strconv.ParseBool(v); err == nil {
-			return b
-		}
-	}
-	return fallback
-}
-
-func envDuration(getenv func(string) string, key string, fallback time.Duration) time.Duration {
-	if v := strings.TrimSpace(getenv(key)); v != "" {
-		if d, err := time.ParseDuration(v); err == nil && d > 0 {
-			return d
-		}
-	}
-	return fallback
-}
-
 func parseFlags(args []string, getenv func(string) string, stderr io.Writer) (cliConfig, error) {
 	var defaultOut, defaultCache string
 	home, _ := os.UserHomeDir()
@@ -86,9 +68,9 @@ func parseFlags(args []string, getenv func(string) string, stderr io.Writer) (cl
 	stagingDir := fs.String("staging", envStr(getenv, "AUTORIPPER_STAGING", ""), "Temporary staging directory for MakeMKV (defaults to output)")
 	drivePath := fs.String("drive", envStr(getenv, "AUTORIPPER_DRIVE", ""), "Optional optical drive path (e.g. /dev/sr0); auto-detects if empty")
 	cacheDir := fs.String("cache", envStr(getenv, "AUTORIPPER_CACHE", defaultCache), "Local cache directory for TheDiscDB responses")
-	autoScan := fs.Bool("auto-scan", envBool(getenv, "AUTORIPPER_AUTO_SCAN", true), "Automatically scan discs when inserted")
-	autoEject := fs.Bool("auto-eject", envBool(getenv, "AUTORIPPER_AUTO_EJECT", true), "Automatically eject the disc after a successful extraction")
-	poll := fs.Duration("poll", envDuration(getenv, "AUTORIPPER_POLL", 3*time.Second), "Optical drive polling interval")
+	autoScan := fs.Bool("auto-scan", true, "Automatically scan discs when inserted")
+	autoEject := fs.Bool("auto-eject", true, "Automatically eject the disc after a successful extraction")
+	poll := fs.Duration("poll", 3*time.Second, "Optical drive polling interval")
 	// Keep displayed defaults empty for Gotify flags so PrintDefaults never leaks tokens or credential-bearing URLs.
 	gotifyURL := fs.String("gotify-url", "", "Optional Gotify server base URL for rip completion notifications (env: AUTORIPPER_GOTIFY_URL)")
 	gotifyToken := fs.String("gotify-token", "", "Optional Gotify application token (env: AUTORIPPER_GOTIFY_TOKEN)")
@@ -109,10 +91,31 @@ func parseFlags(args []string, getenv func(string) string, stderr io.Writer) (cl
 		return cliConfig{}, err
 	}
 
+	explicit := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
+	if !*showVersion {
+		applyBool := func(name, key string, dst *bool) {
+			if v := strings.TrimSpace(getenv(key)); !explicit[name] && v != "" {
+				if b, err := strconv.ParseBool(v); err == nil {
+					*dst = b
+				} else {
+					fmt.Fprintf(stderr, "Warning: invalid %s, using default\n", key)
+				}
+			}
+		}
+		applyBool("auto-scan", "AUTORIPPER_AUTO_SCAN", autoScan)
+		applyBool("auto-eject", "AUTORIPPER_AUTO_EJECT", autoEject)
+		if v := strings.TrimSpace(getenv("AUTORIPPER_POLL")); !explicit["poll"] && v != "" {
+			if d, err := time.ParseDuration(v); err == nil && d > 0 {
+				*poll = d
+			} else {
+				fmt.Fprintln(stderr, "Warning: invalid AUTORIPPER_POLL, using default")
+			}
+		}
+	}
 	if !*showVersion && !filepath.IsAbs(home) {
 		// An explicit -cache= disables caching. Empty output would fall back to HOME again.
-		cacheSet := *cacheDir != ""
-		fs.Visit(func(f *flag.Flag) { cacheSet = cacheSet || f.Name == "cache" })
+		cacheSet := *cacheDir != "" || explicit["cache"]
 		if strings.TrimSpace(*outputDir) == "" || !cacheSet {
 			err := errors.New("set an absolute HOME or specify both -output and -cache")
 			fmt.Fprintln(stderr, err)
@@ -138,10 +141,6 @@ func parseFlags(args []string, getenv func(string) string, stderr io.Writer) (cl
 }
 
 func configureGotify(cfg cliConfig, logf func(string, ...any)) notify.Notifier {
-	if strings.ContainsAny(cfg.gotifyToken, "\r\n") {
-		logf("Warning: Gotify notifications disabled: Gotify token must not contain newline characters")
-		return nil
-	}
 	priority, prioErr := notify.ParseGotifyPriority(cfg.gotifyPriorityRaw)
 	if prioErr != nil {
 		logf("Warning: Gotify notifications disabled: %v", prioErr)
@@ -197,10 +196,10 @@ func main() {
 
 	dm := &drive.LinuxManager{}
 	mk := &makemkv.ExecRunner{ConfigDir: mkvCfgDir}
-	cat := catalog.NewCompositeClient(
-		catalog.NewTheDiscDBClient(cfg.cacheDir),
-		catalog.NewTVMazeClient(cfg.cacheDir),
-	)
+	cat := &catalog.CompositeClient{
+		Primary:  catalog.NewTheDiscDBClient(cfg.cacheDir),
+		Fallback: catalog.NewTVMazeClient(cfg.cacheDir),
+	}
 	ver := plex.FFProbeVerifier{}
 	notifier := configureGotify(cfg, log.Printf)
 

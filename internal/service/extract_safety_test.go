@@ -42,7 +42,7 @@ func TestExtractDestinationAndEject(t *testing.T) {
 				dm.props.DiskSeq = ""
 			}
 			s := New(Config{OutputDir: output, StagingDir: staging, AutoEject: tc != "existing" && tc != "clean root" && tc != "rip then skip"}, dm, mk, nil, nil)
-			defer s.Shutdown()
+			defer s.shutdown()
 			if err := s.Scan(context.Background(), ""); err != nil {
 				t.Fatal(err)
 			}
@@ -80,7 +80,7 @@ func TestExtractDestinationAndEject(t *testing.T) {
 					return nil, ctx.Err()
 				}
 			}
-			requireNoError(t, s.Extract(context.Background(), model.ExtractRequest{
+			requireNoError(t, s.Extract(model.ExtractRequest{
 				ScanID: s.State().Scan.ScanID,
 				Items:  items,
 			}))

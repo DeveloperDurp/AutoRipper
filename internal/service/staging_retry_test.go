@@ -15,7 +15,7 @@ func newCleanupService(t *testing.T) (*Service, string) {
 	orphan := filepath.Join(root, ".disc-rip-123")
 	mustMkdir(t, orphan)
 	svc := New(Config{OutputDir: root}, nil, nil, nil, nil)
-	t.Cleanup(svc.Shutdown)
+	t.Cleanup(svc.shutdown)
 	return svc, orphan
 }
 

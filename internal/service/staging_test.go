@@ -63,14 +63,14 @@ func TestCleanupStaleStagingSafetySymlinksAndOverlap(t *testing.T) {
 	requireNoError(t, os.WriteFile(regFile, []byte("keep"), 0o644))
 	requireNoError(t, os.Symlink(outsideDir, symDir))
 
-	unlockLocked, _, busy, err := lockStagingDir(lockedDir, true)
-	if busy || err != nil {
-		t.Fatalf("lockStagingDir: busy=%v err=%v", busy, err)
+	unlockLocked, _, err := lockStagingDir(lockedDir, true)
+	if err != nil {
+		t.Fatalf("lockStagingDir: err=%v", err)
 	}
 	defer unlockLocked()
 
 	svc := New(Config{OutputDir: outDir, StagingDir: stagingDir}, &fakeDriveManager{}, &fakeMKV{}, &fakeCatalog{}, fakeVerifier{})
-	defer svc.Shutdown()
+	defer svc.shutdown()
 	svc.setActiveStaging(activeDir, true)
 	svc.isStagingInUseFn = func(p string) bool { return canonicalStagingPath(p) == canonicalStagingPath(procBusyDir) }
 
@@ -128,8 +128,8 @@ func TestCleanupStaleStagingSafetySymlinksAndOverlap(t *testing.T) {
 	requireNoError(t, os.Symlink(aliasTarget, aliasRoot))
 	svcLib := New(Config{StagingDir: ripsDir, OutputDir: libDir}, &fakeDriveManager{}, &fakeMKV{}, &fakeCatalog{}, fakeVerifier{})
 	svcAlias := New(Config{StagingDir: realRoot, OutputDir: aliasRoot}, &fakeDriveManager{}, &fakeMKV{}, &fakeCatalog{}, fakeVerifier{})
-	defer svcLib.Shutdown()
-	defer svcAlias.Shutdown()
+	defer svcLib.shutdown()
+	defer svcAlias.shutdown()
 	if n, errs := svcLib.CleanupStaleStaging(); len(errs) != 0 || n != 1 {
 		t.Fatalf("overlap sweep = (%d, %v), want (1, nil)", n, errs)
 	}
@@ -188,7 +188,7 @@ func awaitStaging[T any](t *testing.T, ch <-chan T) T {
 func startStagingRip(t *testing.T, svc *Service) {
 	t.Helper()
 	requireNoError(t, svc.Scan(t.Context(), ""))
-	requireNoError(t, svc.Extract(t.Context(), model.ExtractRequest{ScanID: svc.State().Scan.ScanID, Items: []model.ExtractItem{{TitleNumber: 0, Kind: "MainMovie", Media: "Movie"}}}))
+	requireNoError(t, svc.Extract(model.ExtractRequest{ScanID: svc.State().Scan.ScanID, Items: []model.ExtractItem{{TitleNumber: 0, Kind: "MainMovie", Media: "Movie"}}}))
 }
 
 func checkSharedStaging(t *testing.T, wantRemoved int) {
@@ -213,11 +213,11 @@ func checkSharedStaging(t *testing.T, wantRemoved int) {
 	}
 	dm := &fakeDriveManager{props: model.DriveProps{Device: "/dev/sr0", DiskSeq: "1", FSUUID: "u-shared", FSLabel: "MOVIE", IsBluRay: true, HasMedia: true}}
 	svcA := New(Config{OutputDir: shared, StagingDir: shared}, dm, mk, &fakeCatalog{}, fakeVerifier{})
-	defer svcA.Shutdown()
+	defer svcA.shutdown()
 	startStagingRip(t, svcA)
 	activeDir := awaitStaging(t, started)
 	svcB := New(Config{OutputDir: shared, StagingDir: shared}, &fakeDriveManager{}, &fakeMKV{}, &fakeCatalog{}, fakeVerifier{})
-	defer svcB.Shutdown()
+	defer svcB.shutdown()
 	svcB.isStagingInUseFn = func(string) bool { return false }
 	if n, errs := svcB.CleanupStaleStaging(); len(errs) != 0 || n != wantRemoved {
 		t.Fatalf("svcB sweep = (%d, %v), want (%d, nil)", n, errs, wantRemoved)
@@ -263,7 +263,7 @@ func TestTwoServicesSharingRootAndExtractLifecycle(t *testing.T) {
 					return removeStagingDirOnce(p, stagingIdentity{})
 				}
 			}
-			t.Cleanup(svc.Shutdown)
+			t.Cleanup(svc.shutdown)
 			startStagingRip(t, svc)
 			switch mode {
 			case "cancel":
@@ -272,7 +272,7 @@ func TestTwoServicesSharingRootAndExtractLifecycle(t *testing.T) {
 				waitForPhaseWithin(t, svc, "error", stagingTimeout)
 			case "shutdown":
 				awaitStaging(t, started)
-				svc.Shutdown()
+				svc.shutdown()
 			case "watcher-retry":
 				waitForPhaseWithin(t, svc, "done", stagingTimeout)
 				if !svc.retryStaleStaging.Load() {

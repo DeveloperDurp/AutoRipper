@@ -33,7 +33,7 @@ func TestCatalogLookupFailures(t *testing.T) {
 	client := catalog.NewTheDiscDBClient("")
 	client.Endpoint = srv.URL
 	svc := New(Config{OutputDir: t.TempDir()}, nil, nil, client, nil)
-	defer svc.Shutdown()
+	defer svc.shutdown()
 	for _, scan := range []*model.DiscScan{{GlobalDiscID: "Hit", Label: "Miss"}, {Label: "Miss", AltLabel: "Hit"}} {
 		svc.applyCatalog(t.Context(), scan, "  ", 0)
 		if scan.CatalogMedia != "Found" {
@@ -82,8 +82,8 @@ func TestCatalogSelectsKnownTVMazeYear(t *testing.T) {
 			Duration: "0:00:07", Item: &catalog.ItemNode{Type: "Episode", Season: "1", Episode: "1", Title: "Stub"},
 		}}}}}},
 	}}}
-	svc := New(Config{OutputDir: t.TempDir()}, nil, nil, catalog.NewCompositeClient(primary, tv), nil)
-	defer svc.Shutdown()
+	svc := New(Config{OutputDir: t.TempDir()}, nil, nil, &catalog.CompositeClient{Primary: primary, Fallback: tv}, nil)
+	defer svc.shutdown()
 	for _, src := range []string{"tvmaze", "tvmaze-cache"} {
 		scan := &model.DiscScan{Label: "The Office S1"}
 		svc.applyCatalog(t.Context(), scan, "", 0)

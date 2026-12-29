@@ -214,7 +214,7 @@ func TestPickerKeepsTimedDuplicate(t *testing.T) {
 	item := &ItemNode{Type: "Episode", Season: "1", Episode: "1", Title: "Pilot"}
 	entries := []EntryNode{{Item: item}, {Item: item, Duration: "0:22:00"}}
 	nodes := []MediaNode{{Title: "Show", Releases: []ReleaseNode{{Discs: []DiscNode{{Titles: entries}}}}}}
-	_, eps := ExtractSeasonEpisodes(nodes, 1, "")
+	eps := ExtractSeasonEpisodes(nodes, 1, "")
 	if len(eps) != 1 || eps[0].Seconds != 1320 {
 		t.Fatalf("missing runtime: %v", eps)
 	}

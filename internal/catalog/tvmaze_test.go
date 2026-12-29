@@ -65,7 +65,7 @@ func officeClient(t *testing.T, dir, search, uk, us string) *TVMazeClient {
 func TestTVMazeLookupEpisodesDisambiguatesSeasonAndCaches(t *testing.T) {
 	check := func(t *testing.T, client *TVMazeClient, source string) {
 		t.Helper()
-		nodes, src, err := client.LookupEpisodes(t.Context(), "The Office", 5)
+		nodes, src, err := client.LookupEpisodes(t.Context(), "The Office", 5, 0)
 		if source == "none" {
 			if err != nil || src != source || len(nodes) != 0 {
 				t.Fatalf("expected miss: nodes=%+v src=%q err=%v", nodes, src, err)
@@ -136,7 +136,7 @@ func TestTVMazeRejectsUnrelatedFuzzyMatch(t *testing.T) {
 			defer srv.Close()
 			client := NewTVMazeClient("")
 			client.BaseURL = srv.URL
-			nodes, src, err := client.LookupEpisodes(t.Context(), tc.query, 1)
+			nodes, src, err := client.LookupEpisodes(t.Context(), tc.query, 1, 0)
 			want := 0
 			if tc.source == "tvmaze" {
 				want = 1
@@ -154,14 +154,14 @@ func TestTVMazeNamesakesRequireEvidence(t *testing.T) {
 		{"show":{"id":1,"name":"The Office"}},{"show":{"id":2,"name":"The Office"}},
 		{"show":{"id":3,"name":"The Office"}},{"show":{"id":4,"name":"The Office"}}]`} {
 		client := officeClient(t, dir, search, officeUK, officeUS)
-		nodes, src, err := client.LookupEpisodes(t.Context(), "The Office", 1)
+		nodes, src, err := client.LookupEpisodes(t.Context(), "The Office", 1, 0)
 		if len(nodes) != 0 || src != "error" || err == nil || !strings.Contains(err.Error(), "ambiguous") {
 			t.Errorf("ambiguous lookup: nodes=%+v src=%q err=%v", nodes, src, err)
 		}
 	}
 	for uk, want := range map[string]string{"": "502", "null": "null"} {
 		client := officeClient(t, dir, officeSearch, uk, officeUS)
-		nodes, src, err := client.LookupEpisodes(t.Context(), "The Office", 1)
+		nodes, src, err := client.LookupEpisodes(t.Context(), "The Office", 1, 0)
 		if len(nodes) != 0 || src != "error" || !errors.Is(err, errAmbiguousTVMaze) || !strings.Contains(err.Error(), want) {
 			t.Errorf("incomplete evidence: nodes=%+v src=%q err=%v", nodes, src, err)
 		}
@@ -176,7 +176,7 @@ func TestTVMazeLegacyCacheRequiresMatchingYear(t *testing.T) {
 	}
 	client := officeClient(t, dir, "", "", "")
 	for _, year := range []int{0, 2005, 2001} {
-		nodes, src, err := client.LookupEpisodesForYear(t.Context(), "The Office", 1, year)
+		nodes, src, err := client.LookupEpisodes(t.Context(), "The Office", 1, year)
 		if year == 2001 {
 			if err != nil || src != "tvmaze-cache" || len(nodes) != 1 || nodes[0].Year != year {
 				t.Fatalf("compatible legacy cache: nodes=%+v src=%q err=%v", nodes, src, err)
@@ -191,12 +191,12 @@ func TestTVMazePartialNamesakeFailureRejectsWarmCache(t *testing.T) {
 	dir := t.TempDir()
 	onlyUS := `[{"show":{"id":526,"name":"The Office","premiered":"2005-03-24"}}]`
 	client := officeClient(t, dir, onlyUS, officeUK, officeUS)
-	nodes, src, err := client.LookupEpisodes(t.Context(), "The Office", 1)
+	nodes, src, err := client.LookupEpisodes(t.Context(), "The Office", 1, 0)
 	if err != nil || src != "tvmaze" || len(nodes) != 1 || nodes[0].Year != 2005 {
 		t.Fatalf("prime US guide: nodes=%+v src=%q err=%v", nodes, src, err)
 	}
 	client = officeClient(t, dir, officeSearch, officeUK, "")
-	nodes, src, err = client.LookupEpisodes(t.Context(), "The Office", 1)
+	nodes, src, err = client.LookupEpisodes(t.Context(), "The Office", 1, 0)
 	if len(nodes) != 0 || src != "error" || err == nil || !strings.Contains(err.Error(), "ambiguous") || !strings.Contains(err.Error(), "502") {
 		t.Fatalf("conflicting live and offline guides: nodes=%+v src=%q err=%v", nodes, src, err)
 	}
@@ -211,7 +211,7 @@ func TestTVMazeKeepYearlessAndYearSpecificCaches(t *testing.T) {
 		source string
 	}{{live, "tvmaze"}, {offline, "tvmaze-cache"}} {
 		for _, tc := range []struct{ season, year, want int }{{5, 0, 2005}, {5, 2005, 2005}, {1, 2001, 2001}, {1, 2005, 2005}} {
-			nodes, src, err := step.client.LookupEpisodesForYear(t.Context(), "The Office", tc.season, tc.year)
+			nodes, src, err := step.client.LookupEpisodes(t.Context(), "The Office", tc.season, tc.year)
 			if err != nil || src != step.source || len(nodes) != 1 || nodes[0].Year != tc.want {
 				t.Errorf("season %d year %d: nodes=%+v src=%q err=%v", tc.season, tc.year, nodes, src, err)
 			}
@@ -222,7 +222,7 @@ func TestTVMazeKeepYearlessAndYearSpecificCaches(t *testing.T) {
 func TestTVMazeYearBeforeTitlePrecedence(t *testing.T) {
 	search := strings.Replace(officeSearch, `"The Office","premiered":"2005`, `"The Office (US)","premiered":"2005`, 1)
 	client := officeClient(t, "", search, officeUK, officeUS)
-	nodes, src, err := client.LookupEpisodesForYear(t.Context(), "The Office", 1, 2005)
+	nodes, src, err := client.LookupEpisodes(t.Context(), "The Office", 1, 2005)
 	if err != nil || src != "tvmaze" || len(nodes) != 1 || nodes[0].Year != 2005 || nodes[0].Title != "The Office (US)" {
 		t.Fatalf("year-compatible hit: nodes=%+v src=%q err=%v", nodes, src, err)
 	}

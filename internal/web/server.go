@@ -292,7 +292,7 @@ func (s *Server) handleExtract(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
-	if err := s.svc.Extract(r.Context(), req); err != nil {
+	if err := s.svc.Extract(req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}

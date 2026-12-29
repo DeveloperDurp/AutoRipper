@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"gitlab.durp.info/durfy/apps/autoripper/internal/notify"
 )
@@ -212,5 +213,42 @@ func TestParseFlagsDirectoryDefaults(t *testing.T) {
 	}
 	if cfg, err := parseFlags([]string{"-output=media", "-cache="}, envMap(nil), &stderr); err != nil || cfg.outputDir != "media" || cfg.cacheDir != "" {
 		t.Fatalf("flag overrides = %q, %q, %v", cfg.outputDir, cfg.cacheDir, err)
+	}
+}
+
+func TestEnvFlagWarnings(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	var stderr bytes.Buffer
+	cfg, err := parseFlags(nil, envMap(map[string]string{"AUTORIPPER_AUTO_SCAN": " false ", "AUTORIPPER_AUTO_EJECT": "0", "AUTORIPPER_POLL": " 2s "}), &stderr)
+	if err != nil || cfg.autoScan || cfg.autoEject || cfg.poll != 2*time.Second || stderr.Len() != 0 {
+		t.Fatalf("valid settings: %+v %v %s", cfg, err, stderr.String())
+	}
+	env := map[string]string{"AUTORIPPER_AUTO_SCAN": "bad-value", "AUTORIPPER_AUTO_EJECT": "bad-value", "AUTORIPPER_POLL": "bad-value"}
+	for _, poll := range []string{"bad-value", "0s", "-1s"} {
+		env["AUTORIPPER_POLL"] = poll
+		stderr.Reset()
+		cfg, err := parseFlags(nil, envMap(env), &stderr)
+		if err != nil || !cfg.autoScan || !cfg.autoEject || cfg.poll != 3*time.Second || strings.Contains(stderr.String(), "bad-value") {
+			t.Fatalf("defaults: %+v %v %s", cfg, err, stderr.String())
+		}
+		for key := range env {
+			if !strings.Contains(stderr.String(), key) {
+				t.Errorf("missing warning for %s: %s", key, stderr.String())
+			}
+		}
+	}
+	for _, args := range [][]string{{"-version"}, {"-help"}, {"-auto-scan=false", "-auto-eject=false", "-poll=2s"}} {
+		stderr.Reset()
+		cfg, err := parseFlags(args, envMap(env), &stderr)
+		var wantErr error
+		if args[0] == "-help" {
+			wantErr = flag.ErrHelp
+		}
+		if err != wantErr || strings.Contains(stderr.String(), "Warning:") || strings.Contains(stderr.String(), "bad-value") {
+			t.Fatalf("%v: %v %s", args, err, stderr.String())
+		}
+		if args[0] == "-auto-scan=false" && (cfg.autoScan || cfg.autoEject || cfg.poll != 2*time.Second) {
+			t.Fatalf("override: %+v", cfg)
+		}
 	}
 }

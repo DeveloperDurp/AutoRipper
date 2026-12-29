@@ -18,35 +18,31 @@ func TestLockStagingDirAndProcDetection(t *testing.T) {
 	sym, fifo := filepath.Join(tmp, ".disc-rip-50001"), filepath.Join(tmp, ".disc-rip-50002")
 	requireNoError(t, os.Symlink(t.TempDir(), sym))
 	requireNoError(t, syscall.Mkfifo(fifo, 0o600))
-	type result struct {
-		busy bool
-		err  error
-	}
-	probe := func(path string) result {
-		u, _, busy, err := lockStagingDir(path, true)
+	probe := func(path string) error {
+		u, _, err := lockStagingDir(path, true)
 		if u != nil {
 			u()
 		}
-		return result{busy, err}
+		return err
 	}
-	if got := probe(sym); !got.busy || (!errors.Is(got.err, syscall.ELOOP) && !errors.Is(got.err, syscall.ENOTDIR)) {
-		t.Fatalf("symlink: busy=%v err=%v", got.busy, got.err)
+	if err := probe(sym); !errors.Is(err, syscall.ELOOP) && !errors.Is(err, syscall.ENOTDIR) {
+		t.Fatalf("symlink: %v", err)
 	}
-	done := make(chan result, 1)
+	done := make(chan error, 1)
 	go func() { done <- probe(fifo) }()
 	select {
-	case got := <-done:
-		if !got.busy || !errors.Is(got.err, syscall.ENOTDIR) {
-			t.Fatalf("FIFO: busy=%v err=%v", got.busy, got.err)
+	case err := <-done:
+		if !errors.Is(err, syscall.ENOTDIR) {
+			t.Fatalf("FIFO: %v", err)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("lockStagingDir blocked on FIFO")
 	}
-	if u, id, busy, err := lockStagingDir(filepath.Join(tmp, ".disc-rip-50003"), true); !errors.Is(err, os.ErrNotExist) || id.valid || busy {
+	if u, id, err := lockStagingDir(filepath.Join(tmp, ".disc-rip-50003"), true); !errors.Is(err, os.ErrNotExist) || id.valid {
 		if u != nil {
 			u()
 		}
-		t.Fatalf("missing: id=%+v busy=%v err=%v", id, busy, err)
+		t.Fatalf("missing: id=%+v err=%v", id, err)
 	}
 
 	sleepBin, err := exec.LookPath("sleep")
@@ -120,9 +116,12 @@ func TestIsOwnedUIDAndIdentityAndLockRemoval(t *testing.T) {
 	if _, err := os.Stat(sentinel); err != nil {
 		t.Fatalf("replacement dir deleted: %v", err)
 	}
-	unlock, id, busy, err := lockStagingDir(orig, true)
-	if busy || err != nil || !id.valid {
-		t.Fatalf("lockStagingDir: id=%+v busy=%v err=%v", id, busy, err)
+	unlock, id, err := lockStagingDir(orig, true)
+	if err != nil || !id.valid {
+		t.Fatalf("lockStagingDir: id=%+v err=%v", id, err)
+	}
+	if _, _, err := lockStagingDir(orig, false); !errors.Is(err, errStagingBusy) {
+		t.Fatalf("second lock: %v", err)
 	}
 	if err := removeStagingDirOnce(orig, id); !errors.Is(err, errStagingBusy) {
 		t.Fatalf("expected errStagingBusy, got %v", err)
@@ -163,8 +162,8 @@ func TestIsOwnedUIDAndIdentityAndLockRemoval(t *testing.T) {
 func TestStagingLockErrors(t *testing.T) {
 	svc, dir := newCleanupService(t)
 	long := filepath.Join(dir, strings.Repeat("x", 256))
-	if _, _, busy, err := lockStagingDir(long, true); busy || !errors.Is(err, syscall.ENAMETOOLONG) {
-		t.Fatalf("unexpected open failure: busy=%v err=%v", busy, err)
+	if _, _, err := lockStagingDir(long, true); !errors.Is(err, syscall.ENAMETOOLONG) {
+		t.Fatalf("unexpected open failure: err=%v", err)
 	}
 
 	origFlock := flockDirFn
@@ -181,15 +180,17 @@ func TestStagingLockErrors(t *testing.T) {
 	}
 }
 
-func TestSweepReportsFailedLockIdentity(t *testing.T) {
+func TestSweepRefusesReplacedDirectory(t *testing.T) {
 	svc, dir := newCleanupService(t)
-	orig := fstatLockDirFn
-	defer func() { fstatLockDirFn = orig }()
-	fstatLockDirFn = func(int, *syscall.Stat_t) error { return syscall.EIO }
+	svc.isStagingInUseFn = func(path string) bool {
+		requireNoError(t, os.Rename(path, path+"-aside"))
+		mustMkdir(t, path)
+		return false
+	}
 	n, errs := svc.CleanupStaleStaging()
 	var pe *os.PathError
-	if n != 0 || len(errs) != 1 || !errors.As(errs[0], &pe) || pe.Path != dir || pe.Op != "fstat" || !errors.Is(pe, syscall.EIO) {
-		t.Fatalf("failed identity sweep = %d, %v", n, errs)
+	if n != 0 || len(errs) != 1 || !errors.As(errs[0], &pe) || pe.Path != dir || pe.Op != "fstat" || !errors.Is(pe, errStagingIdentityMismatch) {
+		t.Fatalf("replaced directory sweep = %d, %v", n, errs)
 	}
 	if _, err := os.Stat(dir); err != nil {
 		t.Fatal(err)
@@ -207,26 +208,22 @@ func TestStagingRetryDistinguishesUnsupportedLock(t *testing.T) {
 		{syscall.EWOULDBLOCK, errStagingBusy, true},
 		{syscall.ENOLCK, syscall.ENOLCK, true},
 	} {
-		for _, failAt := range []int{1, 2} {
-			svc, dir := newCleanupService(t)
-			svc.retryStaleStaging.Store(true)
-			locks := 0
-			flockDirFn = func(_ int, op int) error {
-				if op != syscall.LOCK_UN {
-					locks++
-					if locks == failAt {
-						return tc.failure
-					}
-				}
-				return nil
+		svc, dir := newCleanupService(t)
+		svc.retryStaleStaging.Store(true)
+		locks := 0
+		flockDirFn = func(_ int, op int) error {
+			if op != syscall.LOCK_UN {
+				locks++
+				return tc.failure
 			}
-			err := svc.ShutdownContext(t.Context())
-			if locks != failAt || !errors.Is(err, tc.want) || svc.retryStaleStaging.Load() != tc.retry {
-				t.Errorf("lock %d with %v: locks=%d err=%v pending=%v", failAt, tc.failure, locks, err, svc.retryStaleStaging.Load())
-			}
-			if _, err := os.Stat(dir); err != nil {
-				t.Fatal(err)
-			}
+			return nil
+		}
+		err := svc.ShutdownContext(t.Context())
+		if locks != 1 || !errors.Is(err, tc.want) || svc.retryStaleStaging.Load() != tc.retry {
+			t.Errorf("lock with %v: locks=%d err=%v pending=%v", tc.failure, locks, err, svc.retryStaleStaging.Load())
+		}
+		if _, err := os.Stat(dir); err != nil {
+			t.Fatal(err)
 		}
 	}
 }
