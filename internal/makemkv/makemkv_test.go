@@ -105,8 +105,8 @@ func TestMapDVDSource(t *testing.T) {
 		t.Fatalf("expected exact title 5 -> MakeMKV 4, got %+v, err=%v", mapped, err)
 	}
 	// If only title 1 is available and user explicitly asks for title 5, must error instead of substituting 1.
-	if _, err := MapDVDSource(model.Title{Number: 5, Seconds: 1309}, nil, scan[:1]); err == nil {
-		t.Fatal("expected missing title 5 error")
+	if _, err := MapDVDSource(model.Title{Number: 5, Seconds: 1309}, nil, scan[:1]); err == nil || !strings.Contains(err.Error(), "0 matching") {
+		t.Fatalf("expected missing title 5 error, got %v", err)
 	}
 	// If MakeMKV outputs both physical aliases [1, 5], prefer title.Number (1 -> MakeMKV 0) cleanly.
 	mappedAlias, err := MapDVDSource(model.Title{Number: 1, Seconds: 1309}, []int{1, 5}, scan)
@@ -118,7 +118,7 @@ func TestMapDVDSource(t *testing.T) {
 		{Number: 0, Seconds: 1309, Source: "01"},
 		{Number: 1, Seconds: 1309, Source: "01"},
 	}
-	if _, err := MapDVDSource(model.Title{Number: 1, Seconds: 1309}, []int{1, 5}, dupAngleScan); err == nil {
-		t.Fatal("expected ambiguity error for duplicate same-source MakeMKV titles")
+	if _, err := MapDVDSource(model.Title{Number: 1, Seconds: 1309}, []int{1, 5}, dupAngleScan); err == nil || !strings.Contains(err.Error(), "2 matching") || !strings.Contains(err.Error(), "duplicate angles") {
+		t.Fatalf("expected duplicate angle error, got %v", err)
 	}
 }

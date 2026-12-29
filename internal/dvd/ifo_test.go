@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 
 	"gitlab.durp.info/durfy/apps/autoripper/internal/model"
@@ -145,52 +146,55 @@ func TestParseTitlesRejectsInvalidTables(t *testing.T) {
 	const pgcit = 2 * sectorSize
 	const pgc = pgcit + 16
 	put := binary.BigEndian.PutUint32
-	for name, corrupt := range map[string]func(vmg, vts []byte){
-		"TT sector":              func(vmg, _ []byte) { put(vmg[0xC4:], 1<<21+1) },
-		"missing TT length":      func(vmg, _ []byte) { put(vmg[sectorSize+4:], 0) },
-		"overlapping VMG tables": func(vmg, _ []byte) { put(vmg[0xDC:], 1) },
-		"PTT sector":             func(_, vts []byte) { put(vts[0xC8:], 1<<21+1) },
-		"PGCIT sector":           func(_, vts []byte) { put(vts[0xCC:], 1<<21+2) },
-		"PTT start":              func(_, vts []byte) { put(vts[sectorSize+8:], 0x80000000) },
-		"PTT last byte":          func(_, vts []byte) { put(vts[sectorSize+4:], 0xffffffff) },
-		"PGC start":              func(_, vts []byte) { put(vts[pgcit+12:], 0x80000000) },
-		"truncated PGCIT":        func(_, vts []byte) { put(vts[pgcit+4:], 16+0x120+24-1) },
-		"missing PGCIT length":   func(_, vts []byte) { put(vts[pgcit+4:], 0) },
-		"overlapping VTS tables": func(_, vts []byte) { put(vts[0xE4:], 2) },
-		"truncated second PTT":   func(_, vts []byte) { put(vts[sectorSize+4:], 17) },
-		"missing PGC number":     func(_, vts []byte) { vts[sectorSize+17] = 0 },
-		"missing program number": func(_, vts []byte) { vts[sectorSize+19] = 0 },
-		"map inside playback":    func(_, vts []byte) { binary.BigEndian.PutUint16(vts[pgc+0xE8:], 0xFC) },
-		"cell zero":              func(_, vts []byte) { vts[pgc+0x100] = 0 },
-		"cell past end":          func(_, vts []byte) { vts[pgc+0x101] = 3 },
-		"empty first chapter":    func(_, vts []byte) { vts[pgc+0x101] = 1 },
-		"no playable angle":      func(_, vts []byte) { vts[pgc+0x120+24] = 0xd0 },
-		"one byte overlap": func(_, vts []byte) {
+	for _, tc := range []struct {
+		name, want string
+		corrupt    func(vmg, vts []byte)
+	}{
+		{"TT sector", "missing TT_SRPT in VIDEO_TS.IFO", func(vmg, _ []byte) { put(vmg[0xC4:], 1<<21+1) }},
+		{"missing TT length", "missing TT_SRPT in VIDEO_TS.IFO", func(vmg, _ []byte) { put(vmg[sectorSize+4:], 0) }},
+		{"overlapping VMG tables", "missing TT_SRPT in VIDEO_TS.IFO", func(vmg, _ []byte) { put(vmg[0xDC:], 1) }},
+		{"PTT sector", "missing or invalid PTT or PGCIT table", func(_, vts []byte) { put(vts[0xC8:], 1<<21+1) }},
+		{"PGCIT sector", "missing or invalid PTT or PGCIT table", func(_, vts []byte) { put(vts[0xCC:], 1<<21+2) }},
+		{"PTT start", "invalid PTT list offsets", func(_, vts []byte) { put(vts[sectorSize+8:], 0x80000000) }},
+		{"PTT last byte", "missing or invalid PTT or PGCIT table", func(_, vts []byte) { put(vts[sectorSize+4:], 0xffffffff) }},
+		{"PGC start", "PGC header truncated", func(_, vts []byte) { put(vts[pgcit+12:], 0x80000000) }},
+		{"truncated PGCIT", "PGC tables out of bounds", func(_, vts []byte) { put(vts[pgcit+4:], 16+0x120+24-1) }},
+		{"missing PGCIT length", "missing or invalid PTT or PGCIT table", func(_, vts []byte) { put(vts[pgcit+4:], 0) }},
+		{"overlapping VTS tables", "missing or invalid PTT or PGCIT table", func(_, vts []byte) { put(vts[0xE4:], 2) }},
+		{"truncated second PTT", "invalid PTT list offsets", func(_, vts []byte) { put(vts[sectorSize+4:], 17) }},
+		{"missing PGC number", "PGC out of range", func(_, vts []byte) { vts[sectorSize+17] = 0 }},
+		{"missing program number", "invalid PGC/PG reference", func(_, vts []byte) { vts[sectorSize+19] = 0 }},
+		{"map inside playback", "PGC program map overlaps cell playback table", func(_, vts []byte) { binary.BigEndian.PutUint16(vts[pgc+0xE8:], 0xFC) }},
+		{"cell zero", "invalid chapter cell range", func(_, vts []byte) { vts[pgc+0x100] = 0 }},
+		{"cell past end", "invalid chapter cell range", func(_, vts []byte) { vts[pgc+0x101] = 3 }},
+		{"empty first chapter", "invalid chapter cell range", func(_, vts []byte) { vts[pgc+0x101] = 1 }},
+		{"no playable angle", "chapter has no playable cells", func(_, vts []byte) { vts[pgc+0x120+24] = 0xd0 }},
+		{"one byte overlap", "PGC program map overlaps cell playback table", func(_, vts []byte) {
 			binary.BigEndian.PutUint16(vts[pgc+0xE6:], 0x11F)
 			vts[pgc+0x11F], vts[pgc+0x120] = 1, 2
-		},
-		"command table overlaps playback": func(_, vts []byte) {
+		}},
+		{"command table overlaps playback", "PGC command table overlaps parsed table", func(_, vts []byte) {
 			binary.BigEndian.PutUint16(vts[pgc+0xE4:], 0x118)
 			binary.BigEndian.PutUint16(vts[pgc+0x118+6:], 8)
-		},
-		"command table out of bounds": func(_, vts []byte) {
+		}},
+		{"command table out of bounds", "PGC command table out of bounds", func(_, vts []byte) {
 			binary.BigEndian.PutUint16(vts[pgc+0xE4:], 0x118)
 			binary.BigEndian.PutUint16(vts[pgc+0x118+6:], 6)
-		},
-		"command table count exceeds length": func(_, vts []byte) {
+		}},
+		{"command table count exceeds length", "PGC command table out of bounds", func(_, vts []byte) {
 			binary.BigEndian.PutUint16(vts[pgc+0xE4:], 0x108)
 			binary.BigEndian.PutUint16(vts[pgc+0x108:], 1)
 			binary.BigEndian.PutUint16(vts[pgc+0x108+6:], 7)
-		},
-		"cell position overlaps playback": func(_, vts []byte) {
+		}},
+		{"cell position overlaps playback", "PGC cell position table overlaps parsed table", func(_, vts []byte) {
 			binary.BigEndian.PutUint16(vts[pgc+0xEA:], 0x140)
-		},
+		}},
 	} {
-		t.Run(name, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			vmg, vts := syntheticIFO()
-			corrupt(vmg, vts)
-			if titles, err := parseTitles(vmg, func(int) ([]byte, error) { return vts, nil }); err == nil || titles != nil {
-				t.Fatalf("expected invalid table error, got %+v, %v", titles, err)
+			tc.corrupt(vmg, vts)
+			if titles, err := parseTitles(vmg, func(int) ([]byte, error) { return vts, nil }); err == nil || !strings.Contains(err.Error(), tc.want) || titles != nil {
+				t.Fatalf("want %q, got %+v, %v", tc.want, titles, err)
 			}
 		})
 	}
@@ -311,38 +315,35 @@ func TestParseTitlesRejectsIncompleteTitleSet(t *testing.T) {
 		}
 		return vts, nil
 	})
-	if titles != nil || !errors.Is(err, readErr) {
+	if titles != nil || !errors.Is(err, readErr) || !strings.Contains(err.Error(), "read VTS 2") {
 		t.Fatalf("expected VTS 2 read error without partial titles, got %+v, %v", titles, err)
 	}
 
 	load := func(int) ([]byte, error) { return vts, nil }
-	if titles, err := parseTitles(vmg[:second+11], load); err == nil || titles != nil {
-		t.Fatalf("expected truncated title table error, got %+v, %v", titles, err)
-	}
-	for _, ttn := range []byte{0, 2} { // VTS 2 contains only title 1.
-		vmg[second+7] = ttn
-		if titles, err := parseTitles(vmg, load); err == nil || titles != nil {
-			t.Fatalf("expected invalid VTS_TTN %d, got %+v, %v", ttn, titles, err)
+	check := func(data []byte, want string) {
+		t.Helper()
+		if titles, err := parseTitles(data, load); titles != nil || err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("want %q, got %+v, %v", want, titles, err)
 		}
 	}
+	check(vmg[:second+11], "missing TT_SRPT")
+	binary.BigEndian.PutUint32(vmg[sectorSize+4:], 8+2*12-2)
+	check(vmg, "TT_SRPT title table truncated")
+	binary.BigEndian.PutUint32(vmg[sectorSize+4:], 8+2*12-1)
+	vmg[second+7] = 0
+	check(vmg, "invalid VTS 2 or title number 0")
+	vmg[second+7] = 2
+	check(vmg, "VTS_TTN 2 out of range")
 	vmg[second+7], vmg[second+3] = 1, 3
-	if titles, err := parseTitles(vmg, load); err == nil || titles != nil {
-		t.Fatalf("expected chapter count mismatch, got %+v, %v", titles, err)
-	}
+	check(vmg, "got 2 chapters, expected 3")
 }
 
 func TestParseTitlesMalformedPTTNoPanic(t *testing.T) {
-	vmg := make([]byte, 2*sectorSize)
-	copy(vmg[0:12], "DVDVIDEO-VMG")
-	binary.BigEndian.PutUint32(vmg[0xC4:0xC8], 1)
-	binary.BigEndian.PutUint16(vmg[sectorSize:sectorSize+2], 1)
-	binary.BigEndian.PutUint32(vmg[sectorSize+4:], 8+12-1)
-	vmg[sectorSize+8+6] = 1
+	vmg, vts := syntheticIFO()
 	vmg[sectorSize+8+7] = 99 // large VTS_TTN pointing past truncated PTT table
 
 	// Truncated VTS claiming 99 PTT entries in only 1 sector.
-	vts := make([]byte, 3*sectorSize)
-	copy(vts[0:12], "DVDVIDEO-VTS")
+	clear(vts[sectorSize:])
 	binary.BigEndian.PutUint32(vts[0xC8:0xCC], 2) // PTT at last sector, truncated
 	binary.BigEndian.PutUint32(vts[0xCC:0xD0], 1)
 	binary.BigEndian.PutUint16(vts[2*sectorSize:2*sectorSize+2], 99)
@@ -356,39 +357,17 @@ func TestParseTitlesMalformedPTTNoPanic(t *testing.T) {
 }
 
 func TestParseTitlesMultiProgramAndMultiAngle(t *testing.T) {
-	vmg := make([]byte, 2*sectorSize)
-	copy(vmg[0:12], "DVDVIDEO-VMG")
-	binary.BigEndian.PutUint32(vmg[0xC4:0xC8], 1)
-	binary.BigEndian.PutUint16(vmg[sectorSize:sectorSize+2], 1)
-	binary.BigEndian.PutUint32(vmg[sectorSize+4:], 8+12-1)
-	vmg[sectorSize+8+6] = 1
-	vmg[sectorSize+8+7] = 1
-
-	vts := make([]byte, 3*sectorSize)
-	copy(vts[0:12], "DVDVIDEO-VTS")
-	binary.BigEndian.PutUint32(vts[0xC8:0xCC], 1)
-	binary.BigEndian.PutUint32(vts[0xCC:0xD0], 2)
-
+	vmg, vts := syntheticIFO()
 	// 1 title with 1 chapter (PGC 1, PG 1) spanning 2 programs (cells 1..3),
 	// where cells 1 & 2 are angle 1 & angle 2 of a 5-min block and cell 3 is a 10-min program 2.
-	ptt := sectorSize
-	binary.BigEndian.PutUint16(vts[ptt:ptt+2], 1)
-	binary.BigEndian.PutUint32(vts[ptt+4:ptt+8], 12+4-1)
-	binary.BigEndian.PutUint32(vts[ptt+8:ptt+12], 12)
-	binary.BigEndian.PutUint16(vts[ptt+12:ptt+14], 1)
-	binary.BigEndian.PutUint16(vts[ptt+14:ptt+16], 1)
-
+	binary.BigEndian.PutUint32(vts[sectorSize+4:], 12+4-1)
 	pgcit := 2 * sectorSize
-	binary.BigEndian.PutUint16(vts[pgcit:pgcit+2], 1)
 	binary.BigEndian.PutUint32(vts[pgcit+4:], 16+0x120+3*24-1)
-	binary.BigEndian.PutUint32(vts[pgcit+8+4:pgcit+8+8], 16)
 	p := pgcit + 16
-	vts[p+2] = 2 // 2 programs
-	vts[p+3] = 3 // 3 cells
-	binary.BigEndian.PutUint16(vts[p+0xE6:p+0xE8], 0x100)
-	binary.BigEndian.PutUint16(vts[p+0xE8:p+0xEA], 0x120)
-	vts[p+0x100] = 1 // PG 1 starts at cell 1
+	// Keep 2 programs and PG 1 at cell 1.
+	vts[p+3] = 3     // 3 cells
 	vts[p+0x101] = 3 // PG 2 starts at cell 3
+	clear(vts[p+0x120 : p+0x120+3*24])
 
 	// Cell 1: Angle 1 (block_mode=1, block_type=1 -> 0x50), 00:05:00.00
 	vts[p+0x120] = 0x50

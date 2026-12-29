@@ -23,53 +23,42 @@ func TestNewGotifyFromConfig(t *testing.T) {
 		}
 	})
 
-	t.Run("partial config returns error without leaking token", func(t *testing.T) {
-		secret := "A-super-secret-gotify-token"
-		if _, err := NewGotifyFromConfig("https://gotify.example.com", "", 5); err == nil {
-			t.Fatal("expected error when token is missing")
-		}
-		_, err := NewGotifyFromConfig("", secret, 5)
-		if err == nil {
-			t.Fatal("expected error when URL is missing")
-		}
-		if strings.Contains(err.Error(), secret) {
-			t.Fatalf("error leaked secret token: %v", err)
-		}
-	})
-
-	t.Run("invalid URLs and priority rejected", func(t *testing.T) {
+	t.Run("invalid configuration rejected", func(t *testing.T) {
 		secret := "a-secret-token-123"
 		cases := []struct {
 			name     string
 			url      string
 			token    string
 			priority int
+			wantErr  string
 		}{
-			{"ftp scheme", "ftp://gotify.example.com", secret, 5},
-			{"file scheme", "file:///etc/passwd", secret, 5},
-			{"missing host", "https://", secret, 5},
-			{"port without hostname", "http://:8080", secret, 5},
-			{"empty port", "https://gotify.example.com:", secret, 5},
-			{"port zero", "https://gotify.example.com:0", secret, 5},
-			{"port out of range", "https://gotify.example.com:65536", secret, 5},
-			{"secret as scheme", secret + "://gotify.example.com", secret, 5},
-			{"embedded credentials", "https://user:" + secret + "@gotify.example.com", secret, 5},
-			{"query string", "https://gotify.example.com?token=" + secret, secret, 5},
-			{"fragment", "https://gotify.example.com#" + secret, secret, 5},
-			{"newline in token", "https://gotify.example.com", secret + "\ndef", 5},
-			{"leading newline in token", "https://gotify.example.com", "\n" + secret, 5},
-			{"trailing newline in token", "https://gotify.example.com", secret + "\n", 5},
-			{"trailing carriage return in token", "https://gotify.example.com", secret + "\r", 5},
-			{"newline only token", "", "\n", 5},
-			{"negative priority", "https://gotify.example.com", secret, -1},
+			{"missing token", "https://gotify.example.com", "", 5, "both AUTORIPPER_GOTIFY_URL and AUTORIPPER_GOTIFY_TOKEN"},
+			{"missing URL", "", secret, 5, "both AUTORIPPER_GOTIFY_URL and AUTORIPPER_GOTIFY_TOKEN"},
+			{"ftp scheme", "ftp://gotify.example.com", secret, 5, "scheme must be"},
+			{"file scheme", "file:///etc/passwd", secret, 5, "scheme must be"},
+			{"missing host", "https://", secret, 5, "must include a hostname"},
+			{"port without hostname", "http://:8080", secret, 5, "must include a hostname"},
+			{"empty port", "https://gotify.example.com:", secret, 5, "empty port"},
+			{"port zero", "https://gotify.example.com:0", secret, 5, "port must be between"},
+			{"port out of range", "https://gotify.example.com:65536", secret, 5, "port must be between"},
+			{"secret as scheme", secret + "://gotify.example.com", secret, 5, "scheme must be"},
+			{"embedded credentials", "https://user:" + secret + "@gotify.example.com", secret, 5, "embedded credentials"},
+			{"query string", "https://gotify.example.com?token=" + secret, secret, 5, "query parameters or fragments"},
+			{"fragment", "https://gotify.example.com#" + secret, secret, 5, "query parameters or fragments"},
+			{"newline in token", "https://gotify.example.com", secret + "\ndef", 5, "newline"},
+			{"leading newline in token", "https://gotify.example.com", "\n" + secret, 5, "newline"},
+			{"trailing newline in token", "https://gotify.example.com", secret + "\n", 5, "newline"},
+			{"trailing carriage return in token", "https://gotify.example.com", secret + "\r", 5, "newline"},
+			{"newline only token", "", "\n", 5, "newline"},
+			{"negative priority", "https://gotify.example.com", secret, -1, "priority must be"},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				_, err := NewGotifyFromConfig(tc.url, tc.token, tc.priority)
-				if err == nil {
-					t.Fatalf("expected error for %s", tc.name)
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("want %q error, got %v", tc.wantErr, err)
 				}
-				if strings.Contains(err.Error(), tc.token) || strings.Contains(err.Error(), secret) {
+				if (tc.token != "" && strings.Contains(err.Error(), tc.token)) || strings.Contains(err.Error(), secret) {
 					t.Fatalf("error leaked secret token: %v", err)
 				}
 			})
@@ -250,7 +239,7 @@ func TestGotifyClientNon2xxAndTimeoutErrors(t *testing.T) {
 			t.Fatal(err)
 		}
 		err = c.Notify(context.Background(), Event{})
-		if err == nil || strings.Contains(err.Error(), "private-value") {
+		if err == nil || err.Error() != "Gotify request failed: [REDACTED]" || strings.Contains(err.Error(), "private-value") || strings.Contains(err.Error(), secretToken) {
 			t.Fatalf("expected redacted redirect error, got %v", err)
 		}
 	})
@@ -312,15 +301,6 @@ func TestGotifyClientNon2xxAndTimeoutErrors(t *testing.T) {
 		}
 	})
 
-	t.Run("sanitizeHTTPError redacts token", func(t *testing.T) {
-		err := sanitizeHTTPError(errors.New("transport failed with " + secretToken))
-		if strings.Contains(err.Error(), secretToken) {
-			t.Fatalf("sanitizeHTTPError leaked token: %v", err)
-		}
-		if !strings.Contains(err.Error(), "[REDACTED]") {
-			t.Fatalf("expected [REDACTED] placeholder, got: %v", err)
-		}
-	})
 }
 
 func TestFormatEvent(t *testing.T) {

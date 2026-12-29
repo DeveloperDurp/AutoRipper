@@ -71,11 +71,27 @@ func TestSafeJoinLocalNames(t *testing.T) {
 	}
 }
 
-func TestPublishValidatesBeforeWriting(t *testing.T) {
-	src := filepath.Join(t.TempDir(), "src.mkv")
-	if err := os.WriteFile(src, []byte("new"), 0600); err != nil {
+func writeTestFile(t *testing.T, dir, name, contents string, mode os.FileMode) string {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, []byte(contents), mode); err != nil {
 		t.Fatal(err)
 	}
+	return path
+}
+
+func crossFSNoLinkHook(calls *int) func(int, string, int, string) error {
+	return func(int, string, int, string) error {
+		(*calls)++
+		if *calls == 1 {
+			return syscall.EXDEV
+		}
+		return syscall.EOPNOTSUPP
+	}
+}
+
+func TestPublishValidatesBeforeWriting(t *testing.T) {
+	src := writeTestFile(t, t.TempDir(), "src.mkv", "new", 0o600)
 	for _, rel := range []string{"/Movie/Movie.mkv", "Movie/Movie.mkv/", "Movie/.", "Movie/sub/..", "../escape"} {
 		root := filepath.Join(t.TempDir(), "out")
 		if err := PublishContext(t.Context(), root, src, rel); err == nil {
@@ -104,11 +120,8 @@ func requireLinuxPublish(t *testing.T) {
 func TestPublishDoesNotOverwrite(t *testing.T) {
 	requireLinuxPublish(t)
 	dir := t.TempDir()
-	src := filepath.Join(dir, "src.mkv")
+	src := writeTestFile(t, dir, "src.mkv", "new", 0o644)
 	rel := filepath.Join("Show", "Season 01", "ep.mkv")
-	if err := os.WriteFile(src, []byte("new"), 0o644); err != nil {
-		t.Fatal(err)
-	}
 	if err := PublishContext(t.Context(), dir, src, rel); err != nil {
 		t.Fatalf("first PublishContext failed: %v", err)
 	}
@@ -122,11 +135,8 @@ func TestPublishFallbackWhenHardLinkUnsupported(t *testing.T) {
 	// 1. Hard link unsupported -> atomic RENAME_NOREPLACE publishes.
 	for _, simErr := range []error{syscall.EOPNOTSUPP, syscall.EPERM} {
 		root := t.TempDir()
-		src := filepath.Join(root, "src.mkv")
+		src := writeTestFile(t, root, "src.mkv", "payload", 0o644)
 		rel := filepath.Join("Show", "Season 01", "ep.mkv")
-		if err := os.WriteFile(src, []byte("payload"), 0o644); err != nil {
-			t.Fatal(err)
-		}
 		noLink := func(_ int, _ string, _ int, _ string) error { return simErr }
 		if err := publishWithHooks(context.Background(), root, src, rel, noLink, renameAtNoReplace); err != nil {
 			t.Fatalf("publishWithHooks(%v) failed: %v", simErr, err)
@@ -141,12 +151,9 @@ func TestPublishFallbackWhenHardLinkUnsupported(t *testing.T) {
 	// 2. Concurrent destination creation between initial Lstat and RENAME_NOREPLACE preserves existing file.
 	{
 		root := t.TempDir()
-		src := filepath.Join(root, "src.mkv")
+		src := writeTestFile(t, root, "src.mkv", "new-data", 0o644)
 		rel := filepath.Join("Race", "movie.mkv")
 		dst := filepath.Join(root, rel)
-		if err := os.WriteFile(src, []byte("new-data"), 0o644); err != nil {
-			t.Fatal(err)
-		}
 		racyLink := func(_ int, _ string, _ int, _ string) error {
 			// Simulate another writer creating the destination after Lstat passed.
 			if err := os.WriteFile(dst, []byte("existing-writer"), 0o644); err != nil {
@@ -166,21 +173,15 @@ func TestPublishFallbackWhenHardLinkUnsupported(t *testing.T) {
 	// 3. Simulated EXDEV followed by hard-link-unsupported commits atomically via RENAME_NOREPLACE.
 	{
 		root := t.TempDir()
-		src := filepath.Join(root, "src.mkv")
+		src := writeTestFile(t, root, "src.mkv", "cross-fs", 0o644)
 		rel := filepath.Join("Movie", "Movie.mkv")
-		if err := os.WriteFile(src, []byte("cross-fs"), 0o644); err != nil {
-			t.Fatal(err)
-		}
 		calls := 0
-		crossFSNoLink := func(_ int, _ string, _ int, _ string) error {
-			calls++
-			if calls == 1 {
-				return syscall.EXDEV
-			}
-			return syscall.EOPNOTSUPP
-		}
+		crossFSNoLink := crossFSNoLinkHook(&calls)
 		if err := publishWithHooks(context.Background(), root, src, rel, crossFSNoLink, renameAtNoReplace); err != nil {
 			t.Fatalf("cross-FS RENAME_NOREPLACE fallback failed: %v", err)
+		}
+		if calls != 2 {
+			t.Fatalf("want source and staging link attempts, got %d", calls)
 		}
 		b, err := os.ReadFile(filepath.Join(root, rel))
 		if err != nil || string(b) != "cross-fs" {
@@ -195,14 +196,11 @@ func TestPublishFailsClosedWhenNoAtomicPrimitiveSupported(t *testing.T) {
 	// Same-FS: neither hard-link nor RENAME_NOREPLACE supported -> fail closed, never create final file.
 	{
 		root := t.TempDir()
-		src := filepath.Join(root, "src.mkv")
+		src := writeTestFile(t, root, "src.mkv", "payload", 0o644)
 		rel := filepath.Join("Movie", "Movie.mkv")
-		if err := os.WriteFile(src, []byte("payload"), 0o644); err != nil {
-			t.Fatal(err)
-		}
 		noLink := func(_ int, _ string, _ int, _ string) error { return syscall.EOPNOTSUPP }
-		if err := publishWithHooks(context.Background(), root, src, rel, noLink, noRename); err == nil {
-			t.Fatal("expected fail-closed error when neither hard-link nor RENAME_NOREPLACE is supported")
+		if err := publishWithHooks(context.Background(), root, src, rel, noLink, noRename); !errors.Is(err, syscall.ENOSYS) {
+			t.Fatalf("want ENOSYS from rename fallback, got %v", err)
 		}
 		if _, err := os.Stat(filepath.Join(root, rel)); !os.IsNotExist(err) {
 			t.Fatalf("final file must not exist after fail-closed publish, err=%v", err)
@@ -212,21 +210,20 @@ func TestPublishFailsClosedWhenNoAtomicPrimitiveSupported(t *testing.T) {
 	// Cross-FS (EXDEV): staging copy cleaned up and final file never created.
 	{
 		root := t.TempDir()
-		src := filepath.Join(root, "src.mkv")
+		src := writeTestFile(t, root, "src.mkv", "payload", 0o644)
 		rel := filepath.Join("Movie", "Movie.mkv")
-		if err := os.WriteFile(src, []byte("payload"), 0o644); err != nil {
-			t.Fatal(err)
-		}
 		calls := 0
-		crossFSNoLink := func(_ int, _ string, _ int, _ string) error {
-			calls++
-			if calls == 1 {
-				return syscall.EXDEV
-			}
-			return syscall.EOPNOTSUPP
+		crossFSNoLink := crossFSNoLinkHook(&calls)
+		if err := publishWithHooks(context.Background(), root, src, rel, crossFSNoLink, noRename); !errors.Is(err, syscall.ENOSYS) {
+			t.Fatalf("want ENOSYS on cross-FS publish, got %v", err)
 		}
-		if err := publishWithHooks(context.Background(), root, src, rel, crossFSNoLink, noRename); err == nil {
-			t.Fatal("expected fail-closed error on cross-FS when neither link nor RENAME_NOREPLACE is supported")
+		// Non-Linux builds return ENOSYS when opening the staging file.
+		wantCalls := 2
+		if runtime.GOOS != "linux" {
+			wantCalls = 1
+		}
+		if calls != wantCalls {
+			t.Fatalf("want %d link attempts, got %d", wantCalls, calls)
 		}
 		entries, err := os.ReadDir(filepath.Join(root, "Movie"))
 		if err != nil {
@@ -244,12 +241,9 @@ func TestPublishRejectsSymlinkParentEscape(t *testing.T) {
 	if err := os.Symlink(outside, filepath.Join(root, "Movie")); err != nil {
 		t.Fatal(err)
 	}
-	src := filepath.Join(t.TempDir(), "rip.mkv")
-	if err := os.WriteFile(src, []byte("data"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := PublishContext(context.Background(), root, src, filepath.Join("Movie", "Movie.mkv")); err == nil {
-		t.Fatal("expected PublishContext to reject symlinked parent directory")
+	src := writeTestFile(t, t.TempDir(), "rip.mkv", "data", 0o644)
+	if err := PublishContext(context.Background(), root, src, filepath.Join("Movie", "Movie.mkv")); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("want symlink rejection, got %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(outside, "Movie.mkv")); err == nil {
 		t.Fatal("file escaped output root through parent symlink")
@@ -261,10 +255,7 @@ func TestPublishAnchoredAgainstConcurrentParentSymlinkSwap(t *testing.T) {
 	for _, mode := range []string{"renameat2", "exdev_staging"} {
 		root := t.TempDir()
 		outside := t.TempDir()
-		src := filepath.Join(root, "rip.mkv")
-		if err := os.WriteFile(src, []byte("anchored-"+mode), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		src := writeTestFile(t, root, "rip.mkv", "anchored-"+mode, 0o644)
 		swapped := false
 		swapHook := func(_ int, _ string, _ int, _ string) error {
 			if !swapped {
@@ -309,15 +300,12 @@ func TestPublishAnchoredAgainstConcurrentParentSymlinkSwap(t *testing.T) {
 func TestPublishContextCancellation(t *testing.T) {
 	// 1. Pre-canceled context aborts immediately.
 	root := t.TempDir()
-	src := filepath.Join(t.TempDir(), "rip.mkv")
-	if err := os.WriteFile(src, []byte("data"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	src := writeTestFile(t, t.TempDir(), "rip.mkv", "data", 0o644)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	rel := filepath.Join("Movie", "Movie.mkv")
-	if err := PublishContext(ctx, root, src, rel); err == nil {
-		t.Fatal("expected canceled PublishContext to fail")
+	if err := PublishContext(ctx, root, src, rel); !errors.Is(err, context.Canceled) {
+		t.Fatalf("want context.Canceled, got %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(root, rel)); err == nil {
 		t.Fatal("canceled PublishContext should not create destination")
@@ -383,10 +371,8 @@ func TestPublishWarnsOnStagingUnlinkFailure(t *testing.T) {
 	log.SetOutput(&output)
 	for _, conflict := range []bool{false, true} {
 		root := t.TempDir()
-		src, dst := filepath.Join(root, "src.mkv"), filepath.Join(root, "dst.mkv")
-		if err := os.WriteFile(src, []byte("new"), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		src := writeTestFile(t, root, "src.mkv", "new", 0o600)
+		dst := filepath.Join(root, "dst.mkv")
 		var part string
 		link := func(from int, name string, to int, dest string) error {
 			if from == atFDCWD {

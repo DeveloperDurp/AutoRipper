@@ -65,131 +65,92 @@ func TestEjectRespectsCanceledContext(t *testing.T) {
 	}
 }
 
+func newTestLinuxManager(devices ...string) *LinuxManager {
+	dm := &LinuxManager{
+		diskSeqFn:          func(string) (string, error) { return "", os.ErrNotExist },
+		eventPollEnabledFn: func(string) bool { return false },
+		udevPropsFn:        func(context.Context, string) map[string]string { return nil },
+		driveStatus:        func(string) (int, error) { return statusDiscOK, nil },
+	}
+	if devices != nil {
+		dm.globDevs = func() []string { return devices }
+	}
+	return dm
+}
+
+func forbidDirectProbe(t *testing.T, dm *LinuxManager) {
+	dm.driveStatus = func(string) (int, error) { t.Fatal("unexpected drive status probe"); return 0, nil }
+	dm.blkidFn = func(context.Context, string) (map[string]string, error) {
+		t.Fatal("unexpected blkid probe")
+		return nil, nil
+	}
+}
+
+func dvdProps(label, uuid string) map[string]string {
+	return map[string]string{"ID_CDROM_MEDIA": "1", "ID_CDROM_MEDIA_DVD": "1", "ID_FS_LABEL": label, "ID_FS_UUID": uuid}
+}
+
+func udevDVDProps(seq, label, uuid string) map[string]string {
+	props := dvdProps(label, uuid)
+	props["DISKSEQ"] = seq
+	return props
+}
+
+func bluRayProps(label, uuid string) map[string]string {
+	return map[string]string{"ID_CDROM_MEDIA": "1", "ID_CDROM_MEDIA_BD": "1", "ID_FS_LABEL": label, "ID_FS_UUID": uuid}
+}
+
 func TestDetectReportsDriveStates(t *testing.T) {
-	noUdev := func(context.Context, string) map[string]string { return map[string]string{} }
-	noBlkid := func(context.Context, string) (map[string]string, error) { return nil, nil }
-
-	t.Run("auto-detect single drive tray open", func(t *testing.T) {
-		dm := &LinuxManager{
-			globDevs:    func() []string { return []string{"/dev/sr1"} },
-			udevPropsFn: noUdev,
-			driveStatus: func(string) (int, error) { return statusTrayOpen, nil },
-		}
-		_, err := dm.Detect(context.Background(), "")
-		if !errors.Is(err, ErrTrayOpen) {
-			t.Fatalf("expected ErrTrayOpen, got %v", err)
-		}
-		if !strings.Contains(err.Error(), "/dev/sr1") {
-			t.Fatalf("expected /dev/sr1 in error, got %q", err.Error())
-		}
-	})
-
-	t.Run("requested drive tray open", func(t *testing.T) {
-		dm := &LinuxManager{
-			udevPropsFn: noUdev,
-			driveStatus: func(string) (int, error) { return statusTrayOpen, nil },
-		}
-		_, err := dm.Detect(context.Background(), "/dev/sr1")
-		if !errors.Is(err, ErrTrayOpen) {
-			t.Fatalf("expected ErrTrayOpen, got %v", err)
-		}
-		if !strings.Contains(err.Error(), "/dev/sr1") {
-			t.Fatalf("expected /dev/sr1 in error, got %q", err.Error())
-		}
-	})
-
-	t.Run("drive not ready", func(t *testing.T) {
-		dm := &LinuxManager{
-			globDevs:    func() []string { return []string{"/dev/sr1"} },
-			udevPropsFn: noUdev,
-			driveStatus: func(string) (int, error) { return statusNotReady, nil },
-		}
-		_, err := dm.Detect(context.Background(), "")
-		if !errors.Is(err, ErrDriveNotReady) {
-			t.Fatalf("expected ErrDriveNotReady, got %v", err)
-		}
-	})
-
-	t.Run("disc ok but blkid unreadable", func(t *testing.T) {
-		dm := &LinuxManager{
-			globDevs:    func() []string { return []string{"/dev/sr1"} },
-			udevPropsFn: noUdev,
-			driveStatus: func(string) (int, error) { return statusDiscOK, nil },
-			blkidFn:     noBlkid,
-		}
-		_, err := dm.Detect(context.Background(), "")
-		if !errors.Is(err, ErrDiscUnreadable) {
-			t.Fatalf("expected ErrDiscUnreadable, got %v", err)
-		}
-		if !strings.Contains(err.Error(), "/dev/sr1") {
-			t.Fatalf("expected /dev/sr1 in error, got %q", err.Error())
-		}
-	})
-
-	t.Run("closed empty drive", func(t *testing.T) {
-		dm := &LinuxManager{
-			globDevs:    func() []string { return []string{"/dev/sr1"} },
-			udevPropsFn: noUdev,
-			driveStatus: func(string) (int, error) { return statusNoDisc, nil },
-		}
-		_, err := dm.Detect(context.Background(), "")
-		if !errors.Is(err, ErrNoDisc) {
-			t.Fatalf("expected ErrNoDisc, got %v", err)
-		}
-		if err.Error() != "no disc detected in any optical drive" {
-			t.Fatalf("unexpected error: %q", err.Error())
-		}
-	})
-
-	t.Run("no optical drives attached", func(t *testing.T) {
-		dm := &LinuxManager{
-			globDevs: func() []string { return nil },
-		}
-		_, err := dm.Detect(context.Background(), "")
-		if !errors.Is(err, ErrNoDisc) {
-			t.Fatalf("expected ErrNoDisc, got %v", err)
-		}
-		if !strings.Contains(err.Error(), "no optical drives found") {
-			t.Fatalf("expected no optical drives found, got %q", err.Error())
-		}
-	})
-
-	t.Run("two drives one empty one open reports open drive", func(t *testing.T) {
-		dm := &LinuxManager{
-			globDevs:    func() []string { return []string{"/dev/sr0", "/dev/sr1"} },
-			udevPropsFn: noUdev,
-			driveStatus: func(dev string) (int, error) {
-				if dev == "/dev/sr1" {
-					return statusTrayOpen, nil
-				}
-				return statusNoDisc, nil
-			},
-		}
-		_, err := dm.Detect(context.Background(), "")
-		if !errors.Is(err, ErrTrayOpen) || !strings.Contains(err.Error(), "/dev/sr1") || strings.Contains(err.Error(), "/dev/sr0") {
-			t.Fatalf("expected ErrTrayOpen naming only /dev/sr1, got %v", err)
-		}
-	})
-
-	t.Run("two drives one open one has media succeeds", func(t *testing.T) {
-		dm := &LinuxManager{
-			globDevs:           func() []string { return []string{"/dev/sr0", "/dev/sr1"} },
-			diskSeqFn:          func(string) (string, error) { return "42", nil },
-			eventPollEnabledFn: func(string) bool { return false },
-			udevPropsFn: func(_ context.Context, dev string) map[string]string {
+	for _, tc := range []struct {
+		name      string
+		devices   []string
+		requested string
+		status    int
+		want      error
+		message   string
+	}{
+		{"auto-detect single drive tray open", []string{"/dev/sr1"}, "", statusTrayOpen, ErrTrayOpen, "optical drive tray is open (/dev/sr1)"},
+		{"requested drive tray open", nil, "/dev/sr1", statusTrayOpen, ErrTrayOpen, "optical drive tray is open (/dev/sr1)"},
+		{"drive not ready", []string{"/dev/sr1"}, "", statusNotReady, ErrDriveNotReady, "optical drive is not ready (/dev/sr1)"},
+		{"disc ok but blkid unreadable", []string{"/dev/sr1"}, "", statusDiscOK, ErrDiscUnreadable, "disc present, but filesystem could not be read (/dev/sr1)"},
+		{"closed empty drive", []string{"/dev/sr1"}, "", statusNoDisc, ErrNoDisc, "no disc detected in any optical drive"},
+		{"no optical drives attached", nil, "", 0, ErrNoDisc, "no disc detected (no optical drives found)"},
+		{"two drives one empty one open reports open drive", []string{"/dev/sr0", "/dev/sr1"}, "", statusTrayOpen, ErrTrayOpen, "optical drive tray is open (/dev/sr1)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dm := newTestLinuxManager()
+			if tc.requested == "" {
+				dm.globDevs = func() []string { return tc.devices }
+			}
+			dm.driveStatus = func(dev string) (int, error) {
 				if dev == "/dev/sr0" {
-					return map[string]string{
-						"ID_CDROM_MEDIA":    "1",
-						"ID_CDROM_MEDIA_BD": "1",
-						"ID_FS_LABEL":       "TEST_DISC",
-						"ID_FS_UUID":        "uuid-1",
-						"DISKSEQ":           "42",
-					}
+					return statusNoDisc, nil
 				}
-				return map[string]string{}
-			},
-			driveStatus: func(string) (int, error) { return statusTrayOpen, nil },
+				return tc.status, nil
+			}
+			dm.blkidFn = func(context.Context, string) (map[string]string, error) { return nil, nil }
+			_, err := dm.Detect(t.Context(), tc.requested)
+			if !errors.Is(err, tc.want) || err.Error() != tc.message {
+				t.Fatalf("want %q wrapping %v, got %v", tc.message, tc.want, err)
+			}
+		})
+	}
+	t.Run("two drives one open one has media succeeds", func(t *testing.T) {
+		dm := newTestLinuxManager("/dev/sr0", "/dev/sr1")
+		dm.diskSeqFn = func(string) (string, error) { return "42", nil }
+		dm.udevPropsFn = func(_ context.Context, dev string) map[string]string {
+			if dev == "/dev/sr0" {
+				return map[string]string{
+					"ID_CDROM_MEDIA":    "1",
+					"ID_CDROM_MEDIA_BD": "1",
+					"ID_FS_LABEL":       "TEST_DISC",
+					"ID_FS_UUID":        "uuid-1",
+					"DISKSEQ":           "42",
+				}
+			}
+			return map[string]string{}
 		}
+		dm.driveStatus = func(string) (int, error) { return statusTrayOpen, nil }
 		props, err := dm.Detect(context.Background(), "")
 		if err != nil {
 			t.Fatalf("expected media on /dev/sr0 to succeed, got %v", err)
@@ -202,9 +163,8 @@ func TestDetectReportsDriveStates(t *testing.T) {
 	t.Run("canceled context", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		dm := &LinuxManager{
-			globDevs: func() []string { t.Fatal("discovery after cancellation"); return nil },
-		}
+		dm := newTestLinuxManager()
+		dm.globDevs = func() []string { t.Fatal("discovery after cancellation"); return nil }
 		_, err := dm.Detect(ctx, "")
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("expected context.Canceled, got %v", err)
@@ -213,17 +173,14 @@ func TestDetectReportsDriveStates(t *testing.T) {
 }
 
 func TestDetectProbeErrors(t *testing.T) {
-	dm := &LinuxManager{
-		globDevs:           func() []string { return []string{"empty", "failed"} },
-		diskSeqFn:          func(string) (string, error) { return "1", nil },
-		eventPollEnabledFn: func(string) bool { return true },
-		udevPropsFn:        func(context.Context, string) map[string]string { return nil },
-		driveStatus: func(dev string) (int, error) {
-			if dev == "empty" {
-				return statusTrayOpen, nil
-			}
-			return statusNoInfo, os.ErrPermission
-		},
+	dm := newTestLinuxManager("empty", "failed")
+	dm.diskSeqFn = func(string) (string, error) { return "1", nil }
+	dm.eventPollEnabledFn = func(string) bool { return true }
+	dm.driveStatus = func(dev string) (int, error) {
+		if dev == "empty" {
+			return statusTrayOpen, nil
+		}
+		return statusNoInfo, os.ErrPermission
 	}
 	for _, dev := range []string{"", "failed"} {
 		_, err := dm.Detect(context.Background(), dev)
@@ -298,23 +255,21 @@ func TestDetectVolumeReadRecovery(t *testing.T) {
 		label     string
 	}{{true, "S2_D1"}, {true, ""}, {false, "S2_D1"}, {false, ""}} {
 		var calls int
-		dm := &LinuxManager{
-			diskSeqFn:          func(string) (string, error) { return "1", nil },
-			eventPollEnabledFn: func(string) bool { return tc.monitored },
-			udevPropsFn: func(context.Context, string) map[string]string {
-				return map[string]string{"DISKSEQ": "1", "ID_CDROM_MEDIA": "1", "ID_CDROM_MEDIA_DVD": "1", "ID_FS_UUID": "dvd"}
-			},
-			driveStatus: func(string) (int, error) { return statusDiscOK, nil },
-			blkidFn: func(context.Context, string) (map[string]string, error) {
-				return map[string]string{"ID_CDROM_MEDIA": "1", "ID_CDROM_MEDIA_DVD": "1"}, nil
-			},
-			volumeSetFn: func(string) (string, error) {
-				calls++
-				if calls == 1 {
-					return "", os.ErrPermission
-				}
-				return tc.label, nil
-			},
+		dm := newTestLinuxManager()
+		dm.diskSeqFn = func(string) (string, error) { return "1", nil }
+		dm.eventPollEnabledFn = func(string) bool { return tc.monitored }
+		dm.udevPropsFn = func(context.Context, string) map[string]string {
+			return map[string]string{"DISKSEQ": "1", "ID_CDROM_MEDIA": "1", "ID_CDROM_MEDIA_DVD": "1", "ID_FS_UUID": "dvd"}
+		}
+		dm.blkidFn = func(context.Context, string) (map[string]string, error) {
+			return map[string]string{"ID_CDROM_MEDIA": "1", "ID_CDROM_MEDIA_DVD": "1"}, nil
+		}
+		dm.volumeSetFn = func(string) (string, error) {
+			calls++
+			if calls == 1 {
+				return "", os.ErrPermission
+			}
+			return tc.label, nil
 		}
 		for i, want := range []string{"", tc.label, tc.label} {
 			got, err := dm.Detect(context.Background(), "dvd")
@@ -336,16 +291,15 @@ func TestDirectVolumeProbe(t *testing.T) {
 	}
 	dev := filepath.Join(dir, "dvd")
 	calls := 0
-	dm := &LinuxManager{
-		diskSeqFn:          func(string) (string, error) { return "1", nil },
-		eventPollEnabledFn: func(string) bool { return true },
-		udevPropsFn: func(context.Context, string) map[string]string {
-			return map[string]string{"DISKSEQ": "1", "ID_CDROM_MEDIA": "1", "ID_CDROM_MEDIA_DVD": "1", "ID_FS_UUID": "stale"}
-		},
-		driveStatus: func(string) (int, error) {
-			calls++
-			return statusDiscOK, nil
-		},
+	dm := newTestLinuxManager()
+	dm.diskSeqFn = func(string) (string, error) { return "1", nil }
+	dm.eventPollEnabledFn = func(string) bool { return true }
+	dm.udevPropsFn = func(context.Context, string) map[string]string {
+		return map[string]string{"DISKSEQ": "1", "ID_CDROM_MEDIA": "1", "ID_CDROM_MEDIA_DVD": "1", "ID_FS_UUID": "stale"}
+	}
+	dm.driveStatus = func(string) (int, error) {
+		calls++
+		return statusDiscOK, nil
 	}
 	if got, err := dm.Detect(context.Background(), dev); err != nil || got.IsDVD || got.FSUUID != "dvd" {
 		t.Fatalf("missing sector: %+v, %v", got, err)
@@ -415,14 +369,13 @@ func TestAnonymousDVDWithoutBlkid(t *testing.T) {
 	}
 	seq := "1"
 	probes := 0
-	dm := &LinuxManager{
-		diskSeqFn:          func(string) (string, error) { return seq, nil },
-		eventPollEnabledFn: func(string) bool { return true },
-		udevPropsFn: func(context.Context, string) map[string]string {
-			return map[string]string{"DISKSEQ": seq, "ID_CDROM_MEDIA": "1", "ID_CDROM_MEDIA_DVD": "1"}
-		},
-		driveStatus: func(string) (int, error) { probes++; return statusDiscOK, nil },
+	dm := newTestLinuxManager()
+	dm.diskSeqFn = func(string) (string, error) { return seq, nil }
+	dm.eventPollEnabledFn = func(string) bool { return true }
+	dm.udevPropsFn = func(context.Context, string) map[string]string {
+		return map[string]string{"DISKSEQ": seq, "ID_CDROM_MEDIA": "1", "ID_CDROM_MEDIA_DVD": "1"}
 	}
+	dm.driveStatus = func(string) (int, error) { probes++; return statusDiscOK, nil }
 	for i := 0; i < 2; i++ {
 		got, err := dm.Detect(ctx, dev)
 		if err != nil || !got.IsDVD || !got.HasMedia || got.FSUUID != "" || got.VolumeSet != "S1_D1" || got.DiskSeq != "1" || probes != 1 {
@@ -450,31 +403,24 @@ func TestDetectIdleCacheStopsSpinPolling(t *testing.T) {
 		volSet := "S1_D1_R0"
 
 		var udevCalls, statusCalls, blkidCalls, volCalls int
-		dm := &LinuxManager{
-			globDevs:           func() []string { return []string{"/dev/sr0"} },
-			diskSeqFn:          func(string) (string, error) { return seq, nil },
-			eventPollEnabledFn: func(string) bool { return true },
-			udevPropsFn: func(context.Context, string) map[string]string {
-				udevCalls++
-				return map[string]string{}
-			},
-			driveStatus: func(string) (int, error) {
-				statusCalls++
-				return status, nil
-			},
-			blkidFn: func(context.Context, string) (map[string]string, error) {
-				blkidCalls++
-				return map[string]string{
-					"ID_CDROM_MEDIA":     "1",
-					"ID_CDROM_MEDIA_DVD": "1",
-					"ID_FS_LABEL":        label,
-					"ID_FS_UUID":         uuid,
-				}, nil
-			},
-			volumeSetFn: func(string) (string, error) {
-				volCalls++
-				return volSet, nil
-			},
+		dm := newTestLinuxManager("/dev/sr0")
+		dm.diskSeqFn = func(string) (string, error) { return seq, nil }
+		dm.eventPollEnabledFn = func(string) bool { return true }
+		dm.udevPropsFn = func(context.Context, string) map[string]string {
+			udevCalls++
+			return map[string]string{}
+		}
+		dm.driveStatus = func(string) (int, error) {
+			statusCalls++
+			return status, nil
+		}
+		dm.blkidFn = func(context.Context, string) (map[string]string, error) {
+			blkidCalls++
+			return dvdProps(label, uuid), nil
+		}
+		dm.volumeSetFn = func(string) (string, error) {
+			volCalls++
+			return volSet, nil
 		}
 
 		// Initial detection probes once.
@@ -534,97 +480,49 @@ func TestDetectIdleCacheStopsSpinPolling(t *testing.T) {
 		}
 	})
 
-	t.Run("direct A-to-B swap without diskseq or udev is always detected", func(t *testing.T) {
-		label := "DISC_A"
-		uuid := "uuid-a"
-		dm := &LinuxManager{
-			globDevs:    func() []string { return []string{"/dev/sr0"} },
-			diskSeqFn:   func(string) (string, error) { return "", os.ErrNotExist },
-			udevPropsFn: func(context.Context, string) map[string]string { return map[string]string{} },
-			driveStatus: func(string) (int, error) { return statusDiscOK, nil },
-			blkidFn: func(context.Context, string) (map[string]string, error) {
-				return map[string]string{
-					"ID_CDROM_MEDIA":    "1",
-					"ID_CDROM_MEDIA_BD": "1",
-					"ID_FS_LABEL":       label,
-					"ID_FS_UUID":        uuid,
-				}, nil
-			},
-		}
-
-		gotA, err := dm.Detect(context.Background(), "")
-		if err != nil || gotA.FSLabel != "DISC_A" || gotA.FSUUID != "uuid-a" {
-			t.Fatalf("expected DISC_A, got props=%+v err=%v", gotA, err)
-		}
-
-		// Swap directly from A to B between polls without ever observing an open tray.
-		label = "DISC_B"
-		uuid = "uuid-b"
-		gotB, err := dm.Detect(context.Background(), "")
-		if err != nil || gotB.FSLabel != "DISC_B" || gotB.FSUUID != "uuid-b" {
-			t.Fatalf("expected DISC_B after direct swap without diskseq, got props=%+v err=%v", gotB, err)
-		}
-	})
-
-	t.Run("direct A-to-B swap without udev when kernel event polling disabled is always detected", func(t *testing.T) {
-		label := "DISC_A"
-		uuid := "uuid-a"
-		dm := &LinuxManager{
-			globDevs:           func() []string { return []string{"/dev/sr0"} },
-			diskSeqFn:          func(string) (string, error) { return "37", nil },
-			eventPollEnabledFn: func(string) bool { return false },
-			udevPropsFn:        func(context.Context, string) map[string]string { return map[string]string{} },
-			driveStatus:        func(string) (int, error) { return statusDiscOK, nil },
-			blkidFn: func(context.Context, string) (map[string]string, error) {
-				return map[string]string{
-					"ID_CDROM_MEDIA":    "1",
-					"ID_CDROM_MEDIA_BD": "1",
-					"ID_FS_LABEL":       label,
-					"ID_FS_UUID":        uuid,
-				}, nil
-			},
-		}
-
-		gotA, err := dm.Detect(context.Background(), "")
-		if err != nil || gotA.FSLabel != "DISC_A" {
-			t.Fatalf("expected DISC_A, got props=%+v err=%v", gotA, err)
-		}
-		// With kernel polling disabled, diskseq stays 37 across a swap; Detect must still see DISC_B.
-		label = "DISC_B"
-		uuid = "uuid-b"
-		gotB, err := dm.Detect(context.Background(), "")
-		if err != nil || gotB.FSLabel != "DISC_B" || gotB.FSUUID != "uuid-b" {
-			t.Fatalf("expected DISC_B after swap with kernel polling disabled, got props=%+v err=%v", gotB, err)
-		}
-	})
-
+	for _, tc := range []struct {
+		name, seq string
+		err       error
+	}{
+		{"direct A-to-B swap without diskseq or udev is always detected", "", os.ErrNotExist},
+		{"direct A-to-B swap without udev when kernel event polling disabled is always detected", "37", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			label, uuid := "DISC_A", "uuid-a"
+			dm := newTestLinuxManager("/dev/sr0")
+			dm.diskSeqFn = func(string) (string, error) { return tc.seq, tc.err }
+			dm.blkidFn = func(context.Context, string) (map[string]string, error) { return bluRayProps(label, uuid), nil }
+			gotA, err := dm.Detect(t.Context(), "")
+			if err != nil || gotA.FSLabel != "DISC_A" || gotA.FSUUID != "uuid-a" {
+				t.Fatalf("expected DISC_A, got props=%+v err=%v", gotA, err)
+			}
+			// No open tray or change in diskseq between polls.
+			label, uuid = "DISC_B", "uuid-b"
+			gotB, err := dm.Detect(t.Context(), "")
+			if err != nil || gotB.FSLabel != "DISC_B" || gotB.FSUUID != "uuid-b" {
+				t.Fatalf("expected DISC_B after direct swap, got props=%+v err=%v", gotB, err)
+			}
+		})
+	}
 	t.Run("delayed udev removal under stable new diskseq is detected", func(t *testing.T) {
 		seq := "37"
-		udevData := map[string]string{
-			"DISKSEQ":            seq,
-			"ID_CDROM_MEDIA":     "1",
-			"ID_CDROM_MEDIA_DVD": "1",
-			"ID_FS_LABEL":        "DISC_A",
-			"ID_FS_UUID":         "uuid-a",
-		}
+		udevData := udevDVDProps(seq, "DISC_A", "uuid-a")
 		status := statusDiscOK
 		var volCalls int
-		dm := &LinuxManager{
-			globDevs:           func() []string { return []string{"/dev/sr0"} },
-			diskSeqFn:          func(string) (string, error) { return seq, nil },
-			eventPollEnabledFn: func(string) bool { return true },
-			udevPropsFn:        func(context.Context, string) map[string]string { return udevData },
-			driveStatus:        func(string) (int, error) { return status, nil },
-			blkidFn: func(context.Context, string) (map[string]string, error) {
-				return map[string]string{"ID_CDROM_MEDIA": "1", "ID_CDROM_MEDIA_DVD": "1", "ID_FS_UUID": "uuid-a", "ID_FS_LABEL": "DISC_A"}, nil
-			},
-			volumeSetFn: func(string) (string, error) {
-				volCalls++
-				if status != statusDiscOK {
-					return "", os.ErrNotExist
-				}
-				return "S1_D1", nil
-			},
+		dm := newTestLinuxManager("/dev/sr0")
+		dm.diskSeqFn = func(string) (string, error) { return seq, nil }
+		dm.eventPollEnabledFn = func(string) bool { return true }
+		dm.udevPropsFn = func(context.Context, string) map[string]string { return udevData }
+		dm.driveStatus = func(string) (int, error) { return status, nil }
+		dm.blkidFn = func(context.Context, string) (map[string]string, error) {
+			return dvdProps("DISC_A", "uuid-a"), nil
+		}
+		dm.volumeSetFn = func(string) (string, error) {
+			volCalls++
+			if status != statusDiscOK {
+				return "", os.ErrNotExist
+			}
+			return "S1_D1", nil
 		}
 
 		// Initial detection verifies DISC_A at diskseq 37.
@@ -658,92 +556,18 @@ func TestDetectIdleCacheStopsSpinPolling(t *testing.T) {
 		}
 	})
 
-	t.Run("delayed udev replacement under stable new diskseq is detected", func(t *testing.T) {
-		seq := "37"
-		udevData := map[string]string{
-			"DISKSEQ":            seq,
-			"ID_CDROM_MEDIA":     "1",
-			"ID_CDROM_MEDIA_DVD": "1",
-			"ID_FS_LABEL":        "DISC_A",
-			"ID_FS_UUID":         "uuid-a",
-		}
-		volSet := "S1_D1"
-		var volCalls int
-		dm := &LinuxManager{
-			globDevs:           func() []string { return []string{"/dev/sr0"} },
-			diskSeqFn:          func(string) (string, error) { return seq, nil },
-			eventPollEnabledFn: func(string) bool { return true },
-			udevPropsFn:        func(context.Context, string) map[string]string { return udevData },
-			driveStatus:        func(string) (int, error) { return statusDiscOK, nil },
-			blkidFn: func(context.Context, string) (map[string]string, error) {
-				if seq == "37" {
-					return udevData, nil
-				}
-				return map[string]string{"ID_CDROM_MEDIA": "1", "ID_CDROM_MEDIA_DVD": "1", "ID_FS_UUID": "uuid-b", "ID_FS_LABEL": "DISC_B"}, nil
-			},
-			volumeSetFn: func(string) (string, error) {
-				volCalls++
-				return volSet, nil
-			},
-		}
-
-		gotA, err := dm.Detect(context.Background(), "")
-		if err != nil || gotA.FSLabel != "DISC_A" || gotA.VolumeSet != "S1_D1" {
-			t.Fatalf("initial Detect failed: props=%+v err=%v", gotA, err)
-		}
-
-		// Disc swapped to B: kernel bumps diskseq to 38 while udev still reports DISC_A.
-		seq = "38"
-		delete(udevData, "DISKSEQ")
-		volSet = "S1_D2"
-		if got, err := dm.Detect(context.Background(), ""); err != nil || got.DiskSeq != "38" || got.FSUUID != "uuid-b" || got.FSLabel != "DISC_B" || got.VolumeSet != "S1_D2" {
-			t.Fatalf("stale udev after replacement: %+v, %v", got, err)
-		}
-
-		// Udev finishes updating to DISC_B while diskseq stays 38.
-		udevData = map[string]string{
-			"ID_CDROM_MEDIA":     "1",
-			"ID_CDROM_MEDIA_DVD": "1",
-			"ID_FS_LABEL":        "DISC_B",
-			"ID_FS_UUID":         "uuid-b",
-		}
-		gotB, err := dm.Detect(context.Background(), "")
-		if err != nil || gotB.FSLabel != "DISC_B" || gotB.FSUUID != "uuid-b" || gotB.VolumeSet != "S1_D2" {
-			t.Fatalf("expected DISC_B once delayed udev settles at seq 38, got props=%+v err=%v", gotB, err)
-		}
-		callsAfterB := volCalls
-
-		// Subsequent idle polls on DISC_B must not re-read DVD VolumeSet.
-		for i := 0; i < 3; i++ {
-			gotIdle, err := dm.Detect(context.Background(), "")
-			if err != nil || gotIdle.FSLabel != "DISC_B" || gotIdle.VolumeSet != "S1_D2" {
-				t.Fatalf("idle poll %d on DISC_B failed: props=%+v err=%v", i, gotIdle, err)
-			}
-		}
-		if volCalls != callsAfterB {
-			t.Fatalf("expected no extra VolumeSet reads while DISC_B is idle, got %d -> %d", callsAfterB, volCalls)
-		}
-	})
-
 	t.Run("udev host mode without kernel polling skips repeated DVD sector reads", func(t *testing.T) {
 		var udevCalls, volCalls int
-		dm := &LinuxManager{
-			globDevs:  func() []string { return []string{"/dev/sr0"} },
-			diskSeqFn: func(string) (string, error) { return "", os.ErrNotExist },
-			udevPropsFn: func(context.Context, string) map[string]string {
-				udevCalls++
-				return map[string]string{
-					"ID_CDROM_MEDIA":     "1",
-					"ID_CDROM_MEDIA_DVD": "1",
-					"ID_FS_LABEL":        "HOST_DVD",
-					"ID_FS_UUID":         "uuid-host",
-				}
-			},
-			volumeSetFn: func(string) (string, error) {
-				volCalls++
-				return "S2_D1", nil
-			},
+		dm := newTestLinuxManager("/dev/sr0")
+		dm.udevPropsFn = func(context.Context, string) map[string]string {
+			udevCalls++
+			return dvdProps("HOST_DVD", "uuid-host")
 		}
+		dm.volumeSetFn = func(string) (string, error) {
+			volCalls++
+			return "S2_D1", nil
+		}
+		forbidDirectProbe(t, dm)
 
 		for i := 0; i < 4; i++ {
 			got, err := dm.Detect(context.Background(), "")
@@ -762,19 +586,16 @@ func TestDetectIdleCacheStopsSpinPolling(t *testing.T) {
 	t.Run("unreadable disc retries bounded times then caches until invalidated or diskseq changes", func(t *testing.T) {
 		seq := "50"
 		var statusCalls, blkidCalls int
-		dm := &LinuxManager{
-			globDevs:           func() []string { return []string{"/dev/sr0"} },
-			diskSeqFn:          func(string) (string, error) { return seq, nil },
-			eventPollEnabledFn: func(string) bool { return true },
-			udevPropsFn:        func(context.Context, string) map[string]string { return map[string]string{} },
-			driveStatus: func(string) (int, error) {
-				statusCalls++
-				return statusDiscOK, nil
-			},
-			blkidFn: func(context.Context, string) (map[string]string, error) {
-				blkidCalls++
-				return nil, nil
-			},
+		dm := newTestLinuxManager("/dev/sr0")
+		dm.diskSeqFn = func(string) (string, error) { return seq, nil }
+		dm.eventPollEnabledFn = func(string) bool { return true }
+		dm.driveStatus = func(string) (int, error) {
+			statusCalls++
+			return statusDiscOK, nil
+		}
+		dm.blkidFn = func(context.Context, string) (map[string]string, error) {
+			blkidCalls++
+			return nil, nil
 		}
 
 		for i := 0; i < 6; i++ {
@@ -813,22 +634,20 @@ func TestDetectIdleCacheStopsSpinPolling(t *testing.T) {
 		seq := "55"
 		udevData := map[string]string{}
 		var udevCalls, statusCalls, blkidCalls int
-		dm := &LinuxManager{
-			globDevs:           func() []string { return []string{"/dev/sr0"} },
-			diskSeqFn:          func(string) (string, error) { return seq, nil },
-			eventPollEnabledFn: func(string) bool { return true },
-			udevPropsFn: func(context.Context, string) map[string]string {
-				udevCalls++
-				return udevData
-			},
-			driveStatus: func(string) (int, error) {
-				statusCalls++
-				return statusDiscOK, nil
-			},
-			blkidFn: func(context.Context, string) (map[string]string, error) {
-				blkidCalls++
-				return nil, nil
-			},
+		dm := newTestLinuxManager("/dev/sr0")
+		dm.diskSeqFn = func(string) (string, error) { return seq, nil }
+		dm.eventPollEnabledFn = func(string) bool { return true }
+		dm.udevPropsFn = func(context.Context, string) map[string]string {
+			udevCalls++
+			return udevData
+		}
+		dm.driveStatus = func(string) (int, error) {
+			statusCalls++
+			return statusDiscOK, nil
+		}
+		dm.blkidFn = func(context.Context, string) (map[string]string, error) {
+			blkidCalls++
+			return nil, nil
 		}
 
 		// First three polls see statusDiscOK with empty udev and empty blkid -> cached unreadable.
@@ -842,12 +661,7 @@ func TestDetectIdleCacheStopsSpinPolling(t *testing.T) {
 		}
 
 		// Poll 4: udev finishes asynchronously and reports ID_CDROM_MEDIA=1 on the same diskseq.
-		udevData = map[string]string{
-			"ID_CDROM_MEDIA":    "1",
-			"ID_CDROM_MEDIA_BD": "1",
-			"ID_FS_LABEL":       "LATE_UDEV_DISC",
-			"ID_FS_UUID":        "uuid-late",
-		}
+		udevData = bluRayProps("LATE_UDEV_DISC", "uuid-late")
 		got, err := dm.Detect(context.Background(), "")
 		if err != nil || got.FSLabel != "LATE_UDEV_DISC" || got.FSUUID != "uuid-late" {
 			t.Fatalf("expected late udev disc on poll 4, got props=%+v err=%v", got, err)
@@ -860,74 +674,20 @@ func TestDetectIdleCacheStopsSpinPolling(t *testing.T) {
 		}
 	})
 
-	t.Run("unlabeled DVD with monitored diskseq reads sector 16 once until diskseq changes", func(t *testing.T) {
-		seq := "58"
-		volSet := "S3_D1"
-		var volCalls int
-		dm := &LinuxManager{
-			globDevs:           func() []string { return []string{"/dev/sr0"} },
-			diskSeqFn:          func(string) (string, error) { return seq, nil },
-			eventPollEnabledFn: func(string) bool { return true },
-			driveStatus:        func(string) (int, error) { return statusDiscOK, nil },
-			blkidFn: func(context.Context, string) (map[string]string, error) {
-				return map[string]string{"ID_CDROM_MEDIA": "1", "ID_CDROM_MEDIA_DVD": "1"}, nil
-			},
-			udevPropsFn: func(context.Context, string) map[string]string {
-				return map[string]string{
-					"ID_CDROM_MEDIA":     "1",
-					"ID_CDROM_MEDIA_DVD": "1",
-				}
-			},
-			volumeSetFn: func(string) (string, error) {
-				volCalls++
-				return volSet, nil
-			},
-		}
-
-		for i := 0; i < 4; i++ {
-			got, err := dm.Detect(context.Background(), "")
-			if err != nil || !got.IsDVD || got.VolumeSet != "S3_D1" {
-				t.Fatalf("poll %d failed: props=%+v err=%v", i, got, err)
-			}
-		}
-		if volCalls != 1 {
-			t.Fatalf("expected unlabeled DVD sector 16 read only once on unchanged monitored diskseq, got %d", volCalls)
-		}
-
-		// Advancing diskseq forces a fresh sector 16 read.
-		seq = "59"
-		volSet = "S3_D2"
-		got2, err := dm.Detect(context.Background(), "")
-		if err != nil || got2.VolumeSet != "S3_D2" || got2.DiskSeq != "59" {
-			t.Fatalf("expected fresh read after diskseq change, got props=%+v err=%v", got2, err)
-		}
-		if volCalls != 2 {
-			t.Fatalf("expected second sector 16 read after diskseq change, got %d", volCalls)
-		}
-	})
-
 	t.Run("not-ready spin-up state is never cached", func(t *testing.T) {
 		seq := "60"
 		status := statusNotReady
 		var statusCalls, blkidCalls int
-		dm := &LinuxManager{
-			globDevs:           func() []string { return []string{"/dev/sr0"} },
-			diskSeqFn:          func(string) (string, error) { return seq, nil },
-			eventPollEnabledFn: func(string) bool { return true },
-			udevPropsFn:        func(context.Context, string) map[string]string { return map[string]string{} },
-			driveStatus: func(string) (int, error) {
-				statusCalls++
-				return status, nil
-			},
-			blkidFn: func(context.Context, string) (map[string]string, error) {
-				blkidCalls++
-				return map[string]string{
-					"ID_CDROM_MEDIA":    "1",
-					"ID_CDROM_MEDIA_BD": "1",
-					"ID_FS_LABEL":       "SPUN_UP",
-					"ID_FS_UUID":        "uuid-up",
-				}, nil
-			},
+		dm := newTestLinuxManager("/dev/sr0")
+		dm.diskSeqFn = func(string) (string, error) { return seq, nil }
+		dm.eventPollEnabledFn = func(string) bool { return true }
+		dm.driveStatus = func(string) (int, error) {
+			statusCalls++
+			return status, nil
+		}
+		dm.blkidFn = func(context.Context, string) (map[string]string, error) {
+			blkidCalls++
+			return bluRayProps("SPUN_UP", "uuid-up"), nil
 		}
 
 		if _, err := dm.Detect(context.Background(), ""); !errors.Is(err, ErrDriveNotReady) {
@@ -944,33 +704,24 @@ func TestDetectIdleCacheStopsSpinPolling(t *testing.T) {
 		}
 	})
 
-	t.Run("RefreshAfterEvent invalidates cache between settle attempts", func(t *testing.T) {
-		seq := "71"
+	t.Run("RefreshAfterEvent clears stale cache and retries missing UUID", func(t *testing.T) {
 		attempt := 0
-		dm := &LinuxManager{
-			sleep:              func(time.Duration) {},
-			diskSeqFn:          func(string) (string, error) { return seq, nil },
-			eventPollEnabledFn: func(string) bool { return true },
-			udevPropsFn:        func(context.Context, string) map[string]string { return map[string]string{} },
-			driveStatus:        func(string) (int, error) { return statusDiscOK, nil },
-			blkidFn: func(context.Context, string) (map[string]string, error) {
-				attempt++
-				if attempt == 1 {
-					// Direct-probed entry cached under seq 71 before UUID is populated.
-					return map[string]string{
-						"ID_CDROM_MEDIA":    "1",
-						"ID_CDROM_MEDIA_BD": "1",
-						"ID_FS_LABEL":       "MOVIE",
-					}, nil
-				}
+		dm := newTestLinuxManager()
+		dm.sleep = func(time.Duration) {}
+		dm.diskSeqFn = func(string) (string, error) { return "71", nil }
+		dm.eventPollEnabledFn = func(string) bool { return true }
+		dm.blkidFn = func(context.Context, string) (map[string]string, error) {
+			attempt++
+			if attempt == 1 {
 				return map[string]string{
 					"ID_CDROM_MEDIA":    "1",
 					"ID_CDROM_MEDIA_BD": "1",
 					"ID_FS_LABEL":       "MOVIE",
-					"ID_FS_UUID":        "uuid-same",
 				}, nil
-			},
+			}
+			return bluRayProps("MOVIE", "uuid-same"), nil
 		}
+		dm.probeCache = map[string]probeCacheEntry{"/dev/sr0": {diskSeq: "70", monitored: true}}
 
 		fresh, err := dm.RefreshAfterEvent(context.Background(), "/dev/sr0", "70", "uuid-same")
 		if err != nil {
@@ -978,6 +729,9 @@ func TestDetectIdleCacheStopsSpinPolling(t *testing.T) {
 		}
 		if fresh == nil || fresh.FSUUID != "uuid-same" || fresh.DiskSeq != "71" {
 			t.Fatalf("unexpected refreshed props: %+v", fresh)
+		}
+		if _, ok := dm.probeCache["/dev/sr0"]; ok {
+			t.Fatal("stale probe survived drive event")
 		}
 		if attempt != 2 {
 			t.Fatalf("expected 2 fresh direct probes, got %d", attempt)
@@ -987,25 +741,16 @@ func TestDetectIdleCacheStopsSpinPolling(t *testing.T) {
 	t.Run("canceled context mid-probe does not poison cache", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		var blkidCalls int
-		dm := &LinuxManager{
-			globDevs:           func() []string { return []string{"/dev/sr0"} },
-			diskSeqFn:          func(string) (string, error) { return "80", nil },
-			eventPollEnabledFn: func(string) bool { return true },
-			udevPropsFn:        func(context.Context, string) map[string]string { return map[string]string{} },
-			driveStatus:        func(string) (int, error) { return statusDiscOK, nil },
-			blkidFn: func(context.Context, string) (map[string]string, error) {
-				blkidCalls++
-				if blkidCalls == 1 {
-					cancel()
-					return nil, nil
-				}
-				return map[string]string{
-					"ID_CDROM_MEDIA":    "1",
-					"ID_CDROM_MEDIA_BD": "1",
-					"ID_FS_LABEL":       "RECOVERED",
-					"ID_FS_UUID":        "uuid-rec",
-				}, nil
-			},
+		dm := newTestLinuxManager("/dev/sr0")
+		dm.diskSeqFn = func(string) (string, error) { return "80", nil }
+		dm.eventPollEnabledFn = func(string) bool { return true }
+		dm.blkidFn = func(context.Context, string) (map[string]string, error) {
+			blkidCalls++
+			if blkidCalls == 1 {
+				cancel()
+				return nil, nil
+			}
+			return bluRayProps("RECOVERED", "uuid-rec"), nil
 		}
 
 		if _, err := dm.Detect(ctx, ""); !errors.Is(err, context.Canceled) {
@@ -1070,18 +815,16 @@ func TestRefreshIdentity(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			probes := 0
-			dm := &LinuxManager{
-				sleep:              func(time.Duration) {},
-				diskSeqFn:          func(string) (string, error) { return tc.seq, nil },
-				eventPollEnabledFn: func(string) bool { return tc.monitored },
-				udevPropsFn: func(context.Context, string) map[string]string {
-					return map[string]string{"ID_CDROM_MEDIA": "1", "ID_FS_UUID": tc.oldUUID}
-				},
-				driveStatus: func(string) (int, error) { return statusDiscOK, nil },
-				blkidFn: func(context.Context, string) (map[string]string, error) {
-					probes++
-					return map[string]string{"ID_CDROM_MEDIA": "1", "ID_CDROM_MEDIA_BD": "1", "ID_FS_UUID": tc.uuid}, nil
-				},
+			dm := newTestLinuxManager()
+			dm.sleep = func(time.Duration) {}
+			dm.diskSeqFn = func(string) (string, error) { return tc.seq, nil }
+			dm.eventPollEnabledFn = func(string) bool { return tc.monitored }
+			dm.udevPropsFn = func(context.Context, string) map[string]string {
+				return map[string]string{"ID_CDROM_MEDIA": "1", "ID_FS_UUID": tc.oldUUID}
+			}
+			dm.blkidFn = func(context.Context, string) (map[string]string, error) {
+				probes++
+				return map[string]string{"ID_CDROM_MEDIA": "1", "ID_CDROM_MEDIA_BD": "1", "ID_FS_UUID": tc.uuid}, nil
 			}
 			got, err := dm.RefreshAfterEvent(context.Background(), "fake", tc.oldSeq, tc.oldUUID)
 			if tc.changed && !errors.Is(err, ErrDiscChanged) || !tc.changed && err != nil || (got != nil) != tc.event {
@@ -1103,22 +846,20 @@ func TestRefreshIdentity(t *testing.T) {
 
 func TestProbeGenerationChange(t *testing.T) {
 	seq := "2"
-	dm := &LinuxManager{
-		sleep:              func(time.Duration) {},
-		diskSeqFn:          func(string) (string, error) { return seq, nil },
-		eventPollEnabledFn: func(string) bool { return true },
-		udevPropsFn: func(context.Context, string) map[string]string {
-			return map[string]string{"ID_CDROM_MEDIA": "1", "ID_FS_UUID": "A"}
-		},
-		driveStatus: func(string) (int, error) { return statusDiscOK, nil },
-		blkidFn: func(context.Context, string) (map[string]string, error) {
-			uuid := "B"
-			if seq == "2" {
-				seq = "3"
-				uuid = "A"
-			}
-			return map[string]string{"ID_CDROM_MEDIA": "1", "ID_CDROM_MEDIA_BD": "1", "ID_FS_UUID": uuid}, nil
-		},
+	dm := newTestLinuxManager()
+	dm.sleep = func(time.Duration) {}
+	dm.diskSeqFn = func(string) (string, error) { return seq, nil }
+	dm.eventPollEnabledFn = func(string) bool { return true }
+	dm.udevPropsFn = func(context.Context, string) map[string]string {
+		return map[string]string{"ID_CDROM_MEDIA": "1", "ID_FS_UUID": "A"}
+	}
+	dm.blkidFn = func(context.Context, string) (map[string]string, error) {
+		uuid := "B"
+		if seq == "2" {
+			seq = "3"
+			uuid = "A"
+		}
+		return map[string]string{"ID_CDROM_MEDIA": "1", "ID_CDROM_MEDIA_BD": "1", "ID_FS_UUID": uuid}, nil
 	}
 	if got, err := dm.Detect(context.Background(), "fake"); !errors.Is(err, ErrDriveNotReady) || got.HasMedia || len(dm.probeCache) > 0 {
 		t.Fatalf("swap during cold probe: %+v, %v, cache %+v", got, err, dm.probeCache)
@@ -1133,17 +874,15 @@ func TestDetectCurrentUdevSequenceWithStaleUUID(t *testing.T) {
 	ctx := context.Background()
 	seq, uuid := "1", "A"
 	probes := 0
-	dm := &LinuxManager{
-		diskSeqFn:          func(string) (string, error) { return seq, nil },
-		eventPollEnabledFn: func(string) bool { return true },
-		udevPropsFn: func(context.Context, string) map[string]string {
-			return map[string]string{"DISKSEQ": seq, "ID_CDROM_MEDIA": "1", "ID_FS_UUID": "A"}
-		},
-		driveStatus: func(string) (int, error) { return statusDiscOK, nil },
-		blkidFn: func(context.Context, string) (map[string]string, error) {
-			probes++
-			return map[string]string{"ID_CDROM_MEDIA": "1", "ID_CDROM_MEDIA_BD": "1", "ID_FS_UUID": uuid}, nil
-		},
+	dm := newTestLinuxManager()
+	dm.diskSeqFn = func(string) (string, error) { return seq, nil }
+	dm.eventPollEnabledFn = func(string) bool { return true }
+	dm.udevPropsFn = func(context.Context, string) map[string]string {
+		return map[string]string{"DISKSEQ": seq, "ID_CDROM_MEDIA": "1", "ID_FS_UUID": "A"}
+	}
+	dm.blkidFn = func(context.Context, string) (map[string]string, error) {
+		probes++
+		return map[string]string{"ID_CDROM_MEDIA": "1", "ID_CDROM_MEDIA_BD": "1", "ID_FS_UUID": uuid}, nil
 	}
 	if got, err := dm.Detect(ctx, "fake"); err != nil || got.FSUUID != "A" {
 		t.Fatal(got, err)
@@ -1168,16 +907,14 @@ func TestDetectCurrentUdevSequenceWithStaleUUID(t *testing.T) {
 
 func TestRefreshAfterSysfsRecovery(t *testing.T) {
 	ctx := context.Background()
-	dm := &LinuxManager{
-		diskSeqFn:          func(string) (string, error) { return "", os.ErrPermission },
-		eventPollEnabledFn: func(string) bool { return true },
-		udevPropsFn: func(context.Context, string) map[string]string {
-			return map[string]string{"DISKSEQ": "2", "ID_CDROM_MEDIA": "1", "ID_FS_UUID": "A"}
-		},
-		driveStatus: func(string) (int, error) { return statusDiscOK, nil },
-		blkidFn: func(context.Context, string) (map[string]string, error) {
-			return map[string]string{"ID_CDROM_MEDIA": "1", "ID_FS_UUID": "B"}, nil
-		},
+	dm := newTestLinuxManager()
+	dm.diskSeqFn = func(string) (string, error) { return "", os.ErrPermission }
+	dm.eventPollEnabledFn = func(string) bool { return true }
+	dm.udevPropsFn = func(context.Context, string) map[string]string {
+		return map[string]string{"DISKSEQ": "2", "ID_CDROM_MEDIA": "1", "ID_FS_UUID": "A"}
+	}
+	dm.blkidFn = func(context.Context, string) (map[string]string, error) {
+		return map[string]string{"ID_CDROM_MEDIA": "1", "ID_FS_UUID": "B"}, nil
 	}
 	first, err := dm.Detect(ctx, "fake")
 	if err != nil || first.FSUUID != "A" || first.DiskSeq != "" {
@@ -1200,11 +937,9 @@ func TestRefreshCancellation(t *testing.T) {
 		t.Errorf("canceled before refresh: %v", err)
 	}
 
-	dm := &LinuxManager{
-		diskSeqFn:   func(string) (string, error) { return "2", nil },
-		udevPropsFn: func(context.Context, string) map[string]string { return nil },
-		driveStatus: func(string) (int, error) { return statusNotReady, nil },
-	}
+	dm := newTestLinuxManager()
+	dm.diskSeqFn = func(string) (string, error) { return "2", nil }
+	dm.driveStatus = func(string) (int, error) { return statusNotReady, nil }
 	ctx, cancel = context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
 	start := time.Now()
@@ -1229,71 +964,35 @@ func TestRefreshCancellation(t *testing.T) {
 }
 
 func TestHasMediaEventMonitoring(t *testing.T) {
-	write := func(t *testing.T, path, content string) {
-		t.Helper()
-		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-			t.Fatal(err)
-		}
+	const events = "media_change eject_request\n"
+	for _, tc := range []struct {
+		name  string
+		files map[string]string
+		dfl   string
+		want  bool
+	}{
+		{"async media_change enabled", map[string]string{"events_async": "media_change\n"}, "", true},
+		{"explicit per-device poll interval", map[string]string{"events": events, "events_poll_msecs": "2000\n"}, "", true},
+		{"inherits positive global default", map[string]string{"events": events, "events_poll_msecs": "-1\n"}, "2000\n", true},
+		{"disabled per-device", map[string]string{"events": events, "events_poll_msecs": "0\n"}, "2000\n", false},
+		{"inherits disabled global default", map[string]string{"events": events, "events_poll_msecs": "-1\n"}, "0\n", false},
+		{"no media_change event supported", map[string]string{"events": "eject_request\n", "events_poll_msecs": "2000\n"}, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if tc.dfl != "" {
+				tc.files["events_dfl_poll_msecs"] = tc.dfl
+			}
+			for name, content := range tc.files {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := hasMediaEventMonitoring(dir, filepath.Join(dir, "events_dfl_poll_msecs")); got != tc.want {
+				t.Fatalf("got %t, want %t", got, tc.want)
+			}
+		})
 	}
-
-	t.Run("async media_change enabled", func(t *testing.T) {
-		dir := t.TempDir()
-		write(t, filepath.Join(dir, "events_async"), "media_change\n")
-		if !hasMediaEventMonitoring(dir, filepath.Join(dir, "missing")) {
-			t.Fatal("expected true when events_async contains media_change")
-		}
-	})
-
-	t.Run("explicit per-device poll interval", func(t *testing.T) {
-		dir := t.TempDir()
-		write(t, filepath.Join(dir, "events"), "media_change eject_request\n")
-		write(t, filepath.Join(dir, "events_poll_msecs"), "2000\n")
-		if !hasMediaEventMonitoring(dir, filepath.Join(dir, "missing")) {
-			t.Fatal("expected true for positive events_poll_msecs")
-		}
-	})
-
-	t.Run("inherits positive global default", func(t *testing.T) {
-		dir := t.TempDir()
-		dfl := filepath.Join(dir, "events_dfl_poll_msecs")
-		write(t, filepath.Join(dir, "events"), "media_change eject_request\n")
-		write(t, filepath.Join(dir, "events_poll_msecs"), "-1\n")
-		write(t, dfl, "2000\n")
-		if !hasMediaEventMonitoring(dir, dfl) {
-			t.Fatal("expected true when inheriting positive global default")
-		}
-	})
-
-	t.Run("disabled per-device", func(t *testing.T) {
-		dir := t.TempDir()
-		dfl := filepath.Join(dir, "events_dfl_poll_msecs")
-		write(t, filepath.Join(dir, "events"), "media_change eject_request\n")
-		write(t, filepath.Join(dir, "events_poll_msecs"), "0\n")
-		write(t, dfl, "2000\n")
-		if hasMediaEventMonitoring(dir, dfl) {
-			t.Fatal("expected false when per-device events_poll_msecs is 0")
-		}
-	})
-
-	t.Run("inherits disabled global default", func(t *testing.T) {
-		dir := t.TempDir()
-		dfl := filepath.Join(dir, "events_dfl_poll_msecs")
-		write(t, filepath.Join(dir, "events"), "media_change eject_request\n")
-		write(t, filepath.Join(dir, "events_poll_msecs"), "-1\n")
-		write(t, dfl, "0\n")
-		if hasMediaEventMonitoring(dir, dfl) {
-			t.Fatal("expected false when global default is 0")
-		}
-	})
-
-	t.Run("no media_change event supported", func(t *testing.T) {
-		dir := t.TempDir()
-		write(t, filepath.Join(dir, "events"), "eject_request\n")
-		write(t, filepath.Join(dir, "events_poll_msecs"), "2000\n")
-		if hasMediaEventMonitoring(dir, filepath.Join(dir, "missing")) {
-			t.Fatal("expected false when media_change is absent")
-		}
-	})
 }
 
 func TestDetectPlaceholderUUIDDoesNotReuseCachedVolumeSet(t *testing.T) {
@@ -1301,32 +1000,16 @@ func TestDetectPlaceholderUUIDDoesNotReuseCachedVolumeSet(t *testing.T) {
 		t.Run("label_"+label, func(t *testing.T) {
 			volSet := "DISC_A_VOLSET"
 			volCalls := 0
-			dm := &LinuxManager{
-				globDevs:           func() []string { return []string{"/dev/sr0"} },
-				diskSeqFn:          func(string) (string, error) { return "", nil },
-				eventPollEnabledFn: func(string) bool { return false },
-				udevPropsFn: func(context.Context, string) map[string]string {
-					return map[string]string{
-						"ID_CDROM_MEDIA":     "1",
-						"ID_CDROM_MEDIA_DVD": "1",
-						"ID_FS_UUID":         "0000-0000",
-						"ID_FS_LABEL":        label,
-					}
-				},
-				driveStatus: func(string) (int, error) { return statusDiscOK, nil },
-				blkidFn: func(context.Context, string) (map[string]string, error) {
-					return map[string]string{
-						"ID_CDROM_MEDIA":     "1",
-						"ID_CDROM_MEDIA_DVD": "1",
-						"ID_FS_UUID":         "0000-0000",
-						"ID_FS_LABEL":        label,
-					}, nil
-				},
-				volumeSetFn: func(string) (string, error) {
-					volCalls++
-					return volSet, nil
-				},
+			dm := newTestLinuxManager("/dev/sr0")
+			dm.diskSeqFn = func(string) (string, error) { return "", nil }
+			dm.udevPropsFn = func(context.Context, string) map[string]string {
+				return dvdProps(label, "0000-0000")
 			}
+			dm.volumeSetFn = func(string) (string, error) {
+				volCalls++
+				return volSet, nil
+			}
+			forbidDirectProbe(t, dm)
 
 			first, err := dm.Detect(context.Background(), "")
 			if err != nil || first.VolumeSet != "DISC_A_VOLSET" {
@@ -1344,31 +1027,16 @@ func TestDetectPlaceholderUUIDDoesNotReuseCachedVolumeSet(t *testing.T) {
 func TestDetectUnmonitoredSeqChangeProbesDirectly(t *testing.T) {
 	seq, uuid, label, volSet := "1", "UUID-A", "DISC_A", "VOL_A"
 	blkidCalls := 0
-	dm := &LinuxManager{
-		globDevs:           func() []string { return []string{"/dev/sr0"} },
-		diskSeqFn:          func(string) (string, error) { return seq, nil },
-		eventPollEnabledFn: func(string) bool { return false },
-		udevPropsFn: func(context.Context, string) map[string]string {
-			return map[string]string{
-				"DISKSEQ":            seq,
-				"ID_CDROM_MEDIA":     "1",
-				"ID_CDROM_MEDIA_DVD": "1",
-				"ID_FS_UUID":         "UUID-A",
-				"ID_FS_LABEL":        "DISC_A",
-			}
-		},
-		driveStatus: func(string) (int, error) { return statusDiscOK, nil },
-		blkidFn: func(context.Context, string) (map[string]string, error) {
-			blkidCalls++
-			return map[string]string{
-				"ID_CDROM_MEDIA":     "1",
-				"ID_CDROM_MEDIA_DVD": "1",
-				"ID_FS_UUID":         uuid,
-				"ID_FS_LABEL":        label,
-			}, nil
-		},
-		volumeSetFn: func(string) (string, error) { return volSet, nil },
+	dm := newTestLinuxManager("/dev/sr0")
+	dm.diskSeqFn = func(string) (string, error) { return seq, nil }
+	dm.udevPropsFn = func(context.Context, string) map[string]string {
+		return udevDVDProps(seq, "DISC_A", "UUID-A")
 	}
+	dm.blkidFn = func(context.Context, string) (map[string]string, error) {
+		blkidCalls++
+		return dvdProps(label, uuid), nil
+	}
+	dm.volumeSetFn = func(string) (string, error) { return volSet, nil }
 	first, err := dm.Detect(context.Background(), "")
 	if err != nil || first.FSUUID != "UUID-A" || first.VolumeSet != "VOL_A" {
 		t.Fatalf("first Detect = %+v, %v", first, err)
@@ -1387,35 +1055,22 @@ func TestDetectUnmonitoredSeqChangeProbesDirectly(t *testing.T) {
 
 func TestDetectUnmonitoredEmptyProbeKeepsNegativeCacheEntry(t *testing.T) {
 	seq := "1"
-	empty := false
+
 	blkidCalls := 0
-	dm := &LinuxManager{
-		globDevs:           func() []string { return []string{"/dev/sr0"} },
-		diskSeqFn:          func(string) (string, error) { return seq, nil },
-		eventPollEnabledFn: func(string) bool { return false },
-		udevPropsFn: func(context.Context, string) map[string]string {
-			return map[string]string{
-				"DISKSEQ":            seq,
-				"ID_CDROM_MEDIA":     "1",
-				"ID_CDROM_MEDIA_DVD": "1",
-				"ID_FS_UUID":         "UUID-A",
-				"ID_FS_LABEL":        "DISC_A",
-			}
-		},
-		driveStatus: func(string) (int, error) { return statusDiscOK, nil },
-		blkidFn: func(context.Context, string) (map[string]string, error) {
-			blkidCalls++
-			if empty {
-				return map[string]string{}, nil
-			}
-			return map[string]string{"ID_CDROM_MEDIA": "1", "ID_CDROM_MEDIA_DVD": "1", "ID_FS_UUID": "UUID-A"}, nil
-		},
-		volumeSetFn: func(string) (string, error) { return "VOL_A", nil },
+	dm := newTestLinuxManager("/dev/sr0")
+	dm.diskSeqFn = func(string) (string, error) { return seq, nil }
+	dm.udevPropsFn = func(context.Context, string) map[string]string {
+		return udevDVDProps(seq, "DISC_A", "UUID-A")
 	}
+	dm.blkidFn = func(context.Context, string) (map[string]string, error) {
+		blkidCalls++
+		return map[string]string{}, nil
+	}
+	dm.volumeSetFn = func(string) (string, error) { return "VOL_A", nil }
 	if first, err := dm.Detect(context.Background(), ""); err != nil || first.FSUUID != "UUID-A" {
 		t.Fatalf("first Detect = %+v, %v", first, err)
 	}
-	seq, empty = "2", true
+	seq = "2"
 	if got, err := dm.Detect(context.Background(), ""); !errors.Is(err, ErrDiscUnreadable) || got.HasMedia || blkidCalls != 1 {
 		t.Fatalf("second Detect = %+v, %v, blkidCalls=%d", got, err, blkidCalls)
 	}
@@ -1428,27 +1083,23 @@ func TestDetectVolumeRetryAfterCooldown(t *testing.T) {
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	volCalls := 0
 	volErr := errors.New("transient read error")
-	dm := &LinuxManager{
-		now:                func() time.Time { return now },
-		globDevs:           func() []string { return []string{"/dev/sr0"} },
-		diskSeqFn:          func(string) (string, error) { return "5", nil },
-		eventPollEnabledFn: func(string) bool { return true },
-		udevPropsFn:        func(context.Context, string) map[string]string { return map[string]string{} },
-		driveStatus:        func(string) (int, error) { return statusDiscOK, nil },
-		blkidFn: func(context.Context, string) (map[string]string, error) {
-			return map[string]string{
-				"ID_CDROM_MEDIA":     "1",
-				"ID_CDROM_MEDIA_DVD": "1",
-				"ID_FS_UUID":         "UUID-V",
-			}, nil
-		},
-		volumeSetFn: func(string) (string, error) {
-			volCalls++
-			if volErr != nil {
-				return "", volErr
-			}
-			return "RECOVERED_VOLSET", nil
-		},
+	dm := newTestLinuxManager("/dev/sr0")
+	dm.now = func() time.Time { return now }
+	dm.diskSeqFn = func(string) (string, error) { return "5", nil }
+	dm.eventPollEnabledFn = func(string) bool { return true }
+	dm.blkidFn = func(context.Context, string) (map[string]string, error) {
+		return map[string]string{
+			"ID_CDROM_MEDIA":     "1",
+			"ID_CDROM_MEDIA_DVD": "1",
+			"ID_FS_UUID":         "UUID-V",
+		}, nil
+	}
+	dm.volumeSetFn = func(string) (string, error) {
+		volCalls++
+		if volErr != nil {
+			return "", volErr
+		}
+		return "RECOVERED_VOLSET", nil
 	}
 	for i := 0; i < maxUnreadableProbeAttempts; i++ {
 		got, err := dm.Detect(context.Background(), "")

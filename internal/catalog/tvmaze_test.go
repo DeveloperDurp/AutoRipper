@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -152,10 +153,10 @@ func TestTVMazeNamesakesRequireEvidence(t *testing.T) {
 			t.Errorf("ambiguous lookup: nodes=%+v src=%q err=%v", nodes, src, err)
 		}
 	}
-	for _, uk := range []string{"", "null"} {
+	for uk, want := range map[string]string{"": "502", "null": "null"} {
 		client := officeClient(t, dir, officeSearch, uk, officeUS)
 		nodes, src, err := client.LookupEpisodes(t.Context(), "The Office", 1)
-		if len(nodes) != 0 || src != "error" || err == nil {
+		if len(nodes) != 0 || src != "error" || !errors.Is(err, errAmbiguousTVMaze) || !strings.Contains(err.Error(), want) {
 			t.Errorf("incomplete evidence: nodes=%+v src=%q err=%v", nodes, src, err)
 		}
 	}

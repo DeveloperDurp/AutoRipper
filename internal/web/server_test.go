@@ -179,26 +179,20 @@ func TestCSRFProtectionRejectsCrossOriginAndDNSRebinding(t *testing.T) {
 	for _, path := range []string{"/api/scan", "/api/preview-path", "/api/eject", "/api/cancel", "/api/extract", "/api/lookup"} {
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080"+path, bytes.NewBufferString(`{}`)))
-		if rec.Code != http.StatusForbidden {
-			t.Fatalf("POST %s without %s: got %d, want 403", path, requestHeader, rec.Code)
-		}
+		checkJSON(t, rec, http.StatusForbidden, map[string]string{"error": "missing required " + requestHeader + " header"})
 
 		req := postRequest(path, "{}")
 		req.Header.Set("Sec-Fetch-Site", "cross-site")
 		rec = httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)
-		if rec.Code != http.StatusForbidden {
-			t.Fatalf("POST %s cross-site: got %d, want 403", path, rec.Code)
-		}
+		checkJSON(t, rec, http.StatusForbidden, map[string]string{"error": "cross-site request rejected"})
 
 		req = httptest.NewRequest(http.MethodPost, "http://ripper.durp.info:8080"+path, bytes.NewBufferString(`{}`))
 		req.Header.Set(requestHeader, "1")
 		req.Header.Set("Origin", "https://evil.example")
 		rec = httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)
-		if rec.Code != http.StatusForbidden {
-			t.Fatalf("POST %s cross-origin: got %d, want 403", path, rec.Code)
-		}
+		checkJSON(t, rec, http.StatusForbidden, map[string]string{"error": "cross-origin request rejected"})
 
 		// DNS rebinding: Origin matches untrusted Host + same-origin Sec-Fetch-Site + custom header -> still 403!
 		req = httptest.NewRequest(http.MethodPost, "http://evil.example:8080"+path, bytes.NewBufferString(`{}`))
@@ -207,9 +201,7 @@ func TestCSRFProtectionRejectsCrossOriginAndDNSRebinding(t *testing.T) {
 		req.Header.Set("Origin", "http://evil.example:8080")
 		rec = httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)
-		if rec.Code != http.StatusForbidden {
-			t.Fatalf("POST %s DNS rebinding: got %d, want 403", path, rec.Code)
-		}
+		checkJSON(t, rec, http.StatusForbidden, map[string]string{"error": "untrusted Host header"})
 	}
 
 	rec := httptest.NewRecorder()
@@ -218,9 +210,7 @@ func TestCSRFProtectionRejectsCrossOriginAndDNSRebinding(t *testing.T) {
 
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://evil.example:8080/api/state", nil))
-	if rec.Code != http.StatusForbidden {
-		t.Fatalf("GET /api/state with untrusted Host: got %d, want 403", rec.Code)
-	}
+	checkJSON(t, rec, http.StatusForbidden, map[string]string{"error": "untrusted Host header"})
 
 	req := httptest.NewRequest(http.MethodPost, "http://ripper.durp.info:8080/api/cancel", nil)
 	req.Header.Set(requestHeader, "1")

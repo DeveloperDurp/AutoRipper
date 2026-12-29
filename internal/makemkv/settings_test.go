@@ -107,13 +107,13 @@ func TestConfigureSettingsConcurrent(t *testing.T) {
 
 func TestConfigureSettingsRejectsUnsupportedConfigDir(t *testing.T) {
 	badDir := filepath.Join(t.TempDir(), "custom-mkv-dir")
-	if _, _, err := resolveSettingsDir(badDir); err == nil {
-		t.Fatal("expected resolveSettingsDir to reject directory not named .MakeMKV")
+	if _, _, err := resolveSettingsDir(badDir); err == nil || !strings.Contains(err.Error(), "unsupported MAKEMKV_CONFIG_DIR") {
+		t.Fatalf("expected unsupported config directory, got %v", err)
 	}
-	if _, err := ConfigureSettings(SettingsOptions{ConfigDir: badDir, Key: "T-key"}); err == nil {
-		t.Fatal("expected ConfigureSettings to reject directory not named .MakeMKV")
+	if _, err := ConfigureSettings(SettingsOptions{ConfigDir: badDir, Key: "T-key"}); err == nil || !strings.Contains(err.Error(), "unsupported MAKEMKV_CONFIG_DIR") {
+		t.Fatalf("expected unsupported config directory, got %v", err)
 	}
-	if _, err := ConfigureSettings(SettingsOptions{ConfigDir: badDir}); err == nil {
-		t.Fatal("expected ConfigureSettings to reject invalid ConfigDir even without key/sdfStop")
+	if _, err := ConfigureSettings(SettingsOptions{ConfigDir: badDir}); err == nil || !strings.Contains(err.Error(), "unsupported MAKEMKV_CONFIG_DIR") {
+		t.Fatalf("expected unsupported config directory, got %v", err)
 	}
 }

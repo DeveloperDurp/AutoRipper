@@ -37,6 +37,9 @@ func TestParseFlagsDoesNotLeakTokenInHelpOrErrors(t *testing.T) {
 			t.Fatalf("expected flag.ErrHelp, got %v", err)
 		}
 		out := stderr.String()
+		if !strings.Contains(out, "-gotify-url") || !strings.Contains(out, "-gotify-token") {
+			t.Fatalf("missing Gotify usage: %s", out)
+		}
 		if strings.Contains(out, secret) || strings.Contains(out, urlSecret) || strings.Contains(out, "gotify.example.com") {
 			t.Fatalf("help output leaked env token or raw URL: %s", out)
 		}
@@ -52,6 +55,9 @@ func TestParseFlagsDoesNotLeakTokenInHelpOrErrors(t *testing.T) {
 			t.Fatalf("expected parse error, got %v", err)
 		}
 		out := stderr.String()
+		if !strings.Contains(out, "flag provided but not defined: -unknown-flag") {
+			t.Fatalf("missing unknown flag diagnostic: %s", out)
+		}
 		if strings.Contains(out, secret) || strings.Contains(out, urlSecret) || strings.Contains(out, "gotify.example.com") {
 			t.Fatalf("flag error output leaked env token or raw URL: %s", out)
 		}
@@ -103,6 +109,9 @@ func TestParseFlagsAndConfigureGotifyPrecedenceAndValidation(t *testing.T) {
 		if !ok || gc == nil || gc.Priority() != 3 {
 			t.Fatalf("expected configured GotifyClient with priority 3, got %T %+v", n, n)
 		}
+		if len(logs) == 0 || logs[0] != "Configured Gotify notifications (priority=3)" {
+			t.Fatalf("missing startup confirmation: %v", logs)
+		}
 		for _, line := range logs {
 			if strings.Contains(line, "cli-token") || strings.Contains(line, "private-prefix") {
 				t.Fatalf("startup log leaked token or URL path: %s", line)
@@ -125,119 +134,47 @@ func TestParseFlagsAndConfigureGotifyPrecedenceAndValidation(t *testing.T) {
 		}
 	})
 
-	t.Run("trailing or leading CR/LF in env or CLI token is rejected without leaking", func(t *testing.T) {
-		const secret = "A-RAW-NEWLINE-SECRET"
-		cases := []struct {
-			name   string
-			args   []string
-			getenv map[string]string
-		}{
-			{
-				name: "trailing newline in env token",
-				getenv: map[string]string{
-					"AUTORIPPER_GOTIFY_URL":   "https://gotify.example.com",
-					"AUTORIPPER_GOTIFY_TOKEN": secret + "\n",
-				},
-			},
-			{
-				name: "leading CR in env token",
-				getenv: map[string]string{
-					"AUTORIPPER_GOTIFY_URL":   "https://gotify.example.com",
-					"AUTORIPPER_GOTIFY_TOKEN": "\r" + secret,
-				},
-			},
-			{
-				name: "trailing newline in CLI token",
-				args: []string{"-gotify-url", "https://gotify.example.com", "-gotify-token", secret + "\n"},
-			},
-			{
-				name: "newline-only env token",
-				getenv: map[string]string{
-					"AUTORIPPER_GOTIFY_TOKEN":    "\n",
-					"AUTORIPPER_GOTIFY_PRIORITY": "invalid",
-				},
-			},
-		}
-		for _, tc := range cases {
-			t.Run(tc.name, func(t *testing.T) {
-				var stderr bytes.Buffer
-				cfg, err := parseFlags(tc.args, envMap(tc.getenv), &stderr)
-				if err != nil {
-					t.Fatalf("parseFlags failed: %v", err)
+	const (
+		secret   = "A-RAW-NEWLINE-SECRET"
+		badValue = "not-a-valid-priority-xyz"
+		url      = "https://gotify.example.com"
+	)
+	for _, tc := range []struct {
+		name, warn string
+		args       []string
+		env        map[string]string
+	}{
+		{"trailing newline in env token", "newline", nil, map[string]string{"AUTORIPPER_GOTIFY_URL": url, "AUTORIPPER_GOTIFY_TOKEN": secret + "\n"}},
+		{"leading CR in env token", "newline", nil, map[string]string{"AUTORIPPER_GOTIFY_URL": url, "AUTORIPPER_GOTIFY_TOKEN": "\r" + secret}},
+		{"trailing newline in CLI token", "newline", []string{"-gotify-url", url, "-gotify-token", secret + "\n"}, nil},
+		{"newline-only env token", "newline", nil, map[string]string{"AUTORIPPER_GOTIFY_TOKEN": "\n"}},
+		{"invalid env priority", "priority", nil, map[string]string{"AUTORIPPER_GOTIFY_URL": url, "AUTORIPPER_GOTIFY_TOKEN": "tok-123", "AUTORIPPER_GOTIFY_PRIORITY": badValue}},
+		{"invalid CLI priority", "priority", []string{"-gotify-url", url, "-gotify-token", "tok-123", "-gotify-priority", badValue}, nil},
+		{"negative CLI priority", "priority", []string{"-gotify-url", url, "-gotify-token", "tok-123", "-gotify-priority", "-5"}, nil},
+		{"invalid priority without credentials", "priority", []string{"-gotify-priority", badValue}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stderr bytes.Buffer
+			cfg, err := parseFlags(tc.args, envMap(tc.env), &stderr)
+			if err != nil {
+				t.Fatalf("parseFlags failed: %v", err)
+			}
+			var logs []string
+			n := configureGotify(cfg, func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) })
+			if n != nil {
+				t.Fatal("expected Gotify disabled")
+			}
+			if len(logs) == 0 || !strings.Contains(logs[0], "Warning: Gotify notifications disabled") || !strings.Contains(logs[0], tc.warn) {
+				t.Fatalf("expected %s warning, got %v", tc.warn, logs)
+			}
+			output := stderr.String() + strings.Join(logs, "\n")
+			for _, sensitive := range []string{secret, badValue, "-5", "tok-123"} {
+				if strings.Contains(output, sensitive) {
+					t.Fatal("diagnostic echoed sensitive or raw input")
 				}
-				var logs []string
-				n := configureGotify(cfg, func(format string, args ...any) {
-					logs = append(logs, fmt.Sprintf(format, args...))
-				})
-				if n != nil {
-					t.Fatalf("expected Gotify disabled on newline token, got %+v", n)
-				}
-				if len(logs) == 0 || !strings.Contains(logs[0], "newline") {
-					t.Fatalf("expected newline warning, got %v", logs)
-				}
-				for _, line := range logs {
-					if strings.Contains(line, secret) {
-						t.Fatalf("warning leaked secret token: %s", line)
-					}
-				}
-			})
-		}
-	})
-
-	t.Run("invalid priority from env or CLI warns without echoing and disables Gotify", func(t *testing.T) {
-		const badValue = "not-a-valid-priority-xyz"
-		cases := []struct {
-			name   string
-			args   []string
-			getenv map[string]string
-		}{
-			{
-				name: "invalid env priority",
-				getenv: map[string]string{
-					"AUTORIPPER_GOTIFY_URL":      "https://gotify.example.com",
-					"AUTORIPPER_GOTIFY_TOKEN":    "tok-123",
-					"AUTORIPPER_GOTIFY_PRIORITY": badValue,
-				},
-			},
-			{
-				name: "invalid CLI priority",
-				args: []string{"-gotify-url", "https://gotify.example.com", "-gotify-token", "tok-123", "-gotify-priority", badValue},
-			},
-			{
-				name: "negative CLI priority",
-				args: []string{"-gotify-url", "https://gotify.example.com", "-gotify-token", "tok-123", "-gotify-priority", "-5"},
-			},
-			{
-				name: "invalid priority without credentials",
-				args: []string{"-gotify-priority", badValue},
-			},
-		}
-
-		for _, tc := range cases {
-			t.Run(tc.name, func(t *testing.T) {
-				var stderr bytes.Buffer
-				cfg, err := parseFlags(tc.args, envMap(tc.getenv), &stderr)
-				if err != nil {
-					t.Fatalf("parseFlags should not fail on invalid gotify priority, got: %v", err)
-				}
-				var logs []string
-				n := configureGotify(cfg, func(format string, args ...any) {
-					logs = append(logs, fmt.Sprintf(format, args...))
-				})
-				if n != nil {
-					t.Fatalf("expected Gotify to remain disabled on invalid priority, got %+v", n)
-				}
-				if len(logs) == 0 || !strings.Contains(logs[0], "Warning: Gotify notifications disabled") || !strings.Contains(logs[0], "priority") {
-					t.Fatalf("expected startup warning, got %v", logs)
-				}
-				for _, line := range logs {
-					if strings.Contains(line, badValue) || strings.Contains(line, "-5") || strings.Contains(line, "tok-123") {
-						t.Fatalf("warning echoed sensitive/raw input: %s", line)
-					}
-				}
-			})
-		}
-	})
+			}
+		})
+	}
 }
 
 func TestParseFlagsVersionFlag(t *testing.T) {
