@@ -182,6 +182,6 @@ def main() -> int:
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
-    except (ValueError, KeyError, OSError, subprocess.SubprocessError, urllib.error.URLError) as err:
+    except (ValueError, OSError, subprocess.SubprocessError) as err:
         print(f"Release tagging failed: {err}", file=sys.stderr)
         raise SystemExit(1)

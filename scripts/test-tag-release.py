@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import importlib.util
+import re
 import subprocess
 import tempfile
 import unittest
@@ -97,6 +98,11 @@ class FakeJobTokenGitLabAPI:
 
 
 class TagReleaseTests(unittest.TestCase):
+    def test_release_tag_opts_out_of_auto_cancel(self):
+        ci = (MODULE_PATH.parents[1] / ".gitlab-ci.yml").read_text(encoding="utf-8")
+        job = ci.partition("\nrelease-tag:\n")[2]
+        self.assertIn("  interruptible: false", re.split(r"\n(?=\S)", job, maxsplit=1)[0].splitlines())
+
     def test_initial_release_starts_at_v0_1_0(self) -> None:
         with temporary_repo() as repo:
             c1 = commit_file(repo, "main.go", "package main\n", "init")
@@ -126,7 +132,7 @@ class TagReleaseTests(unittest.TestCase):
             run_git(repo, "tag", "v0.1.0", side)
             run_git(repo, "checkout", "main")
             c2 = commit_file(repo, "main.go", "main\n", "main")
-            with self.assertRaises(ValueError):
+            with self.assertRaisesRegex(ValueError, "^Latest release tag is not on this branch$"):
                 tag_release.plan(c2, cwd=str(repo))
 
     def test_failed_release_post_after_existing_tag_reconciled_on_retry(self) -> None:
@@ -138,13 +144,18 @@ class TagReleaseTests(unittest.TestCase):
                 fail_first_release_post=True,
             )
 
-            with self.assertRaises(ValueError):
+            with self.assertRaisesRegex(ValueError, r"^Release creation failed \(HTTP 500\)$"):
                 tag_release.release_commit(
                     ref=c1,
                     branch_tip=c1,
                     request_fn=api,
                     cwd=str(repo),
                 )
+            self.assertEqual(api.calls, [
+                ("GET", "/releases/v0.1.0"),
+                ("GET", "/repository/tags/v0.1.0"),
+                ("POST", "/releases"),
+            ])
             self.assertEqual(api.releases, {})
 
             tag = tag_release.release_commit(
@@ -204,13 +215,14 @@ class TagReleaseTests(unittest.TestCase):
             c2 = commit_file(repo, "main.go", "v2\n", "c2")
             api = FakeJobTokenGitLabAPI(existing_tags={"v0.1.0": c2})
 
-            with self.assertRaises(ValueError):
+            with self.assertRaisesRegex(ValueError, "^Release tag already points to a different commit$"):
                 tag_release.release_commit(
                     ref=c1,
                     branch_tip=c2,
                     request_fn=api,
                     cwd=str(repo),
                 )
+            self.assertEqual(api.calls, [("GET", "/repository/tags/v0.1.0")])
             self.assertEqual(api.releases, {})
 
 
@@ -232,6 +244,8 @@ class DeploymentTests(unittest.TestCase):
     def test_proposes_only_the_pin_and_waits_for_a_release_on_retry(self):
         playbook = self.pin + "    other: v0.1.9\n"
         with self.homelab(playbook) as repo:
+            # ls-remote patterns can also return suffix matches from unrelated branches.
+            run_git(repo, "branch", f"other/refs/heads/{self.branch}")
             hook = repo / ".git/hooks/pre-receive"
             hook.write_text(
                 "#!/bin/sh\n"

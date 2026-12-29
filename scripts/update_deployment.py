@@ -55,7 +55,8 @@ def update(repo: Path, tag: str, timeout: int = 720) -> None:
     branch_ref = f"refs/heads/{branch}"
     refs = git(repo, "ls-remote", "--refs", "origin", branch_ref, release_ref + "*")
     released = re.compile(rf"\t{re.escape(release_ref)}[1-9][0-9]*$", re.MULTILINE)
-    if current != tag and branch_ref not in refs and not released.search(refs):
+    branch_exists = any(line.endswith(f"\t{branch_ref}") for line in refs.splitlines())
+    if current != tag and not branch_exists and not released.search(refs):
         start, end = pins[0].span(1)
         path.write_text(playbook[:start] + f"{IMAGE}:{tag}" + playbook[end:], encoding="utf-8")
         git(

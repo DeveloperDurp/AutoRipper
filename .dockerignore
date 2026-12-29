@@ -7,6 +7,8 @@ renovate.json
 README.md
 compose.yml
 deploy/
+data/
+.cache/
 scripts/
 autoripper
 *.test
