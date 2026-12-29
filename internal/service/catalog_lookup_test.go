@@ -34,6 +34,12 @@ func TestCatalogLookupFailures(t *testing.T) {
 	client.Endpoint = srv.URL
 	svc := New(Config{OutputDir: t.TempDir()}, nil, nil, client, nil)
 	defer svc.Shutdown()
+	for _, scan := range []*model.DiscScan{{GlobalDiscID: "Hit", Label: "Miss"}, {Label: "Miss", AltLabel: "Hit"}} {
+		svc.applyCatalog(t.Context(), scan, "  ", 0)
+		if scan.CatalogMedia != "Found" {
+			t.Errorf("blank override suppressed lookup: %+v", scan)
+		}
+	}
 	for _, tc := range []struct{ name, id, label, alt, source string }{
 		{"ID only", "Fail", "", "", "error"},
 		{"ID failure then misses", "Fail", "Miss", "", "error"},

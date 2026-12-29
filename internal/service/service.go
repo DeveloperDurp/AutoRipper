@@ -731,7 +731,8 @@ func (s *Service) applyCatalog(ctx context.Context, scan *model.DiscScan, overri
 	scan.Season = season
 	scan.DiscNumber = discNum
 
-	hint := strings.TrimSpace(overrideTitle)
+	overrideTitle = strings.TrimSpace(overrideTitle)
+	hint := overrideTitle
 	if hint == "" {
 		hint = catalog.TitleHint(scan.Label)
 		if hint == "" {
@@ -819,10 +820,11 @@ func (s *Service) applyCatalog(ctx context.Context, scan *model.DiscScan, overri
 		if (noPrimary && hasPrimaryMatch(retryChoices)) ||
 			(onlySubseq && (maxPrimaryRank(retryChoices) >= model.RankDiscRuntime || hasCompleteUnambiguousOrderRun(retryChoices, order))) {
 			choices = retryChoices
-			if recovered := singleMatchedEpisodeSeason(choices); recovered > 0 {
-				pickerSeason = recovered
-			} else {
-				pickerSeason = 0
+			pickerSeason = singleMatchedEpisodeSeason(choices)
+			if pickerSeason > 0 && pickerSeason != season {
+				season, scan.Season = pickerSeason, pickerSeason
+				rawExisting = scanExistingForMedia(s.cfg.OutputDir, fallbackMedia, scan.QueryTitle, season)
+				existingEps, _ = filterExistingEpisodesForDisc(rawExisting, hist, order, fallbackMedia, scan.QueryTitle, season, forShow)
 			}
 		}
 	}

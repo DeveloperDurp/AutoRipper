@@ -97,3 +97,125 @@ func TestConfirmedFlatStartPrecedesDiscOneWithinExtrasPool(t *testing.T) {
 		t.Fatalf("expected only the corroborated extras: %+v", choices)
 	}
 }
+
+func TestConfirmedSubsequenceOverridesDiscOne(t *testing.T) {
+	titles, order, opts := officeSeason7Scan()
+	opts.DiscNumber, opts.ConfirmedStartEp = 1, 20
+	for _, byTitle := range []bool{false, true} {
+		if byTitle {
+			opts.ConfirmedStartEp = 19 // Leading extra makes the implied positional start unreliable.
+			opts.ConfirmedTitleEpisodes = map[int]ConfirmedEpisode{6: {"7", 21, 21}}
+			extra := model.Title{Number: 8, Seconds: 1555}
+			titles = append(titles, extra)
+			order = append([]model.Title{extra}, order...)
+		}
+		choices := MatchCatalogWithOptions(officeSeason7Nodes(), titles, order, opts)
+		requireEpisodeChoices(t, choices, model.RankSubseqLikely+3, 4, "20")
+		requireEpisodeChoices(t, choices, model.RankSubseqLikely+3, 6, "21", "22")
+	}
+}
+
+func dvdEpisodeDisc() ([]MediaNode, []model.Title) {
+	titles := []model.Title{{Number: 1, Source: "01", Seconds: 1230}, {Number: 2, Source: "02", Seconds: 1400}, {Number: 3, Source: "03", Seconds: 500}}
+	disc := DiscNode{Name: "Disc 4", Titles: []EntryNode{
+		{SourceFile: "01", Duration: "0:20:30", Item: &ItemNode{Type: "Episode", Title: "First", Season: "01", Episode: "17"}},
+		{SourceFile: "02", Duration: "0:23:20", Item: &ItemNode{Type: "Episode", Title: "Second", Season: "01", Episode: "18"}},
+		{SourceFile: "01", Duration: "0:20:30", Item: &ItemNode{Type: "Extra", Title: "Commentary"}},
+		{SourceFile: "03", Duration: "0:08:20", Item: &ItemNode{Type: "Extra", Title: "Bonus"}},
+	}}
+	nodes := []MediaNode{{Title: "Show", Releases: []ReleaseNode{{Discs: []DiscNode{disc}}}}}
+	return nodes, titles
+}
+
+func TestDVDSourceHonorsHistoryAndPrimaryTitles(t *testing.T) {
+	nodes, titles := dvdEpisodeDisc()
+	opts := MatchOptions{NativeDVD: true, ConfirmedTitleEpisodes: map[int]ConfirmedEpisode{3: {"1", 19, 19}}}
+	ch := MatchCatalogWithOptions(nodes, titles, nil, opts)
+	if len(ch[3][model.RankDVDSource]) != 0 {
+		t.Errorf("confirmed title became an extra: %v", ch[3])
+	}
+	requireEpisodeChoices(t, ch, model.RankDVDSource, 1, "17", "18")
+	opts.ConfirmedTitleEpisodes[3] = ConfirmedEpisode{"1", 17, 17}
+	if ch := MatchCatalogWithOptions(nodes, titles, nil, opts); len(ch[1][model.RankDVDSource]) != 0 {
+		t.Fatalf("duplicate ownership: %v", ch)
+	}
+}
+
+func TestConfirmedDiscOverridesLabel(t *testing.T) {
+	nodes, titles := dvdEpisodeDisc()
+	for _, native := range []bool{false, true} {
+		rank := model.RankDiscRuntime + 2
+		if native {
+			rank = model.RankDVDSource
+		}
+		opts := MatchOptions{NativeDVD: native, DiscNumber: 1, ConfirmedTitleEpisodes: map[int]ConfirmedEpisode{3: {"2", 1, 1}}}
+		if ch := MatchCatalogWithOptions(nodes, titles, nil, opts); len(ch[1][rank]) > 0 {
+			t.Errorf("unrelated confirmation overrode label: %v", ch)
+		}
+		opts.ConfirmedTitleEpisodes = nil
+		opts.ConfirmedStartEp = 17
+		requireEpisodeChoices(t, MatchCatalogWithOptions(nodes, titles[:2], nil, opts), rank, 1, "17", "18")
+		opts.ConfirmedStartEp = 0
+		opts.ConfirmedTitleEpisodes = map[int]ConfirmedEpisode{1: {"1", 17, 17}}
+		requireEpisodeChoices(t, MatchCatalogWithOptions(nodes, titles[:2], nil, opts), rank, 1, "17", "18")
+	}
+}
+
+func TestDVDMovieSegmentAndHistory(t *testing.T) {
+	entry := EntryNode{SourceFile: "01", SegmentMap: "A", Duration: "1:30:00", Item: &ItemNode{Type: "MainMovie", Title: "Movie"}}
+	nodes := []MediaNode{{Title: "Movie", Releases: []ReleaseNode{{Discs: []DiscNode{{Titles: []EntryNode{entry}}}}}}}
+	titles := []model.Title{{Number: 1, Source: "01", Segments: "A", Seconds: 5400}, {Number: 2, Source: "01", Segments: "B", Seconds: 5400}}
+	opts := MatchOptions{NativeDVD: true}
+	if ch := MatchCatalogWithOptions(nodes, titles, nil, opts); len(ch[1][model.RankDVDSource]) != 1 || len(ch[2][model.RankDVDSource]) != 0 {
+		t.Errorf("wrong movie segment: %v", ch)
+	}
+	opts.ConfirmedTitleEpisodes = map[int]ConfirmedEpisode{1: {"1", 1, 1}}
+	if ch := MatchCatalogWithOptions(nodes, titles[:1], nil, opts); len(ch[1][model.RankDVDSource]) != 0 {
+		t.Errorf("movie displaced confirmed episode: %v", ch)
+	}
+}
+
+func TestMetadataSiblingPreservesLocalSpan(t *testing.T) {
+	episode := func(num, dur string) EntryNode {
+		return EntryNode{Duration: dur, Item: &ItemNode{Type: "Episode", Title: "Ep " + num, Season: "1", Episode: num}}
+	}
+	nodes := []MediaNode{{Title: "Show", Releases: []ReleaseNode{
+		{Discs: []DiscNode{{Titles: []EntryNode{episode("1-2", "0:00:07"), episode("3", "0:22:00")}}}},
+		{Discs: []DiscNode{{Titles: []EntryNode{episode("1", ""), episode("2", "")}}}},
+	}}}
+	order := []model.Title{{Number: 1, Seconds: 2640}, {Number: 2, Seconds: 1320}}
+	opts := MatchOptions{DiscNumber: 1}
+	requireEpisodeChoices(t, MatchCatalogWithOptions(nodes, order, order, opts), model.RankFlatCorroborated, 1, "1-2", "3")
+	nodes[0].Releases[0].Discs[0].Titles = []EntryNode{episode("2", "0:22:00")}
+	nodes[0].Releases[1].Title = "Superfan Extended"
+	nodes[0].Releases[1].Discs[0].Titles = []EntryNode{episode("1", "")}
+	if ch := MatchCatalogWithOptions(nodes, order, order, opts); len(ch[1]) != 0 {
+		t.Fatalf("borrowed an alternate cut: %v", ch)
+	}
+
+	// A disc with only the alternate release still has its own usable guide.
+	nodes[0].Releases = nodes[0].Releases[1:]
+	nodes[0].Releases[0].Discs[0].Titles = []EntryNode{episode("1", ""), episode("2", "")}
+	requireEpisodeChoices(t, MatchCatalogWithOptions(nodes, order, order, opts), model.RankFlatCorroborated, 1, "1", "2")
+}
+
+func TestPrevRunEpisodeIdentity(t *testing.T) {
+	order := []model.Title{{Number: 1}}
+	candidate := subseqCandidate{season: "1", indices: []int{0}, eps: []epEntry{{epNum: 2, epEnd: 3, match: model.Match{Season: "1", Episode: "2-3"}}}}
+	for _, ep := range []string{"02-03", "02", "invalid"} {
+		prev := map[int]map[model.Match]struct{}{1: {{Season: "01", Episode: ep}: {}}}
+		if conflictsWithPrevRuns(order, candidate, prev) != (ep != "02-03") {
+			t.Errorf("wrong conflict for %q", ep)
+		}
+	}
+}
+
+func TestPickerKeepsTimedDuplicate(t *testing.T) {
+	item := &ItemNode{Type: "Episode", Season: "1", Episode: "1", Title: "Pilot"}
+	entries := []EntryNode{{Item: item}, {Item: item, Duration: "0:22:00"}}
+	nodes := []MediaNode{{Title: "Show", Releases: []ReleaseNode{{Discs: []DiscNode{{Titles: entries}}}}}}
+	_, eps := ExtractSeasonEpisodes(nodes, 1, "")
+	if len(eps) != 1 || eps[0].Seconds != 1320 {
+		t.Fatalf("missing runtime: %v", eps)
+	}
+}

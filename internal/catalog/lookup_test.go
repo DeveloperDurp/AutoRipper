@@ -2,6 +2,8 @@ package catalog
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -10,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 const discDBResult = `{"data":{"mediaItems":{"nodes":[{"title":"The Office","year":2005}]}}}`
@@ -66,4 +69,30 @@ func TestCatalogReportsCacheWriteFailure(t *testing.T) {
 	check(nodes, src, err, "live", "TheDiscDB")
 	nodes, src, err = officeClient(t, dir, officeSearch, officeUK, officeUS).LookupEpisodes(t.Context(), "The Office", 5)
 	check(nodes, src, err, "tvmaze", "TVMaze")
+}
+
+func TestExplicitCancellationBypassesWarmCache(t *testing.T) {
+	dir := t.TempDir()
+	disc := discDBClient(t, dir, discDBResult)
+	tv := officeClient(t, dir, officeSearch, officeUK, officeUS)
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	expired, stop := context.WithTimeout(t.Context(), -time.Second)
+	defer stop()
+	for _, tc := range []struct {
+		ctx      context.Context
+		disc, tv string
+		err      error
+	}{
+		{t.Context(), "live", "tvmaze", nil},
+		{canceled, "error", "error", context.Canceled},
+		{expired, "cache", "tvmaze-cache", nil},
+	} {
+		if _, src, err := disc.Lookup(tc.ctx, "The Office", false); src != tc.disc || !errors.Is(err, tc.err) {
+			t.Errorf("TheDiscDB: want %s, got %s %v", tc.disc, src, err)
+		}
+		if _, src, err := tv.LookupEpisodes(tc.ctx, "The Office", 5); src != tc.tv || !errors.Is(err, tc.err) {
+			t.Errorf("TVMaze: want %s, got %s %v", tc.tv, src, err)
+		}
+	}
 }

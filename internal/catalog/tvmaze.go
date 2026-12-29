@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -149,6 +150,9 @@ func (c *TVMazeClient) LookupEpisodesForYear(ctx context.Context, title string, 
 	}
 	node, err := c.fetchLive(ctx, title, query, season, year)
 	if err != nil {
+		if errors.Is(err, context.Canceled) || ctx.Err() == context.Canceled {
+			return nil, "error", context.Canceled
+		}
 		if c.CacheDir != "" && !errors.Is(err, errAmbiguousTVMaze) {
 			cached := readCache[tvmazeCachedGuide](c.cachePath(title, season, year))
 			if year > 0 && len(cached) == 0 {
@@ -176,12 +180,28 @@ func (c *TVMazeClient) LookupEpisodesForYear(ctx context.Context, title string, 
 // Keep Unicode for TVMaze search without changing how primary releases are grouped.
 func normalizeTVMazeTitle(s string) string {
 	return strings.Join(strings.FieldsFunc(strings.ToLower(s), func(r rune) bool {
-		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r) && !(unicode.IsMark(r) && unicode.Is(unicode.Thai, r))
 	}), " ")
 }
 
 func plausibleTVMazeTitle(query, name string) bool {
-	return name != "" && (strings.Contains(name, query) || strings.Contains(query, name))
+	if query == name {
+		return name != ""
+	}
+	if len(query) > len(name) {
+		query, name = name, query
+	}
+	if utf8.RuneCountInString(query) < 3 || utf8.RuneCountInString(name) < 3 {
+		return false
+	}
+	// These scripts do not require spaces between words.
+	if strings.IndexFunc(query, func(r rune) bool {
+		// The Japanese prolonged sound mark belongs to the Common script.
+		return r != 'ー' && !unicode.In(r, unicode.Han, unicode.Hiragana, unicode.Katakana, unicode.Thai)
+	}) == -1 {
+		return strings.Contains(name, query)
+	}
+	return strings.Contains(" "+name+" ", " "+query+" ")
 }
 
 func (show tvmazeShow) year() int {

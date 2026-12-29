@@ -108,3 +108,16 @@ func extractConfirmedEpisode(t *testing.T, svc *Service, scanID string, item mod
 	}
 	waitForPhase(t, svc, "done")
 }
+
+func TestRecoveredSeasonUsesItsOwnLibrary(t *testing.T) {
+	episode := catalog.EntryNode{SourceFile: "01", Duration: "0:22:00", Item: &catalog.ItemNode{Type: "Episode", Title: "First", Season: "1", Episode: "1"}}
+	disc := catalog.DiscNode{GlobalDiscID: "id", Titles: []catalog.EntryNode{episode}}
+	cat := &fakeEpisodeFallbackCatalog{primaryNodes: []catalog.MediaNode{{Title: "Six Ep Show", Releases: []catalog.ReleaseNode{{Discs: []catalog.DiscNode{disc}}}}}}
+	svc := New(Config{OutputDir: existingSixEpShow(t, 1)}, nil, nil, cat, nil)
+	defer svc.Shutdown()
+	scan := &model.DiscScan{Label: "SIX_EP_SHOW_S2_D2", GlobalDiscID: "id", Titles: []model.Title{{Number: 1, Source: "01", Seconds: 1320}}}
+	svc.applyCatalog(t.Context(), scan, "", 0)
+	if scan.Season != 1 || len(scan.SeasonEpisodes) != 1 || scan.SeasonEpisodes[0].Season != "1" || cat.fallbackCalls != 1 || cat.fallbackSeason != 1 {
+		t.Fatalf("want recovered season 1 and supplement for existing E1, got %+v, catalog %+v", scan, cat)
+	}
+}

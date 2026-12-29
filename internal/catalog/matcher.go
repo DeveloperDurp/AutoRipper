@@ -415,8 +415,7 @@ func ExtractSeasonEpisodes(nodes []MediaNode, season int, outputDir string) (str
 						Seconds: dur,
 					}
 					if prev, exists := byKey[k]; exists {
-						// Prefer standard broadcast cut over extended/producer cut when duplicate epNum exists.
-						if isExtendedTitle(prev.Title) && !isExtendedTitle(cand.Title) {
+						if preferEpisode(cand.Seconds, cand.Title, prev.Seconds, prev.Title) {
 							byKey[k] = cand
 						}
 						continue
@@ -999,6 +998,28 @@ func MatchCatalogWithOptions(nodes []MediaNode, titles []model.Title, order []mo
 				}
 			}
 
+			// An untimed guide must not split a combined episode from a timed
+			// release. TVMaze must also respect untimed primary disc spans.
+			knownSpans := func(rs releaseExtrasMatch) map[string][]epSpan {
+				if !rs.isMetadataOnly || rs.isAltCut {
+					return nil
+				}
+				knownMultiSpans := make(map[string][]epSpan)
+				for _, other := range releaseSummaries {
+					if other.isTVMaze || other.isAltCut || (other.isMetadataOnly && !rs.isTVMaze) || !compatibleShowReleases(other, rs) {
+						continue
+					}
+					for sn, eps := range other.seasons {
+						for _, e := range eps {
+							if e.epEnd > e.epNum {
+								knownMultiSpans[sn] = append(knownMultiSpans[sn], epSpan{start: e.epNum, end: e.epEnd})
+							}
+						}
+					}
+				}
+				return knownMultiSpans
+			}
+
 			// Stage 1: match primary (non-TVMaze) releases first. When metadata fallback guides are
 			// present, supplement each non-alt-cut primary release by preferring native entries from
 			// compatible non-alt-cut primary siblings first (preserving native titles, combined spans,
@@ -1018,10 +1039,14 @@ func MatchCatalogWithOptions(nodes []MediaNode, titles []model.Title, order []mo
 					// Priority 1/3b: compatible non-alt-cut primary siblings (usable entries first,
 					// short placeholders after own short placeholders and before TVMaze).
 					for j, other := range releaseSummaries {
-						if j == i || other.isTVMaze || other.isAltCut || !compatibleShowReleases(rs, other) {
+						if j == i || other.isAltCut || !compatibleShowReleases(rs, other) {
 							continue
 						}
 						for sn, eps := range other.seasons {
+							if other.isMetadataOnly {
+								compatGuides[sn] = append(compatGuides[sn], eps...)
+								continue
+							}
 							for _, e := range eps {
 								if e.fromShortStub {
 									compatSiblingStubs[sn] = append(compatSiblingStubs[sn], e)
@@ -1034,22 +1059,11 @@ func MatchCatalogWithOptions(nodes []MediaNode, titles []model.Title, order []mo
 							}
 						}
 					}
-					// Priority 4: compatible metadata-only guides (e.g. TVMaze) only for remaining uncovered spans.
-					for j, other := range releaseSummaries {
-						if j == i || !other.isMetadataOnly || !compatibleShowReleases(rs, other) {
-							continue
-						}
-						for sn, eps := range other.seasons {
-							compatGuides[sn] = append(compatGuides[sn], eps...)
-						}
-					}
 					if len(compatSiblings) > 0 || len(compatSiblingStubs) > 0 || len(compatGuides) > 0 {
 						seasonsForMatch, displacedStubSeasons = supplementSeasonsWithMetadata(rs.seasons, compatSiblings, compatSiblingStubs, compatGuides)
 					}
 				}
-				// Primary disc releases are not filtered against sibling editions' combined spans,
-				// but windows composed entirely of supplemented fallback entries are deferred to Stage 2.
-				matchFlatPlayAll(choices, order, seasonsForMatch, rs.seasonDiscCounts, rs.matchedDisc, rs.extraScore, globalExtrasAnchored, retainedStrong, nil, displacedStubSeasons, true, opts)
+				matchFlatPlayAll(choices, order, seasonsForMatch, rs.seasonDiscCounts, rs.matchedDisc, rs.extraScore, globalExtrasAnchored, retainedStrong, knownSpans(rs), displacedStubSeasons, true, opts)
 			}
 
 			// Stage 2: fall back to raw TVMaze metadata-only guides unless Stage 1 already produced
@@ -1080,26 +1094,20 @@ func MatchCatalogWithOptions(nodes []MediaNode, titles []model.Title, order []mo
 					if !rs.isTVMaze {
 						continue
 					}
-					knownMultiSpans := make(map[string][]epSpan)
-					for _, other := range releaseSummaries {
-						if other.isTVMaze || !compatibleShowReleases(other, rs) {
-							continue
-						}
-						for sn, eps := range other.seasons {
-							for _, e := range eps {
-								if e.epEnd > e.epNum {
-									knownMultiSpans[sn] = append(knownMultiSpans[sn], epSpan{start: e.epNum, end: e.epEnd})
-								}
-							}
-						}
-					}
-					matchFlatPlayAll(choices, order, rs.seasons, rs.seasonDiscCounts, rs.matchedDisc, rs.extraScore, globalExtrasAnchored, retainedStrong, knownMultiSpans, nil, false, opts)
+					matchFlatPlayAll(choices, order, rs.seasons, rs.seasonDiscCounts, rs.matchedDisc, rs.extraScore, globalExtrasAnchored, retainedStrong, knownSpans(rs), nil, false, opts)
 				}
 			}
 		}
 	}
 
 	return choices
+}
+
+func preferEpisode(seconds int, title string, prevSeconds int, prevTitle string) bool {
+	if (seconds > 0) != (prevSeconds > 0) {
+		return seconds > 0
+	}
+	return isExtendedTitle(prevTitle) && !isExtendedTitle(title)
 }
 
 // dedupeSeasonEpisodes collapses duplicate epNum entries (e.g. broadcast cut + extended cut,
@@ -1109,20 +1117,7 @@ func dedupeSeasonEpisodes(eps []epEntry) []epEntry {
 	byEp := make(map[int]epEntry, len(eps))
 	for _, e := range eps {
 		prev, ok := byEp[e.epNum]
-		if !ok {
-			byEp[e.epNum] = e
-			continue
-		}
-		// Prefer entries with real runtimes over metadata-only entries.
-		if prev.duration <= 0 && e.duration > 0 {
-			byEp[e.epNum] = e
-			continue
-		}
-		if prev.duration > 0 && e.duration <= 0 {
-			continue
-		}
-		// Prefer standard broadcast cut over extended/producer cut.
-		if isExtendedTitle(prev.match.Title) && !isExtendedTitle(e.match.Title) {
+		if !ok || preferEpisode(e.duration, e.match.Title, prev.duration, prev.match.Title) {
 			byEp[e.epNum] = e
 		}
 	}
@@ -1143,6 +1138,20 @@ func (opts MatchOptions) anchoredStart() int {
 		return 1
 	}
 	return 0
+}
+
+// Only confirmations on matched episodes can displace the label. A confirmed
+// title elsewhere on the disc is not evidence for this candidate.
+func (opts MatchOptions) discLabel(used map[int]bool) int {
+	if opts.ConfirmedStartEp > 0 {
+		return 0
+	}
+	for title := range opts.ConfirmedTitleEpisodes {
+		if used[title] {
+			return 0
+		}
+	}
+	return opts.DiscNumber
 }
 
 func firstDiscEpisode(eps []durEntry) int {
@@ -1172,26 +1181,33 @@ func matchDVDSources(titles []model.Title, disc DiscNode, discSeasonEpTotal int,
 		return nil
 	}
 
-	rank := model.RankDVDSource
-	if opts.DiscNumber > 0 {
-		if dNum := ParseDiscNumber(disc.Name); dNum > 0 {
-			if dNum != opts.DiscNumber {
-				return nil
-			}
-			rank = model.RankDVDSource + 1
-		}
+	used := make(map[int]bool)
+	matches := func(t model.Title, entry durEntry) bool {
+		return absInt(t.Seconds-entry.duration) <= model.ToleranceSeconds &&
+			(t.Segments == "" || entry.segmentMap == "" || t.Segments == entry.segmentMap)
 	}
 
 	// Only attach extras after the primary titles identify the disc.
 	discMatch := func(hits []dvdTitleHit) *dvdDiscMatch {
+		rank := model.RankDVDSource
+		if label := opts.discLabel(used); label > 0 {
+			if n := ParseDiscNumber(disc.Name); n > 0 {
+				if n != label {
+					return nil
+				}
+				rank++
+			}
+			if label == 1 && len(discEps) > 0 && firstDiscEpisode(discEps) != 1 {
+				return nil
+			}
+		}
 		var extraHits []dvdTitleHit
 		for _, ex := range discExtras {
 			if !numericSourceRe.MatchString(ex.sourceFile) {
 				continue
 			}
 			for _, t := range bySource[ex.sourceFile] {
-				if absInt(t.Seconds-ex.duration) <= model.ToleranceSeconds &&
-					(t.Segments == "" || ex.segmentMap == "" || t.Segments == ex.segmentMap) {
+				if _, confirmed := opts.ConfirmedTitleEpisodes[t.Number]; !confirmed && !used[t.Number] && matches(t, ex) {
 					extraHits = append(extraHits, dvdTitleHit{titleNum: t.Number, match: ex.match})
 				}
 			}
@@ -1205,22 +1221,22 @@ func matchDVDSources(titles []model.Title, disc DiscNode, discSeasonEpTotal int,
 		if len(discEps) != discSeasonEpTotal {
 			return nil
 		}
-		if start := opts.anchoredStart(); start > 0 && firstDiscEpisode(discEps) != start {
+		if start := opts.ConfirmedStartEp; start > 0 && firstDiscEpisode(discEps) != start {
 			return nil
 		}
 		var epHits []dvdTitleHit
-		used := make(map[int]bool, len(discEps))
 		for _, ep := range discEps {
 			var matched []model.Title
 			for _, t := range bySource[ep.sourceFile] {
-				if absInt(t.Seconds-ep.duration) <= model.ToleranceSeconds {
-					if t.Segments != "" && ep.segmentMap != "" && t.Segments != ep.segmentMap {
-						continue
-					}
+				if matches(t, ep) {
 					matched = append(matched, t)
 				}
 			}
 			if len(matched) != 1 || used[matched[0].Number] {
+				return nil
+			}
+			start, end, _ := parseEpisodeSpan(ep.match.Episode)
+			if !matchesConfirmedEpisode(matched[0].Number, normalizeSeasonStr(ep.match.Season), start, end, opts.ConfirmedTitleEpisodes) {
 				return nil
 			}
 			used[matched[0].Number] = true
@@ -1234,11 +1250,15 @@ func matchDVDSources(titles []model.Title, disc DiscNode, discSeasonEpTotal int,
 		mv := discMovies[0]
 		var matched []model.Title
 		for _, t := range bySource[mv.sourceFile] {
-			if absInt(t.Seconds-mv.duration) <= model.ToleranceSeconds {
+			if matches(t, mv) {
 				matched = append(matched, t)
 			}
 		}
 		if len(matched) == 1 {
+			if _, confirmed := opts.ConfirmedTitleEpisodes[matched[0].Number]; confirmed {
+				return nil
+			}
+			used[matched[0].Number] = true
 			return discMatch([]dvdTitleHit{{titleNum: matched[0].Number, match: mv.match}})
 		}
 	}
@@ -1768,11 +1788,12 @@ func matchSubsequenceRuns(
 	// Only use positional ConfirmedStartEp when per-title confirmed spans are absent;
 	// when per-title ConfirmedTitleEpisodes exist, validate confirmed titles directly
 	// against their matched slots instead of assuming zero skipped titles before them.
-	wantStart := 0
-	if opts.DiscNumber == 1 {
-		wantStart = 1
-	} else if opts.ConfirmedStartEp > 0 && len(opts.ConfirmedTitleEpisodes) == 0 {
-		wantStart = opts.ConfirmedStartEp
+	wantStart := opts.anchoredStart()
+	for _, t := range order {
+		if _, ok := opts.ConfirmedTitleEpisodes[t.Number]; ok {
+			wantStart = 0
+			break
+		}
 	}
 
 	// Search longest strict majority subsequence length L down to 2 (strictly exceeding any
@@ -2145,9 +2166,10 @@ func conflictsWithPrevRuns(order []model.Title, c subseqCandidate, prevRunMatche
 		if !matched {
 			return true
 		}
-		want := c.eps[slot].match
+		want := c.eps[slot]
 		for pm := range prev {
-			if pm.Season != want.Season || pm.Episode != want.Episode {
+			start, end, ok := parseEpisodeSpan(pm.Episode)
+			if normalizeSeasonStr(pm.Season) != c.season || !ok || start != want.epNum || end != want.epEnd {
 				return true
 			}
 		}
@@ -2417,12 +2439,7 @@ func matchDiscRuntimes(choices Choices, titles []model.Title, discName string, d
 	if len(discEps) < 2 {
 		return
 	}
-	if opts.DiscNumber == 1 {
-		if dNum := ParseDiscNumber(discName); dNum > 0 && dNum != 1 {
-			return
-		}
-	}
-	if start := opts.anchoredStart(); start > 0 && firstDiscEpisode(discEps) != start {
+	if start := opts.ConfirmedStartEp; start > 0 && firstDiscEpisode(discEps) != start {
 		return
 	}
 	durs := make([]int, len(discEps))
@@ -2472,6 +2489,12 @@ func matchDiscRuntimes(choices Choices, titles []model.Title, discName string, d
 			seen[h.Number] = true
 		}
 		epHits = append(epHits, hitGroup{titles: hits, match: e.match})
+	}
+
+	if opts.discLabel(seen) == 1 {
+		if n := ParseDiscNumber(discName); n > 1 || firstDiscEpisode(discEps) != 1 {
+			return
+		}
 	}
 
 	// Corroborate with uniquely-timed long extras (>= 8 min) on the same disc.

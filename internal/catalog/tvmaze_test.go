@@ -105,6 +105,12 @@ func TestTVMazeLookupEpisodesDisambiguatesSeasonAndCaches(t *testing.T) {
 
 func TestTVMazeRejectsUnrelatedFuzzyMatch(t *testing.T) {
 	for _, tc := range []struct{ query, hits, source string }{
+		{"บ้านรัก", `[{"show":{"id":2,"name":"บ้านรักเรา"}}]`, "tvmaze"},
+		{"ドラゴンボール", `[{"show":{"id":2,"name":"ドラゴンボール改"}}]`, "tvmaze"},
+		{"House", `[{"show":{"id":1,"name":"US"}}]`, "none"},
+		{"ER", `[{"show":{"id":1,"name":"ER Stories"}}]`, "none"},
+		{"Lost", `[{"show":{"id":1,"name":"Lostworld"}}]`, "none"},
+		{"宇宙兄弟", `[{"show":{"id":2,"name":"新宇宙兄弟"}}]`, "tvmaze"},
 		{"Obscure Unlisted Title", `[{"show":{"id":1,"name":"Completely Different Show"}}]`, "none"},
 		{"宇宙兄弟", `[{"show":{"id":1,"name":"Unrelated"}}]`, "none"},
 		{"宇宙兄弟", `[{"show":{"id":1,"name":"其他"}},{"show":{"id":2,"name":"宇宙兄弟"}}]`, "tvmaze"},

@@ -88,6 +88,9 @@ func (c *TheDiscDBClient) Lookup(ctx context.Context, value string, byID bool) (
 		}
 		return nodes, "live", nil
 	}
+	if errors.Is(err, context.Canceled) || ctx.Err() == context.Canceled {
+		return nil, "error", context.Canceled
+	}
 	if c.CacheDir != "" {
 		if cached := readCache[MediaNode](c.cachePath(value, byID)); cached != nil {
 			return cached, "cache", nil
