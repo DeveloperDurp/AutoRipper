@@ -1,3 +1,8 @@
+include:
+  - component: $CI_SERVER_FQDN/durfy/components/universal@v1.0.0
+    inputs:
+      stage: test
+
 workflow:
   rules:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
