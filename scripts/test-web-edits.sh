@@ -20,6 +20,8 @@ browser eval 'updateState({phase:"ready",scan:{
 failed=0
 expect() {
   echo "$1: $2"
+  # Match glob patterns such as '*S01E01-02*'.
+  # shellcheck disable=SC2053
   if [[ $2 != $3 ]]; then
     echo "Expected $3" >&2
     failed=1
